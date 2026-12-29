@@ -1,0 +1,55 @@
+/// 管理操作の記録。
+///
+/// 設定を変える関数は、変更と同じトランザクションで記録を書く。記録だけ、または変更だけが残ることはない。
+namespace vamp.store
+
+/// 誰がいつ変更したか。設定を変える関数はすべてこれを受け取る。
+@derive(Copy, Eq, Show)
+pub struct Stamp { pub actor: Actor, pub now_ms: u64 }
+
+/// 記録に添える値。任意の文字列を渡せないので、秘密値や会話本文は入らない。
+@derive(Copy, Eq, Show)
+pub enum AuditDetail {
+    Empty
+    Priority { position: u32 }
+    State { state: vamp.core.ConnectionState, until_ms: Option<u64> }
+    Mode { mode: vamp.core.SelectionMode }
+}
+
+@derive(sql.Row, Eq, Show)
+pub struct AuditRecord {
+    pub ts_ms: u64
+    pub actor: str
+    pub action: str
+    pub target_id: str
+    pub detail_json: str
+}
+
+/// 1 回の問い合わせで返す最大件数。
+pub const MAX_LIST_LEN: u64 = 500
+
+/// 変更と同じトランザクション `tx` に記録を書く。
+priv fn write_audit(tx: sql.Tx, by: Stamp, action: AuditAction, target_id: str, detail: AuditDetail) needs { sql.Db } fails { sql.Error } {
+    let actor = actor_name(by.actor)
+    let name = action_name(action)
+    let json = detail_json(detail)
+    let _ = tx.exec(sql"INSERT INTO audit_log(ts_ms, actor, action, target_id, detail_json)
+        VALUES(${by.now_ms}, $actor, $name, $target_id, $json)")?
+}
+
+/// 名前は固定の英字だけなので、エスケープは要らない。
+priv fn detail_json(d: AuditDetail) -> str {
+    match d {
+        .Empty => "{}"
+        .Priority(position) => "{\"priority\":$position}"
+        .State { state, until_ms: .Some(at) } => "{\"state\":\"${state_name(state)}\",\"until_ms\":$at}"
+        .State { state, until_ms: .None } => "{\"state\":\"${state_name(state)}\"}"
+        .Mode(mode) => "{\"selection_mode\":\"${mode_name(mode)}\"}"
+    }
+}
+
+/// 新しい順。
+pub fn list_audit(limit: u64) -> Vec<AuditRecord> needs { sql.Db } fails { sql.Error } {
+    let n = std.num.min(limit, MAX_LIST_LEN)
+    sql"SELECT ts_ms, actor, action, target_id, detail_json FROM audit_log ORDER BY id DESC LIMIT $n".query_as<AuditRecord>()?
+}

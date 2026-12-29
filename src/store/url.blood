@@ -1,0 +1,72 @@
+/// 送信先 URL の検証。表記ゆれを直さず、正規の形だけを受け付ける。
+///
+/// ホスト名の解決とプライベート IP の拒否は、接続する直前に行う（Phase 3 の egress 検証）。
+namespace vamp.store
+
+priv const MAX_URL_LEN: u64 = 2048
+
+/// `scheme://host[:port]` の部分。URL として受け付けられなければ `.None`。
+///
+/// ユーザー情報・クエリ・フラグメント・制御文字・大文字のホスト名・`.` や `..` のパスは拒否する。
+pub fn url_origin(url: str) -> Option<view str> from { url } {
+    if url.len() > MAX_URL_LEN { return .None }
+    let start: u64 = if url.starts_with("https://") { 8 } else if url.starts_with("http://") { 7 } else { return .None }
+    let bytes: [u8] = url
+    let end = start
+    while end < bytes.len() && bytes[end] != '/' { end += 1 }
+    if !is_authority(bytes[start..end]) || !is_url_path(bytes[end..]) { return .None }
+    let origin: view str = url[..end]
+    .Some(origin)
+}
+
+/// パスのない URL か。
+pub fn is_origin(url: str) -> bool { url_origin(url) is .Some(o) && o.len() == url.len() }
+
+priv fn is_authority(a: [u8]) -> bool {
+    if a.len() == 0 { return false }
+    let host_end: u64 = 0
+    if a[0] == '[' {
+        while host_end < a.len() && a[host_end] != ']' { host_end += 1 }
+        // `[::1]` が最短。
+        if host_end == a.len() || host_end < 3 { return false }
+        for c in a[1..host_end] { if !(is_hex_lower(c) || c == ':' || c == '.') { return false } }
+        host_end += 1
+    } else {
+        while host_end < a.len() && a[host_end] != ':' { host_end += 1 }
+        if host_end == 0 || a[0] == '.' || a[0] == '-' { return false }
+        for c in a[..host_end] { if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-' || c == '.') { return false } }
+    }
+    if host_end == a.len() { return true }
+    a[host_end] == ':' && is_port(a[host_end + 1..])
+}
+
+priv fn is_hex_lower(c: u8) -> bool { c >= '0' && c <= '9' || c >= 'a' && c <= 'f' }
+
+priv fn is_port(p: [u8]) -> bool {
+    if p.len() == 0 || p.len() > 5 || p[0] == '0' { return false }
+    let n: u32 = 0
+    for c in p {
+        if c < '0' || c > '9' { return false }
+        n = n * 10 + (c - '0').to_u32()
+    }
+    n <= 65_535
+}
+
+priv fn is_url_path(p: [u8]) -> bool {
+    // 直前の `/` からの文字数と、それがすべて `.` か。
+    let len: u64 = 0
+    let dots = true
+    for i in 0..p.len() {
+        let c = p[i]
+        if c == '/' {
+            if len > 0 && dots { return false }
+            len = 0
+            dots = true
+            continue
+        }
+        if !(is_alphanumeric(c) || c == '-' || c == '_' || c == '.' || c == '~') { return false }
+        len += 1
+        if c != '.' { dots = false }
+    }
+    len == 0 || !dots
+}

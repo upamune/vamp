@@ -743,3 +743,20 @@ test "routing and the paid decision allocate nothing" {
         assert route_once(t, runtime, req) == 2
     }
 }
+
+test "user prices override the catalog but not the connection" {
+    let mine = ModelPricing { base: flat_rates(7) }
+    let entries: Vec<CatalogEntry> = [
+        CatalogEntry { provider: "anthropic", model: "claude-opus-5-6", pricing: mine },
+        CatalogEntry { provider: "local", model: "tiny", pricing: mine },
+    ]
+    let t = RoutingTable.with_catalog([conn(0, .Paid), priced(conn(1, .Paid), 9)], entries)?
+    assert t.pricing(0, MODEL) == .Some(mine)
+    assert t.pricing(1, MODEL) == .Some(ModelPricing { base: flat_rates(9) })
+    assert t.pricing(0, "local/tiny") == .Some(mine)
+    assert t.pricing(0, "local/other") is .None
+    assert t.pricing(2, MODEL) is .None
+    // 単価を足しただけでは、接頭辞のない名前をそのモデルとは解釈しない。
+    assert (try t.resolve_model("tiny")).err() == .Some(.Unknown)
+    assert RoutingTable.new([conn(0, .Paid)])?.pricing(0, MODEL) == catalog_pricing("", MODEL)
+}

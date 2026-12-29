@@ -20,6 +20,14 @@ pub fn StickySessions.new(options: StickyOptions, key: std.crypto.SipKey) -> Sti
 
 pub fn StickySessions.len(s: StickySessions) -> u64 { s.entries.len() }
 
+/// 設定を差し替える。既存の対応は残し、上限を超える分は次の `bind` から捨てる。
+pub fn StickySessions.set_options(mut s: StickySessions, options: StickyOptions) { s.options = options }
+
+/// `keep` が偽を返す接続への対応を捨てる。
+pub fn StickySessions.retain_connections(mut s: StickySessions, keep: str -> bool from { keep }) {
+    s.entries.retain { _, e => keep(e.connection) }
+}
+
 /// 固定先の接続 ID。期限切れなら `.None`。
 pub fn StickySessions.lookup(s: StickySessions, thread: str, model: str, now_ms: u64) -> Option<view str> {
     let .Some(key) = sticky_key(thread, model) else { return .None }
@@ -31,7 +39,10 @@ pub fn StickySessions.lookup(s: StickySessions, thread: str, model: str, now_ms:
 pub fn StickySessions.bind(mut s: StickySessions, thread: str, model: str, connection: str, now_ms: u64) {
     let .Some(key) = sticky_key(thread, model) else { return }
     if s.options.capacity == 0 { return }
-    if !s.entries.contains(key) && s.entries.len() >= s.options.capacity { s.evict(now_ms) }
+    // 上限を下げた直後は超過が 1 件とは限らないので、空きができるまで捨てる。
+    if !s.entries.contains(key) {
+        while s.entries.len() >= s.options.capacity { s.evict(now_ms) }
+    }
     s.entries.insert(move key, StickyEntry { connection: connection.clone(), used_at_ms: now_ms })
 }
 

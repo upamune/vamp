@@ -1,0 +1,36 @@
+namespace vamp.store
+
+priv fn origin(url: str) -> str { (url_origin(url) ?? "").to_owned() }
+
+test "origins keep the scheme, host and port" {
+    assert origin("https://api.anthropic.com") == "https://api.anthropic.com"
+    assert origin("https://api.openai.com/v1") == "https://api.openai.com"
+    assert origin("http://127.0.0.1:11434/v1/") == "http://127.0.0.1:11434"
+    assert origin("http://[::1]:8080/v1") == "http://[::1]:8080"
+    assert is_origin("https://api.anthropic.com") && !is_origin("https://api.anthropic.com/")
+}
+
+test "ambiguous URLs are refused" {
+    for url in [
+        "", "api.test", "ftp://api.test", "HTTPS://api.test", "https://", "https:///v1", "https://API.test",
+        "https://user@api.test", "https://api.test@evil.test", "https://api.test:0", "https://api.test:99999", "https://api.test:",
+        "https://api.test:80a", "https://api.test/v1?x=1", "https://api.test/#x", "https://api.test/../x", "https://api.test/.",
+        "https://api.test/a b", "https://api.test\n", "https://api.test\\@evil.test", "https://[::1", "https://[]", "https://[::1]x", "https://例.test",
+        "https://api.test/%2e%2e/",
+    ] {
+        assert url_origin(url) is .None
+    }
+}
+
+/// 受け付けた URL の送信先は正規形で、その後に続くのはパスだけか。拒否した URL なら常に真。
+priv fn origin_is_canonical(url: str) -> bool {
+    let .Some(origin) = url_origin(url) else { return true }
+    for bad in ["@", "?", "#", "\\", " ", "\n"] { if url.contains(bad) { return false } }
+    url.starts_with(origin) && is_origin(origin) && (url.len() == origin.len() || url[origin.len()..].starts_with("/"))
+}
+
+test "an accepted origin is a canonical prefix of its url (fuzz)" (seed: u64, mut t: std.Tape) {
+    let url = ["", "http://", "https://", "https://a.test"][t.pick(4)].clone()
+    for _ in 0..t.pick(16) { url.push(["a", "0", ".", "..", ":", "8", "/", "@", "?", "#", "[", "]", "%", "\\", "A", " ", "\n", "あ"][t.pick(18)]) }
+    assert origin_is_canonical(url)
+}

@@ -59,7 +59,29 @@ pub struct AccountUsage {
 @derive(Eq, Hash, Show)
 pub struct Reservation { priv day: u64, priv month: u64, priv load: Load }
 
-/// 永続化した使用済み額から復元する。再起動前の予約は引き継がない。
+/// 永続化する使用済み額。予約中の分は含まない。`day` と `month` は期間の通し番号。
+@derive(Copy, Eq, Show)
+pub struct BudgetSpent {
+    pub day: u64 = 0
+    pub daily_micros: u64 = 0
+    pub month: u64 = 0
+    pub monthly_micros: u64 = 0
+}
+
+pub fn AccountUsage.spent(u: AccountUsage) -> BudgetSpent {
+    BudgetSpent { day: u.day.period, daily_micros: u.day.spent, month: u.month.period, monthly_micros: u.month.spent }
+}
+
+/// `spent` の値から復元する。終わった期間の額は捨てる。
+///
+/// 保存した期間が今より新しければ（時計が戻った場合）、額を今の期間に計上し、予算を余分に使わせない。
+pub fn AccountUsage.resume(saved: BudgetSpent, now_ms: u64) -> AccountUsage {
+    let daily: u64 = if saved.day >= day_index(now_ms) { saved.daily_micros } else { 0 }
+    let monthly: u64 = if saved.month >= month_index(now_ms) { saved.monthly_micros } else { 0 }
+    AccountUsage.restored(daily, monthly, now_ms)
+}
+
+/// 今の期間の使用済み額から復元する。再起動前の予約は引き継がない。
 pub fn AccountUsage.restored(daily_spent: u64, monthly_spent: u64, now_ms: u64) -> AccountUsage {
     AccountUsage {
         day: PeriodUsage { period: day_index(now_ms), spent: daily_spent }

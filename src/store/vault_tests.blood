@@ -1,0 +1,250 @@
+/// 鍵・トークン・平文はすべてダミー値。ファイルは終了時に消える一時ディレクトリに置く。
+namespace vamp.store
+
+priv const HEX_KEY: str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+priv const HEX_KEY_AS_BASE64: str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
+priv const OTHER_KEY: str = "101112131415161718191a1b1c1d1e1f000102030405060708090a0b0c0d0e0f"
+priv const DUMMY_SECRET: str = "dummy-api-key-0123456789-abcdefgh"
+
+priv fn api_label(ref_id: str) -> SecretLabel {
+    SecretLabel { field: .ApiKey, ref_id: ref_id.clone(), origin: "https://api.test" }
+}
+
+/// 開けたら閉じて `.None`、失敗したら理由を返す。
+priv fn key_error(r: Result<(), VaultError>) -> Option<VaultError> { r.err() }
+
+priv fn check_text(text: str) fails { VaultError } { Vault.close(Vault.from_text(text)?) }
+
+priv fn check_file(path: str) needs { std.sys.Fs } fails { VaultError } { Vault.close(Vault.from_file(path)?) }
+
+priv fn check_open(path: str) needs { std.sys.Env, std.sys.Fs } fails { VaultError } { Vault.close(Vault.open(path)?) }
+
+/// 復号できたら平文が一致するか、できなければ理由。
+priv fn check_unseal(v: Vault, label: SecretLabel, nonce: [u8], ciphertext: [u8], want: str) -> bool fails { VaultError } {
+    let plain = v.unseal(label, nonce, ciphertext)?
+    let same = std.crypto.ct_eq(plain.expose_bytes(), want)
+    std.crypto.Secret.wipe(move plain)
+    same
+}
+
+priv fn write_with_mode(path: str, text: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text)?
+    std.sys.set_file_mode(fd, mode)?
+}
+
+test "secrets round-trip with a fresh nonce each time" {
+    provide { std.sys.Random.Live } {
+        let v = Vault.from_text(HEX_KEY)?
+        defer Vault.close(move v)
+        let label = api_label("anthropic-main")
+        let nonces: Set<Vec<u8>> = Set.new()
+        for _ in 0..200 {
+            let s = v.seal(label, DUMMY_SECRET)?
+            assert s.nonce.len() == 12
+            assert s.ciphertext.len() == DUMMY_SECRET.len() + 16
+            assert check_unseal(v, label, s.nonce, s.ciphertext, DUMMY_SECRET)?
+            assert nonces.insert(s.nonce.clone())
+        }
+    }
+}
+
+test "tampering, a wrong key and a wrong label are all rejected" {
+    provide { std.sys.Random.Live } {
+        let v = Vault.from_text(HEX_KEY)?
+        defer Vault.close(move v)
+        let label = api_label("anthropic-main")
+        let s = v.seal(label, DUMMY_SECRET)?
+        for i in 0..s.ciphertext.len() {
+            let bad = s.ciphertext.clone()
+            bad[i] = bad[i] ^ 1
+            assert (try check_unseal(v, label, s.nonce, bad, DUMMY_SECRET)) is .Err(.Rejected)
+        }
+        for i in 0..s.nonce.len() {
+            let bad = s.nonce.clone()
+            bad[i] = bad[i] ^ 1
+            assert (try check_unseal(v, label, bad, s.ciphertext, DUMMY_SECRET)) is .Err(.Rejected)
+        }
+        for n in [0u64, 1, 16, s.ciphertext.len() - 1] {
+            assert (try check_unseal(v, label, s.nonce, s.ciphertext.view_of()[..n], DUMMY_SECRET)) is .Err(.Rejected)
+        }
+        assert (try check_unseal(v, label, s.nonce.view_of()[..11], s.ciphertext, DUMMY_SECRET)) is .Err(.Rejected)
+
+        let labels: Vec<SecretLabel> = [
+            api_label("anthropic-other"),
+            SecretLabel { field: .OAuthAccess, ref_id: "anthropic-main", origin: "https://api.test" },
+            SecretLabel { field: .OAuthRefresh, ref_id: "anthropic-main", origin: "https://api.test" },
+            SecretLabel { field: .ApiKey, ref_id: "anthropic-main", origin: "https://evil.test" },
+        ]
+        for other in labels {
+            assert (try check_unseal(v, other, s.nonce, s.ciphertext, DUMMY_SECRET)) is .Err(.Rejected)
+        }
+
+        let wrong = Vault.from_text(OTHER_KEY)?
+        defer Vault.close(move wrong)
+        assert (try check_unseal(wrong, label, s.nonce, s.ciphertext, DUMMY_SECRET)) is .Err(.Rejected)
+    }
+}
+
+test "empty, oversized and mislabeled secrets are refused before sealing" {
+    provide { std.sys.Random.Live } {
+        let v = Vault.from_text(HEX_KEY)?
+        defer Vault.close(move v)
+        assert (try v.seal(api_label("a"), "")).err() == .Some(.EmptySecret)
+        let long = Vec.filled<u8>(MAX_SECRET_LEN + 1, 'x')
+        assert (try v.seal(api_label("a"), long)).err() == .Some(.SecretTooLong)
+        for id in ["", "a:b", "a\nb", "a b", "-a", "あ"] {
+            assert (try v.seal(api_label(id), "x")).err() == .Some(.InvalidLabel)
+        }
+        let label = SecretLabel { field: .ApiKey, ref_id: "a", origin: "https://api.test/v1" }
+        assert (try v.seal(label, "x")).err() == .Some(.InvalidLabel)
+    }
+}
+
+test "the master key accepts exactly hex or padded base64 of 32 bytes" {
+    provide { std.sys.Random.Live } {
+        let a = Vault.from_text(HEX_KEY)?
+        defer Vault.close(move a)
+        let b = Vault.from_text(HEX_KEY_AS_BASE64)?
+        defer Vault.close(move b)
+        let s = a.seal(api_label("same"), DUMMY_SECRET)?
+        assert check_unseal(b, api_label("same"), s.nonce, s.ciphertext, DUMMY_SECRET)?
+    }
+    let malformed: Vec<str> = [
+        "", " ", "password", HEX_KEY[1..].clone(), "${HEX_KEY}0", " $HEX_KEY", "$HEX_KEY\n",
+        "g${HEX_KEY[1..]}", HEX_KEY_AS_BASE64[..43].clone(), "$HEX_KEY_AS_BASE64=",
+        // 31 バイトと 33 バイト。
+        "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHg==", "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g",
+    ]
+    for text in malformed { assert key_error(try check_text(text)) == .Some(.KeyMalformed) }
+    assert key_error(try check_text("0000000000000000000000000000000000000000000000000000000000000000")) == .Some(.KeyWeak)
+}
+
+test "a key file must be a regular file private to its owner" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("vamp-key")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        let good = dir.join("good.key")?
+        write_with_mode(good, "$HEX_KEY\n", 0o600)?
+        assert key_error(try check_file(good)) is .None
+        let read_only = dir.join("read-only.key")?
+        write_with_mode(read_only, HEX_KEY, 0o400)?
+        assert key_error(try check_file(read_only)) is .None
+
+        for mode in [0o644u32, 0o640, 0o604, 0o620, 0o602, 0o610, 0o601, 0o666] {
+            let path = dir.join("mode-$mode.key")?
+            write_with_mode(path, HEX_KEY, mode)?
+            assert key_error(try check_file(path)) == .Some(.KeyFilePermissions(mode.to_u16()))
+        }
+
+        assert key_error(try check_file(dir.join("absent.key")?)) == .Some(.KeyMissing)
+        let link = dir.join("link.key")?
+        std.sys.Fs.symlink(good, link)?
+        assert key_error(try check_file(link)) is .Some(.KeyFileIo(_))
+        assert key_error(try check_file(dir.path())) is .Some(.KeyFileInvalid | .KeyFileIo(_))
+        let long = dir.join("long.key")?
+        write_with_mode(long, "$HEX_KEY$HEX_KEY\n", 0o600)?
+        assert key_error(try check_file(long)) == .Some(.KeyFileInvalid)
+        let garbage = dir.join("garbage.key")?
+        write_with_mode(garbage, "not-a-key", 0o600)?
+        assert key_error(try check_file(garbage)) == .Some(.KeyMalformed)
+    }
+}
+
+test "a generated key file is 0600, usable and never overwritten" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("vamp-key")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("config/vamp/master.key")?
+        generate_key_file(path)?
+        assert std.sys.Fs.stat(path)?.mode & 0o7777 == 0o600
+        assert std.sys.Fs.stat(dir.join("config/vamp")?)?.mode & 0o7777 == 0o700
+        assert key_error(try check_file(path)) is .None
+
+        let before = std.sys.Fs.read(path)?
+        let refused = try { generate_key_file(path)?; false } catch {
+            VaultError.KeyFileExists => true
+            _ => ?
+        }
+        assert refused
+        assert std.sys.Fs.read(path)? == before
+
+        let other = dir.join("config/vamp/other.key")?
+        generate_key_file(other)?
+        assert std.sys.Fs.read(other)? != before
+    }
+}
+
+test "a missing or broken master key never falls back" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("vamp-key")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let good = dir.join("good.key")?
+        write_with_mode(good, HEX_KEY, 0o600)?
+        provide { std.sys.Env.Empty } {
+            assert key_error(try check_open(dir.join("absent.key")?)) == .Some(.KeyMissing)
+            assert key_error(try check_open(good)) is .None
+        }
+        // 正しい鍵ファイルがあっても、不正な環境変数は無視しない。
+        for bad in ["", "short"] {
+            provide { std.sys.Env.Fixed(std.sys.EnvMap.from([(MASTER_KEY_VAR, bad.clone())])?) } {
+                assert key_error(try check_open(good)) == .Some(.KeyMalformed)
+            }
+        }
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([(MASTER_KEY_VAR, HEX_KEY)])?) } {
+            assert key_error(try check_open(dir.join("absent.key")?)) is .None
+        }
+    }
+}
+
+test "masks reveal at most the first three and last four characters" (seed: u64, mut t: std.Tape) {
+    let n = t.uint_span(1, 80)
+    let secret = ""
+    for _ in 0..n { secret.push(["a", "Z", "7", "-", "_"][t.pick(5)]) }
+    let masked = mask_secret(secret)
+    assert !masked.contains(secret)
+    if n < 24 {
+        assert masked == "********"
+    } else {
+        assert masked == "${secret[..3]}****${secret[n - 4..]}"
+    }
+}
+
+test "masks hide secrets with unprintable bytes completely" {
+    assert mask_secret("dummy key with spaces 0123456789") == "********"
+    assert mask_secret("dummy-key-改行なし-0123456789") == "********"
+    assert mask_secret("") == "********"
+}
+
+priv fn token_error(move client: Option<str>, move admin: Option<str>) -> Option<TokenConfigError> {
+    (try AuthTokens.new(move client, move admin)).err()
+}
+
+test "listener tokens must be present, sendable and different" {
+    let c = "dummy-client-token"
+    let a = "dummy-admin-token"
+    assert token_error(.None, .Some(a.clone())) == .Some(.ClientMissing)
+    assert token_error(.Some(""), .Some(a.clone())) == .Some(.ClientMissing)
+    assert token_error(.Some(c.clone()), .None) == .Some(.AdminMissing)
+    assert token_error(.Some(c.clone()), .Some("")) == .Some(.AdminMissing)
+    assert token_error(.Some(c.clone()), .Some(c.clone())) == .Some(.Identical)
+    assert token_error(.Some(" "), .Some(a.clone())) == .Some(.ClientInvalid)
+    assert token_error(.Some(c.clone()), .Some("a\nb")) == .Some(.AdminInvalid)
+    assert token_error(.Some(c.clone()), .Some("トークン")) == .Some(.AdminInvalid)
+    assert token_error(.Some(c.clone()), .Some(a.clone())) is .None
+}
+
+test "each token only opens its own surface" {
+    let map = std.sys.EnvMap.from([(CLIENT_TOKEN_VAR, "dummy-client-token"), (ADMIN_TOKEN_VAR, "dummy-admin-token")])?
+    provide { std.sys.Env.Fixed(move map) } {
+        let t = AuthTokens.from_env()?
+        assert t.is_client("dummy-client-token") && !t.is_admin("dummy-client-token")
+        assert t.is_admin("dummy-admin-token") && !t.is_client("dummy-admin-token")
+        for wrong in ["", "dummy", "dummy-client-tokem", "dummy-client-token "] {
+            assert !t.is_client(wrong) && !t.is_admin(wrong)
+        }
+    }
+    provide { std.sys.Env.Empty } { assert (try AuthTokens.from_env()).err() == .Some(.ClientMissing) }
+}

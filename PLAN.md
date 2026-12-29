@@ -282,6 +282,15 @@ upamune/vamp/
 - **SQLite の既定値**　`sql.sqlite.Open` の `readers` は既定 0。並行リーダーは `readers: 4` と明示する。
 - **テストの置き場所**　`foo.blood` の隣に `foo_tests.blood` を置く。公式パッケージの疎通確認と、`verify`・PBT・`@budget`・`blood bench` の雛形は `src/smoke/` にある。
 
+### Phase 2 で決めた差異
+
+- **認証情報と送信先の対応**　`credentials` 表を加え、認証情報ごとに送ってよい送信先（`origin`）を 1 つ保存する。接続の登録時に照合し、暗号化の AAD にも含める。登録時と違う送信先では復号に失敗する。
+- **DB を開く手順**　リーダーは、開いた時点で WAL の DB ファイルがないと作られない。`prepare_database` で先にファイルを作り、その後 `open_options` で開いて `configure_session` を呼ぶ。
+- **`synchronous = FULL`**　既定の `NORMAL` は電源断で直近のコミットを失う。更新後の OAuth リフレッシュトークンを失わないよう `FULL` にする。
+- **スナップショットのロック**　`std.sync.Shared` の参照を `Mutex` の下で取得・差し替える。ロックフリーではないが、ロック中に行うのは参照数の増減だけ。稼働状態は別の 1 つの `Mutex` で守る。
+- **保存の経路**　使用量は有界キューに入れ、満杯なら捨てて数える。予算の消費額・利用枠・認証エラーはキューに流さず、変わった接続の最新値だけを同じトランザクションで保存する。異常終了では、最後の保存（通常 1 秒以内）より後の分を失う。
+- **ファイルの分割**　`src/store/` に `credentials`・`usage`・`audit`・`names`・`url`・`runtime`・`writer` を加える。
+
 ---
 
 ## 8. 段階的実装ロードマップ（`main` へ順次プッシュ）

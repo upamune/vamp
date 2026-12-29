@@ -1,0 +1,195 @@
+/// 使用量の記録と集計。
+///
+/// 会話本文・プロンプト・応答・上流のエラー文は、型の上でも表の上でも置き場所がない（`NO_CONTENT`）。
+namespace vamp.store
+
+/// 1 件の数値の上限。上流が申告した異常な値で、保存や合計を溢れさせないため。
+priv const MAX_METRIC: u64 = 1_000_000_000_000
+
+/// 1 リクエストの結果。フォールバックした場合は、最後に試した接続の分だけを記録する。
+@derive(Eq, Show)
+pub struct UsageEvent {
+    pub ts_ms: u64
+    /// 接続を選べなかったときは空。
+    pub connection_id: str = ""
+    pub model: str
+    pub upstream_model: str = ""
+    pub protocol: vamp.core.WireProtocol
+    pub status_code: u16
+    pub fallback_count: u8 = 0
+    pub ttft_ms: Option<u64> = .None
+    pub latency_ms: u64 = 0
+    pub tokens: vamp.core.TokenUsage = vamp.core.TokenUsage {}
+    /// 単価が不明なら `.None`。0 とは区別する。
+    pub cost_micros: Option<u64> = .None
+    pub error: Option<ErrorKind> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum UsageGroup { Total, Day, Connection, Model }
+
+/// `from_ms` 以上 `to_ms` 未満。
+@derive(Eq, Show)
+pub struct UsageFilter {
+    pub from_ms: u64 = 0
+    pub to_ms: u64
+    pub connection_id: Option<str> = .None
+    pub model: Option<str> = .None
+}
+
+/// `bucket` は `UsageGroup` に応じて、`total`・UTC の日付・接続 ID・モデル ID のどれか。
+@derive(sql.Row, Eq, Show)
+pub struct UsageTotals {
+    pub bucket: str
+    pub requests: u64
+    pub errors: u64
+    /// 429 と 402。
+    pub rate_limited: u64
+    pub fallbacks: u64
+    pub input_tokens: u64
+    pub output_tokens: u64
+    pub cache_read_tokens: u64
+    pub cache_write_tokens: u64
+    pub cache_write_long_tokens: u64
+    /// 単価が分かるリクエストだけの合計。
+    pub cost_micros: u64
+    /// 単価が不明なリクエストの数。
+    pub unpriced: u64
+}
+
+@derive(sql.Row)
+priv struct UsageRow {
+    priv ts_ms: u64
+    priv connection_id: str
+    priv model: str
+    priv upstream_model: str
+    priv protocol: str
+    priv status_code: u16
+    priv fallback_count: u8
+    priv ttft_ms: Option<u64>
+    priv latency_ms: u64
+    priv input_tokens: u64
+    priv output_tokens: u64
+    priv cache_read_tokens: u64
+    priv cache_write_tokens: u64
+    priv cache_write_long_tokens: u64
+    priv cost_micros: Option<u64>
+    priv error_kind: Option<str>
+}
+
+/// 保存を待つ 1 件。`id` は保存前に決めるので、同じ内容を書き直しても重複しない。
+priv struct PendingEvent { priv id: u64, priv event: UsageEvent }
+
+/// 数値を保存できる範囲に収め、識別子の形をしていない名前を消す。
+///
+/// モデル名はクライアントが送る値なので、そのまま残すと任意の文章を保存できてしまう。
+priv fn sanitized(move e: UsageEvent) -> UsageEvent {
+    if !is_ref_id(e.connection_id) { e.connection_id = "" }
+    if !vamp.core.is_model_id(e.model) { e.model = "" }
+    if !vamp.core.is_model_id(e.upstream_model) { e.upstream_model = "" }
+    let t = e.tokens
+    e.ts_ms = to_int(e.ts_ms)
+    e.latency_ms = metric(e.latency_ms)
+    e.ttft_ms = if e.ttft_ms is .Some(n) { .Some(metric(n)) } else { .None }
+    e.cost_micros = if e.cost_micros is .Some(n) { .Some(metric(n)) } else { .None }
+    e.tokens = vamp.core.TokenUsage {
+        input: metric(t.input)
+        output: metric(t.output)
+        cache_read: metric(t.cache_read)
+        cache_write: metric(t.cache_write)
+        cache_write_long: metric(t.cache_write_long)
+    }
+    e
+}
+
+priv fn metric(n: u64) -> u64 { std.num.min(n, MAX_METRIC) }
+
+/// まとめて書く。すでに書いた `id` は飛ばす。
+priv fn insert_events(tx: sql.Tx, events: [PendingEvent]) needs { sql.Db } fails { sql.Error } {
+    if events.len() == 0 { return }
+    let b = sql.Batch.with_capacity(events.len())
+    for p in events {
+        let e = p.event
+        let t = e.tokens
+        let protocol = protocol_name(e.protocol)
+        let error: Option<str> = if e.error is .Some(kind) { .Some(error_kind_name(kind)) } else { .None }
+        let _ = b.exec(sql"INSERT INTO usage_events(
+                id, ts_ms, connection_id, model, upstream_model, protocol, status_code, fallback_count, ttft_ms, latency_ms,
+                input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cache_write_long_tokens, cost_micros, error_kind)
+            VALUES(
+                ${p.id}, ${e.ts_ms}, ${e.connection_id}, ${e.model}, ${e.upstream_model}, $protocol, ${e.status_code}, ${e.fallback_count},
+                ${e.ttft_ms}, ${e.latency_ms}, ${t.input}, ${t.output}, ${t.cache_read}, ${t.cache_write}, ${t.cache_write_long},
+                ${e.cost_micros}, $error)
+            ON CONFLICT(id) DO NOTHING")
+    }
+    let _ = b.run_in(tx)?
+}
+
+/// `get_usage` 用の集計。該当するリクエストがない区分は返さない。
+pub fn usage_totals(group: UsageGroup, filter: UsageFilter) -> Vec<UsageTotals> needs { sql.Db } fails { sql.Error } {
+    let bucket = match group {
+        .Total => sql"'total'"
+        .Day => sql"date(ts_ms / 1000, 'unixepoch')"
+        .Connection => sql"connection_id"
+        .Model => sql"model"
+    }
+    let where_clause = sql.where_all([
+        sql"ts_ms >= ${to_int(filter.from_ms)}",
+        sql"ts_ms < ${to_int(filter.to_ms)}",
+        sql.opt(filter.connection_id) { id => sql"connection_id = $id" },
+        sql.opt(filter.model) { m => sql"model = $m" },
+    ])
+    sql"SELECT $bucket AS bucket,
+            count(*) AS requests,
+            count(error_kind) AS errors,
+            count(*) FILTER (WHERE error_kind IN ('rate_limited', 'quota_exhausted')) AS rate_limited,
+            sum(fallback_count) AS fallbacks,
+            sum(input_tokens) AS input_tokens,
+            sum(output_tokens) AS output_tokens,
+            sum(cache_read_tokens) AS cache_read_tokens,
+            sum(cache_write_tokens) AS cache_write_tokens,
+            sum(cache_write_long_tokens) AS cache_write_long_tokens,
+            coalesce(sum(cost_micros), 0) AS cost_micros,
+            count(*) - count(cost_micros) AS unpriced
+        FROM usage_events $where_clause GROUP BY 1 ORDER BY 1".query_as<UsageTotals>()?
+}
+
+/// `get_recent_requests` 用のメタデータ。新しい順。
+pub fn recent_requests(limit: u64) -> Vec<UsageEvent> needs { sql.Db } fails { sql.Error, RepoError } {
+    let n = std.num.min(limit, MAX_LIST_LEN)
+    let rows = sql"SELECT ts_ms, connection_id, model, upstream_model, protocol, status_code, fallback_count, ttft_ms, latency_ms,
+            input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cache_write_long_tokens, cost_micros, error_kind
+        FROM usage_events ORDER BY ts_ms DESC, id DESC LIMIT $n".query_as<UsageRow>()?
+    let out: Vec<UsageEvent> = []
+    for r in rows { out.push(decode_usage(r)?) }
+    out
+}
+
+priv fn decode_usage(r: UsageRow) -> UsageEvent fails { RepoError } {
+    let .Some(protocol) = protocol_from(r.protocol) else { fail .Corrupt { table: "usage_events", id: "${r.ts_ms}" } }
+    let error: Option<ErrorKind> = .None
+    if r.error_kind is .Some(name) {
+        error = error_kind_from(name)
+        if error is .None { fail .Corrupt { table: "usage_events", id: "${r.ts_ms}" } }
+    }
+    UsageEvent {
+        ts_ms: r.ts_ms
+        connection_id: r.connection_id.clone()
+        model: r.model.clone()
+        upstream_model: r.upstream_model.clone()
+        protocol
+        status_code: r.status_code
+        fallback_count: r.fallback_count
+        ttft_ms: r.ttft_ms
+        latency_ms: r.latency_ms
+        tokens: vamp.core.TokenUsage {
+            input: r.input_tokens
+            output: r.output_tokens
+            cache_read: r.cache_read_tokens
+            cache_write: r.cache_write_tokens
+            cache_write_long: r.cache_write_long_tokens
+        }
+        cost_micros: r.cost_micros
+        error
+    }
+}

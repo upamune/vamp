@@ -1,0 +1,168 @@
+/// 使用量と稼働状態の非同期保存。
+///
+/// リクエストの処理は、件数に上限のあるキューへ待たずに入れるだけにする。バックグラウンドの `Hub.run` がまとめて保存する。
+/// 予算の消費額はキューに流さず、変わった接続の最新値だけを保存する。キューが満杯でも消費額は失われない。
+namespace vamp.store
+
+/// 満杯の間に届いた使用量は捨てて数える。
+priv const QUEUE_CAPACITY: u64 = 8_192
+/// 1 回のトランザクションで書く件数。これだけたまったら、間隔を待たずに書く。
+priv const BATCH_SIZE: u64 = 256
+priv const FLUSH_INTERVAL_NS: u64 = 1_000_000_000
+/// 終了時に書き込みを試す回数。1 回につき DB のロックを最大 `busy_ms` × `WRITE_ATTEMPTS` 待つ。
+priv const CLOSE_ATTEMPTS: u64 = 3
+priv const WRITE_ATTEMPTS: u64 = 3
+
+priv struct WriterState {
+    /// 書き込みに失敗し、次に書き直す分。
+    priv pending: Vec<PendingEvent> = []
+    priv last_id: u64
+}
+
+priv struct Counters {
+    priv persisted: std.sync.Atomic<u64>
+    priv dropped: std.sync.Atomic<u64>
+    priv lost: std.sync.Atomic<u64>
+    priv failures: std.sync.Atomic<u64>
+    priv reload_failures: std.sync.Atomic<u64>
+}
+
+@derive(Copy, Eq, Show)
+pub struct HubStats {
+    /// キューで待っている件数。
+    pub queued: u64
+    pub persisted: u64
+    /// キューが満杯か終了後だったので受け付けなかった件数。
+    pub dropped: u64
+    /// 受け付けたが保存できなかった件数。
+    pub lost: u64
+    /// 失敗した書き込みの回数。
+    pub failures: u64
+    /// `run` が期限付きの一時停止を解けなかった回数。解けるまで停止を続け、次の回でやり直す。
+    pub reload_failures: u64
+}
+
+priv fn new_counters() -> Counters {
+    Counters {
+        persisted: std.sync.Atomic.new(0u64)
+        dropped: std.sync.Atomic.new(0u64)
+        lost: std.sync.Atomic.new(0u64)
+        failures: std.sync.Atomic.new(0u64)
+        reload_failures: std.sync.Atomic.new(0u64)
+    }
+}
+
+/// 使用量を保存待ちに加える。待たない。受け付けなければ `false`。
+pub fn Hub.record_usage(h: Hub, move event: UsageEvent) -> bool {
+    match h.queue.try_send(sanitized(move event)) {
+        .Ok(_) => {
+            if h.queue.len() >= BATCH_SIZE { let _ = h.wake.try_send(()) }
+            true
+        }
+        .Err(_) => {
+            add(h.counters.dropped, 1)
+            false
+        }
+    }
+}
+
+/// 呼んだ時点でたまっている使用量と稼働状態をすべて書く。書いた使用量の件数を返す。
+///
+/// 失敗した分は次の `flush` で書き直す。同じ使用量を二度書くことはない。
+pub fn Hub.flush(h: Hub, now_ms: u64) -> u64 needs { sql.Db } fails { sql.Error } {
+    h.writer.with { mut w =>
+        let written: u64 = 0
+        // 書いている間に届いた分は次回に回し、ここで回り続けないようにする。
+        let target = h.queue.len() + w.pending.len()
+        loop {
+            h.fill(mut w)
+            let states = h.runtime.with { mut r => take_dirty(mut r) }
+            if w.pending.is_empty() && states.is_empty() { break }
+            let n = w.pending.len()
+            if (try write_batch(w.pending, states, now_ms)) is .Err(e) {
+                h.give_back(mut w, states, e)
+                fail e
+            }
+            w.pending = []
+            add(h.counters.persisted, n)
+            written += n
+            if written >= target { break }
+        }
+        written
+    }
+}
+
+/// `close` を呼ぶかスコープが取り消されるまで、使用量の保存と期限付きの一時停止の解除を続ける。最後に残りを書き切る。
+pub fn Hub.run(h: Hub) needs { sql.Db, std.sys.Clock } {
+    loop {
+        let signal = h.wake.recv_timeout(FLUSH_INTERVAL_NS)
+        if signal is .Err(.Closed) || std.tasks.scope_cancelled() { break }
+        // 失敗は `stats` に数えてある。次の回でやり直す。
+        let _ = (try h.flush(now_ms())).ok()
+        let reloaded: Option<bool> = try h.reload_if_due(now_ms())
+        if reloaded is .None { add(h.counters.reload_failures, 1) }
+    }
+    h.close()
+    h.drain()
+}
+
+/// 新しい使用量の受け付けをやめ、`run` を終わらせる。何度呼んでもよい。
+pub fn Hub.close(h: Hub) {
+    h.queue.close()
+    h.wake.close()
+}
+
+/// 残りを書き切る。書けなければ `lost` に数えて捨てる。
+priv fn Hub.drain(h: Hub) needs { sql.Db, std.sys.Clock } {
+    for _ in 0..CLOSE_ATTEMPTS { if (try h.flush(now_ms())).is_ok() { return } }
+    h.writer.with { mut w =>
+        add(h.counters.lost, w.pending.len() + h.queue.len())
+        w.pending = []
+        while h.queue.try_recv() is .Ok(_) {}
+    }
+}
+
+pub fn Hub.stats(h: Hub) -> HubStats {
+    HubStats {
+        queued: h.queue.len()
+        persisted: h.counters.persisted.load(.Relaxed)
+        dropped: h.counters.dropped.load(.Relaxed)
+        lost: h.counters.lost.load(.Relaxed)
+        failures: h.counters.failures.load(.Relaxed)
+        reload_failures: h.counters.reload_failures.load(.Relaxed)
+    }
+}
+
+priv fn add(counter: std.sync.Atomic<u64>, n: u64) { let _ = counter.fetch_add(n, .Relaxed) }
+
+/// 書き直す分に続けて、キューから 1 回分になるまで取り出す。
+priv fn Hub.fill(h: Hub, mut w: WriterState) {
+    while w.pending.len() < BATCH_SIZE {
+        let .Ok(event) = h.queue.try_recv() else { return }
+        w.last_id += 1
+        w.pending.push(PendingEvent { id: w.last_id, event })
+    }
+}
+
+/// 値が原因の失敗は何度やり直しても通らず、後続を止め続けるので、その回の使用量を捨てて数える。
+priv fn Hub.give_back(h: Hub, mut w: WriterState, states: [StoredRuntime], e: sql.Error) {
+    h.runtime.with { mut r => mark_dirty(mut r, states) }
+    add(h.counters.failures, 1)
+    if e is .Constraint | .UniqueViolation | .ForeignKeyViolation | .Decode {
+        add(h.counters.lost, w.pending.len())
+        w.pending = []
+    }
+}
+
+priv fn write_batch(events: [PendingEvent], states: [StoredRuntime], now_ms: u64) needs { sql.Db } fails { sql.Error } {
+    sql.tx_retry_write(WRITE_ATTEMPTS) { mut tx =>
+        try {
+            insert_events(tx, events)?
+            save_runtime(tx, states, now_ms)?
+        }
+    }?
+}
+
+priv fn last_event_id() -> u64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT coalesce(max(id), 0) FROM usage_events".scalar<u64>()?
+}

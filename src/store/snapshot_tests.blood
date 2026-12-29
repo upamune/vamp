@@ -1,0 +1,360 @@
+/// スナップショットの差し替え、予約と精算、非同期の保存。上流へは何も送らない。
+namespace vamp.store
+
+priv const MODEL: str = "local/tiny"
+priv const MINUTE: u64 = 60_000
+
+/// 入力・出力とも 1 トークン 1 マイクロ USD の従量課金接続。
+priv fn paid_spec(id: str) -> ConnectionSpec {
+    priced(ConnectionSpec { billing: .Paid, ..local_spec(id) })
+}
+
+priv fn priced(move s: ConnectionSpec) -> ConnectionSpec {
+    let r = vamp.core.Rates { input: 1_000_000, output: 1_000_000, cache_read: 0, cache_write: 0, cache_write_long: 0 }
+    s.pricing = .Some(vamp.core.ModelPricing { base: r })
+    s
+}
+
+priv fn add_paid(ids: [str], daily_micros: Option<u64>) needs { sql.Db } fails { sql.Error, RepoError } {
+    for id in ids {
+        add_connection(paid_spec(id), .None, stamp(0))?
+        set_account_limits(id, daily(daily_micros), stamp(0))?
+    }
+}
+
+priv fn daily(micros: Option<u64>) -> vamp.core.AccountLimits {
+    vamp.core.AccountLimits { budget: vamp.core.BudgetLimits { daily_micros: micros } }
+}
+
+priv fn input_of(thread: str, input_tokens: u64, max_output_tokens: u64) -> RouteInput {
+    RouteInput { model: MODEL, thread: thread.clone(), input_tokens, max_output_tokens }
+}
+
+priv fn tokens(input: u64, output: u64) -> Option<vamp.core.TokenUsage> { .Some(vamp.core.TokenUsage { input, output }) }
+
+/// 入力 10・出力上限 10 で始めた経路。
+priv fn start(h: Hub, thread: str, now_ms: u64) -> ActiveRoute fails { vamp.core.ModelError } {
+    h.begin_route(input_of(thread, 10, 10), now_ms)?
+}
+
+/// 1 回送り、`used` で精算する。使った接続の ID を返し、送れなければ `-`。
+priv fn send(h: Hub, thread: str, used: Option<vamp.core.TokenUsage>, now_ms: u64) -> str fails { vamp.core.ModelError } {
+    let route = start(h, thread, now_ms)?
+    defer ActiveRoute.release(move route)
+    send_on(h, mut route, used, now_ms)
+}
+
+priv fn send_on(h: Hub, mut route: ActiveRoute, used: Option<vamp.core.TokenUsage>, now_ms: u64) -> str {
+    let picked = try h.dispatch(mut route, now_ms)
+    match move picked {
+        .Ok(t) => {
+            let id = t.connection_id.clone()
+            h.succeed(route, move t, used, now_ms)
+            id
+        }
+        .Err(_) => "-"
+    }
+}
+
+/// 失敗後の動作の名前。送り直しの予約は `again` に従って、もう一度失敗させるか取り消す。
+priv fn fail_ticket(h: Hub, mut route: ActiveRoute, move t: Ticket, failure: vamp.core.Failure, used: Option<vamp.core.TokenUsage>, again: bool, now_ms: u64) -> str {
+    let after = h.record_failure(mut route, move t, failure, used, now_ms)
+    match move after {
+        .RefreshAuth(ticket) => {
+            if again { return "refresh,${fail_ticket(h, mut route, move ticket, failure, used, false, now_ms)}" }
+            h.cancel(move ticket, now_ms)
+            "refresh"
+        }
+        .TryNext => "next"
+        .Finish => "finish"
+    }
+}
+
+/// 最初の接続に `failure` を記録し、`接続>動作` を返す。
+priv fn send_failing(h: Hub, failure: vamp.core.Failure, again: bool, now_ms: u64) -> str fails { vamp.core.ModelError } {
+    let route = start(h, "", now_ms)?
+    defer ActiveRoute.release(move route)
+    let picked = try h.dispatch(mut route, now_ms)
+    match move picked {
+        .Ok(t) => {
+            let id = t.connection_id.clone()
+            "$id>${fail_ticket(h, mut route, move t, failure, tokens(0, 0), again, now_ms)}"
+        }
+        .Err(_) => "-"
+    }
+}
+
+priv fn base_urls(s: std.sync.Shared<Snapshot>) -> Vec<str> { s.with { snap => [m.base_url.clone() for m in snap.meta] } }
+
+priv fn spent_now(h: Hub, now_ms: u64) -> Vec<u64> { [a.spent.daily_micros for a in h.accounts(now_ms)] }
+
+test "a dispatched request is charged at its actual cost" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(memory_options()), std.sys.Random.Live } {
+        add_paid(["a", "b"], .Some(25))?
+        let h = Hub.open(NOW)?
+        defer Hub.release(move h)
+        assert send(h, "", tokens(10, 5), NOW)? == "a"
+        assert spent_now(h, NOW) == [15u64, 0]
+        // 残り 10 では上限見積もりの 20 を予約できない。
+        assert send(h, "", tokens(1, 1), NOW)? == "b"
+        // 使用量が分からなければ、予約した額をすべて計上する。
+        assert send(h, "", .None, NOW + DAY)? == "a"
+        assert spent_now(h, NOW + DAY) == [20u64, 2]
+        assert send(h, "", tokens(0, 0), NOW + DAY)? == "b"
+    }
+}
+
+test "flat-rate connections record tokens but no cost" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(memory_options()), std.sys.Random.Live } {
+        add_connection(priced(ConnectionSpec { billing: .Subscription, ..local_spec("sub") }), .None, stamp(0))?
+        let limits = vamp.core.AccountLimits { rate: vamp.core.RateLimits { input_tokens: .Some(100) } }
+        set_account_limits("sub", limits, stamp(0))?
+        let h = Hub.open(NOW)?
+        defer Hub.release(move h)
+        assert send(h, "", tokens(50, 5), NOW)? == "sub"
+        assert spent_now(h, NOW) == [0u64]
+        assert h.accounts(NOW)[0].usage_permille == 500
+    }
+}
+
+/// `n` 回送り、予約できた回数を返す。
+priv fn send_many(h: Hub, n: u64) -> u64 {
+    let sent: u64 = 0
+    for _ in 0..n { if (send(h, "", .None, NOW) ?? "") == "a" { sent += 1 } }
+    sent
+}
+
+test "concurrent requests never reserve more than the budget" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(memory_options()), std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // 1 件 20 マイクロ USD なので、ちょうど 100 件だけ通る。
+        add_paid(["a"], .Some(2_000))?
+        let h = Hub.open(NOW)?
+        defer Hub.release(move h)
+        let sent: u64 = 0
+        scope {
+            let t1 = fork { send_many(h, 40) }
+            let t2 = fork { send_many(h, 40) }
+            let t3 = fork { send_many(h, 40) }
+            let t4 = fork { send_many(h, 40) }
+            sent = std.tasks.Task.join_ok(move t1) + std.tasks.Task.join_ok(move t2) + std.tasks.Task.join_ok(move t3)
+                + std.tasks.Task.join_ok(move t4)
+        }
+        assert sent == 100
+        assert spent_now(h, NOW) == [2_000u64]
+    }
+}
+
+test "a request keeps its snapshot while settings are replaced" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(memory_options()), std.sys.Random.Live } {
+        add_locals(["a", "b"])?
+        let h = Hub.open(NOW)?
+        defer Hub.release(move h)
+        let old = h.snapshot()
+        defer std.sync.Shared.release(move old)
+        let route = start(h, "", NOW)?
+        defer ActiveRoute.release(move route)
+        remove_connection("a", stamp(1))?
+        update_connection(ConnectionSpec { base_url: "http://127.0.0.1:9", ..local_spec("b") }, stamp(1))?
+        assert h.reload(NOW)? == 2
+
+        assert base_urls(old) == ["http://127.0.0.1:11434", "http://127.0.0.1:11434"]
+        assert old.with { s => s.version } == 1
+        // 消した接続は、古い設定のまま動くリクエストからも選ばれない。残った接続には、古い設定のまま送る。
+        let t = h.dispatch(mut route, NOW)?
+        assert t.connection_id == "b"
+        assert t.fallback_count == 1
+        assert t.target == Target {
+            base_url: "http://127.0.0.1:11434", upstream_model: "tiny", protocol: .OpenAiChat, auth: .ApiKey, credential_ref: .None
+            allow_private_host: true
+        }
+        h.succeed(route, move t, tokens(1, 1), NOW)
+
+        let new = h.snapshot()
+        defer std.sync.Shared.release(move new)
+        assert base_urls(new) == ["http://127.0.0.1:9"]
+        assert new.with { s => s.version } == 2
+    }
+}
+
+test "reloading carries over spending, cooldowns, reservations and sticky threads" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(memory_options()), std.sys.Random.Live } {
+        add_paid(["a", "b"], .Some(100))?
+        let h = Hub.open(NOW)?
+        defer Hub.release(move h)
+        assert send(h, "thread-1", tokens(30, 0), NOW)? == "a"
+        assert send_failing(h, .RateLimited(.Some(NOW + MINUTE)), false, NOW)? == "a>next"
+        assert send(h, "thread-2", tokens(1, 0), NOW)? == "b"
+
+        let route = start(h, "", NOW)?
+        defer ActiveRoute.release(move route)
+
+        // 優先度を入れ替え、b の上限を下げる。
+        set_priority("b", 0, stamp(1))?
+        set_account_limits("b", daily(.Some(40)), stamp(1))?
+        let held = h.dispatch(mut route, NOW)?
+        let reloaded: Option<u64> = try h.reload(NOW)
+        assert reloaded == .Some(2)
+        let now = h.accounts(NOW)
+        assert [v.connection_id.clone() for v in now] == ["b", "a"]
+        assert [v.spent.daily_micros for v in now] == [1u64, 30]
+        assert now[1].cooldowns.len() == 1
+        // 予約中の 20 が残っているので、さらに 20 は新しい上限 40 を超える。
+        assert (send(h, "", tokens(1, 0), NOW) ?? "") == "-"
+        h.succeed(route, move held, tokens(2, 0), NOW)
+        assert spent_now(h, NOW) == [3u64, 30]
+        // 停止が解ければ、会話は優先度によらず元の接続に戻る。
+        assert send(h, "thread-1", tokens(0, 0), NOW + MINUTE)? == "a"
+        assert send(h, "thread-3", tokens(0, 0), NOW + MINUTE)? == "b"
+    }
+}
+
+test "a lowered limit also applies to requests that already started" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(memory_options()), std.sys.Random.Live } {
+        add_paid(["a", "b"], .Some(100))?
+        let h = Hub.open(NOW)?
+        defer Hub.release(move h)
+        let route = start(h, "", NOW)?
+        defer ActiveRoute.release(move route)
+        set_account_limits("a", daily(.Some(19)), stamp(1))?
+        let _ = h.reload(NOW)?
+        // 古い設定では a の予算に収まるが、今の上限 19 では 20 を予約できない。
+        assert send_on(h, mut route, .None, NOW) == "b"
+        assert spent_now(h, NOW) == [0u64, 20]
+    }
+}
+
+test "removed connections lose their state and do not pass it to a namesake" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(memory_options()), std.sys.Random.Live } {
+        add_paid(["a"], .Some(100))?
+        let h = Hub.open(NOW)?
+        defer Hub.release(move h)
+        assert send(h, "thread-1", tokens(30, 0), NOW)? == "a"
+        assert h.flush(NOW)? == 0
+        let route = start(h, "", NOW)?
+        defer ActiveRoute.release(move route)
+        let held = h.dispatch(mut route, NOW)?
+        errdefer h.cancel(move held, NOW)
+
+        remove_connection("a", stamp(1))?
+        let _ = h.reload(NOW)?
+        assert h.accounts(NOW).is_empty()
+        assert h.runtime.with { mut r => r.sticky.len() } == 0
+        add_paid(["a"], .Some(100))?
+        let _ = h.reload(NOW)?
+        // 前の接続で取った予約の精算は、作り直した接続に影響しない。
+        h.succeed(route, move held, .None, NOW)
+        assert spent_now(h, NOW) == [0u64]
+    }
+}
+
+test "a failed reload keeps the current settings and can be retried" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(memory_options()), std.sys.Random.Live } {
+        add_locals(["a"])?
+        let h = Hub.open(NOW)?
+        defer Hub.release(move h)
+        let _ = sql"UPDATE connections SET protocol = 'smtp'".exec()?
+        assert try { h.reload(NOW)?; false } catch { RepoError.Corrupt { .. } => true, _ => ? }
+        assert send(h, "", tokens(1, 1), NOW)? == "a"
+        let _ = sql"UPDATE connections SET protocol = 'openai-chat'".exec()?
+        assert h.reload(NOW)? == 2
+    }
+}
+
+test "failures stop a model and only OAuth gets one refresh" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(memory_options()), std.sys.Random.Live } {
+        add_connection(ConnectionSpec { auth: .OAuth, ..local_spec("oauth") }, .None, stamp(0))?
+        let h = Hub.open(NOW)?
+        defer Hub.release(move h)
+        // 更新前の 401 では止めず、同じ予約で送り直す。
+        assert send_failing(h, .Unauthorized, false, NOW)? == "oauth>refresh"
+        assert !h.accounts(NOW)[0].auth_error
+        assert send_failing(h, .Unauthorized, true, NOW)? == "oauth>refresh,next"
+        assert h.accounts(NOW)[0].auth_error
+        assert send(h, "", tokens(0, 0), NOW)? == "-"
+        let _ = h.flush(NOW)?
+        assert load_runtime_states()?[0].auth_error
+        assert h.reset_cooldowns("oauth")
+        let _ = h.flush(NOW)?
+        assert !load_runtime_states()?[0].auth_error
+        assert !h.reset_cooldowns("missing")
+        assert send(h, "", tokens(0, 0), NOW)? == "oauth"
+        assert send_failing(h, .BadRequest, false, NOW)? == "oauth>finish"
+        assert h.accounts(NOW)[0].cooldowns.is_empty()
+    }
+}
+
+test "a stream failure is final and an abandoned request is not a failure" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(memory_options()), std.sys.Random.Live } {
+        add_paid(["a"], .None)?
+        let h = Hub.open(NOW)?
+        defer Hub.release(move h)
+        let route = start(h, "", NOW)?
+        defer ActiveRoute.release(move route)
+        let t = h.dispatch(mut route, NOW)?
+        route.stream_started()
+        assert fail_ticket(h, mut route, move t, .Transient, tokens(10, 3), false, NOW) == "finish"
+        assert send_on(h, mut route, .None, NOW) == "-"
+        assert spent_now(h, NOW) == [13u64]
+        for _ in 0..5 {
+            let r = start(h, "", NOW)?
+            defer ActiveRoute.release(move r)
+            let left = h.dispatch(mut r, NOW)?
+            assert left.cost_micros(vamp.core.TokenUsage { input: 1 }) == .Some(1)
+            h.abandon(r, move left, tokens(1, 0), NOW)
+        }
+        assert spent_now(h, NOW) == [18u64]
+        assert h.accounts(NOW)[0].cooldowns.len() == 0
+    }
+}
+
+test "quota windows block a connection but never beyond the trusted horizon" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(memory_options()), std.sys.Random.Live } {
+        add_locals(["a"])?
+        let h = Hub.open(NOW)?
+        defer Hub.release(move h)
+        let route = start(h, "", NOW)?
+        defer ActiveRoute.release(move route)
+        let t = h.dispatch(mut route, NOW)?
+        h.update_quota(t, .Some(vamp.core.QuotaWindow { used_permille: 1_000, resets_at_ms: std.u64.MAX }), .None, NOW)
+        h.succeed(route, move t, tokens(1, 1), NOW)
+        assert send(h, "", tokens(1, 1), NOW)? == "-"
+        assert send(h, "", tokens(1, 1), NOW + vamp.core.MAX_RESET_HORIZON_MS)? == "a"
+    }
+}
+
+test "routes are explained without reserving anything" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(memory_options()), std.sys.Random.Live } {
+        add_paid(["a", "b"], .Some(20))?
+        let h = Hub.open(NOW)?
+        defer Hub.release(move h)
+        assert send_failing(h, .QuotaExhausted(.None), false, NOW)? == "a>next"
+        let e = h.explain_route(input_of("", 10, 10), NOW)?
+        assert [r.connection.clone() for r in e.routes] == ["b"]
+        assert e.excluded.len() == 1
+        assert h.accounts(NOW)[1].usage_permille == 0
+        assert (try h.explain_route(RouteInput { model: "not a model", input_tokens: 0, max_output_tokens: 0 }, NOW)).err() == .Some(.Invalid)
+    }
+}
+
+test "the number of remembered cooldowns is bounded" {
+    provide { std.sys.Random.Live } {
+        let key = std.crypto.SipKey.random()?
+        let a = Account {
+            id: "a", generation: 1, limits: vamp.core.AccountLimits {}, short_quota: .None, weekly_quota: .None, auth_error: false
+            usage: vamp.core.AccountUsage.restored(0, 0, NOW)
+            cooldowns: std.SecureMap.with_key<str, vamp.core.CooldownState>(key)
+        }
+        for i in 0..MAX_COOLDOWNS + 10 {
+            let s = vamp.core.CooldownState.new()
+            s.record_failure(vamp.core.CooldownPolicy {}, .RateLimited(.Some(NOW + 1_000 + i)), NOW)
+            store_cooldown(mut a, "m$i", s, NOW)
+        }
+        assert a.cooldowns.len() == MAX_COOLDOWNS
+        // 最も早く解けるものから捨てる。
+        assert !a.cooldowns.contains_str("m0") && a.cooldowns.contains_str("m10")
+        let s = vamp.core.CooldownState.new()
+        s.record_failure(vamp.core.CooldownPolicy {}, .RateLimited(.None), NOW)
+        store_cooldown(mut a, "late", s, NOW + DAY)
+        assert a.cooldowns.len() == 1
+    }
+}

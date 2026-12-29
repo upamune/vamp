@@ -1,0 +1,149 @@
+/// `sql.migrate` に渡すスキーマ定義。適用済みの版は書き換えず、変更は新しい版として追加する。
+///
+/// 時刻は UNIX エポックからのミリ秒、金額はマイクロ USD。値の範囲は DB の制約でも確かめる。
+namespace vamp.store
+
+/// 適用済みの版は飛ばすので、何度呼んでもよい。適用した件数を返す。
+pub fn migrate() -> u64 needs { sql.Db } fails { sql.Error } { sql.migrate(migrations())? }
+
+pub fn migrations() -> Vec<sql.Migration> {
+    [sql.Migration { version: 1, name: "initial_schema", up: INITIAL_SCHEMA }]
+}
+
+/// `credentials.origin` は、その認証情報を送ってよい唯一の送信先（`scheme://host[:port]`）。
+/// `oauth` のトークンは `oauth_tokens` に置き、`credentials` 側の秘密値は NULL にする。
+///
+/// `usage_events` と `audit_log` は接続を消しても残す記録なので、外部キーを張らない。
+/// どちらにも会話本文・プロンプト・応答・秘密値の列を作らない。
+priv const INITIAL_SCHEMA: str = r"
+CREATE TABLE credentials(
+    ref_id TEXT PRIMARY KEY NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('api_key', 'oauth')),
+    provider TEXT NOT NULL,
+    origin TEXT NOT NULL,
+    encrypted_secret BLOB,
+    nonce BLOB,
+    masked_preview TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    CHECK ((kind = 'api_key' AND encrypted_secret IS NOT NULL AND nonce IS NOT NULL AND length(nonce) = 12)
+        OR (kind = 'oauth' AND encrypted_secret IS NULL AND nonce IS NULL))
+) STRICT;
+
+CREATE TABLE oauth_tokens(
+    credential_ref TEXT PRIMARY KEY NOT NULL REFERENCES credentials(ref_id) ON DELETE CASCADE,
+    provider TEXT NOT NULL,
+    encrypted_access_token BLOB NOT NULL,
+    access_nonce BLOB NOT NULL CHECK (length(access_nonce) = 12),
+    encrypted_refresh_token BLOB,
+    refresh_nonce BLOB,
+    expires_at_ms INTEGER CHECK (expires_at_ms >= 0),
+    account_id TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    CHECK ((encrypted_refresh_token IS NULL AND refresh_nonce IS NULL)
+        OR (encrypted_refresh_token IS NOT NULL AND refresh_nonce IS NOT NULL AND length(refresh_nonce) = 12))
+) STRICT;
+
+CREATE TABLE connections(
+    id TEXT PRIMARY KEY NOT NULL,
+    provider TEXT NOT NULL,
+    protocol TEXT NOT NULL,
+    auth_kind TEXT NOT NULL,
+    billing_kind TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('active', 'paused', 'disabled')),
+    pause_until_ms INTEGER CHECK (pause_until_ms IS NULL OR state = 'paused'),
+    priority INTEGER NOT NULL CHECK (priority >= 0),
+    mapping_text TEXT NOT NULL,
+    base_url TEXT NOT NULL,
+    allow_private_host INTEGER NOT NULL CHECK (allow_private_host IN (0, 1)),
+    keep_provider_prefix INTEGER NOT NULL CHECK (keep_provider_prefix IN (0, 1)),
+    allow_paid_fallback INTEGER NOT NULL CHECK (allow_paid_fallback IN (0, 1)),
+    max_cost_multiplier_permille INTEGER NOT NULL CHECK (max_cost_multiplier_permille >= 0),
+    credential_ref TEXT REFERENCES credentials(ref_id) ON DELETE RESTRICT,
+    custom_pricing_json TEXT,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+) STRICT;
+CREATE INDEX connections_priority ON connections(priority);
+CREATE INDEX connections_credential ON connections(credential_ref);
+
+CREATE TABLE account_limits(
+    connection_id TEXT PRIMARY KEY NOT NULL REFERENCES connections(id) ON DELETE CASCADE,
+    daily_micros INTEGER CHECK (daily_micros >= 0),
+    monthly_micros INTEGER CHECK (monthly_micros >= 0),
+    rpm INTEGER CHECK (rpm >= 0),
+    itpm INTEGER CHECK (itpm >= 0),
+    otpm INTEGER CHECK (otpm >= 0),
+    updated_at_ms INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE account_runtime_state(
+    connection_id TEXT PRIMARY KEY NOT NULL REFERENCES connections(id) ON DELETE CASCADE,
+    daily_period INTEGER NOT NULL CHECK (daily_period >= 0),
+    daily_spent_micros INTEGER NOT NULL CHECK (daily_spent_micros >= 0),
+    monthly_period INTEGER NOT NULL CHECK (monthly_period >= 0),
+    monthly_spent_micros INTEGER NOT NULL CHECK (monthly_spent_micros >= 0),
+    short_quota_used_permille INTEGER CHECK (short_quota_used_permille >= 0),
+    short_quota_resets_at_ms INTEGER CHECK (short_quota_resets_at_ms >= 0),
+    weekly_quota_used_permille INTEGER CHECK (weekly_quota_used_permille >= 0),
+    weekly_quota_resets_at_ms INTEGER CHECK (weekly_quota_resets_at_ms >= 0),
+    auth_error INTEGER NOT NULL CHECK (auth_error IN (0, 1)),
+    updated_at_ms INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE usage_events(
+    id INTEGER PRIMARY KEY,
+    ts_ms INTEGER NOT NULL,
+    connection_id TEXT NOT NULL,
+    model TEXT NOT NULL,
+    upstream_model TEXT NOT NULL,
+    protocol TEXT NOT NULL,
+    status_code INTEGER NOT NULL,
+    fallback_count INTEGER NOT NULL,
+    ttft_ms INTEGER,
+    latency_ms INTEGER NOT NULL,
+    input_tokens INTEGER NOT NULL,
+    output_tokens INTEGER NOT NULL,
+    cache_read_tokens INTEGER NOT NULL,
+    cache_write_tokens INTEGER NOT NULL,
+    cache_write_long_tokens INTEGER NOT NULL,
+    cost_micros INTEGER,
+    error_kind TEXT
+) STRICT;
+CREATE INDEX usage_events_ts ON usage_events(ts_ms);
+CREATE INDEX usage_events_connection_ts ON usage_events(connection_id, ts_ms);
+
+CREATE TABLE model_catalog(
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    pricing_json TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (provider, model)
+) STRICT;
+
+CREATE TABLE routing_settings(
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    selection_mode TEXT NOT NULL,
+    allowed_fails INTEGER NOT NULL,
+    window_ms INTEGER NOT NULL,
+    cooldown_ms INTEGER NOT NULL,
+    max_cooldown_ms INTEGER NOT NULL,
+    rate_limit_ms INTEGER NOT NULL,
+    quota_ms INTEGER NOT NULL,
+    sticky_enabled INTEGER NOT NULL CHECK (sticky_enabled IN (0, 1)),
+    sticky_capacity INTEGER NOT NULL,
+    sticky_ttl_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE audit_log(
+    id INTEGER PRIMARY KEY,
+    ts_ms INTEGER NOT NULL,
+    actor TEXT NOT NULL,
+    action TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    detail_json TEXT NOT NULL
+) STRICT;
+CREATE INDEX audit_log_ts ON audit_log(ts_ms);
+"

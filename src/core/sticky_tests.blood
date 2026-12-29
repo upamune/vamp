@@ -53,3 +53,16 @@ test "the table stays bounded and evicts the oldest (fuzz)" (seed: u64, mut t: s
 test "the table stays bounded and evicts the oldest (200 trials)" {
     verify.property(seed: 61, trials: 200) { mut t => sticky_is_bounded(mut t) }
 }
+
+test "changing options and connections prunes stored threads" {
+    let s = sticky_of(8, 100)
+    for i in 0..6 { s.bind("t$i", "a/x", if i % 2 == 0 { "even" } else { "odd" }, i) }
+    s.retain_connections({ id => id == "even" })
+    assert s.len() == 3
+    assert s.lookup("t1", "a/x", 5).is_none() && s.lookup("t2", "a/x", 5).is_some()
+    // 上限を下げた後は、次の追加で超過分をまとめて捨てる。
+    s.set_options(StickyOptions { capacity: 2, ttl_ms: 100 })
+    s.bind("new", "a/x", "even", 6)
+    assert s.len() == 2
+    assert s.lookup("t4", "a/x", 6).is_some() && s.lookup("new", "a/x", 6).is_some()
+}

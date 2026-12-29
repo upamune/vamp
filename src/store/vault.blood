@@ -1,0 +1,261 @@
+/// 認証情報の暗号化（AES-256-GCM）と、マスターキー・待ち受けトークンの検証。
+///
+/// 少しでも疑わしければ失敗させる。鍵の設定が不正なときに、別の入手先や平文保存へ切り替えることはない。
+/// 鍵と復号結果は `std.crypto.Secret` で持つ。linear なので、`wipe` を忘れるとコンパイルエラーになる。
+namespace vamp.store
+
+pub const MASTER_KEY_VAR: str = "VAMP_MASTER_KEY"
+pub const CLIENT_TOKEN_VAR: str = "VAMP_CLIENT_TOKEN"
+pub const ADMIN_TOKEN_VAR: str = "VAMP_ADMIN_TOKEN"
+
+priv const KEY_LEN: u64 = 32
+priv const NONCE_LEN: u64 = 12
+priv const TAG_LEN: u64 = 16
+
+/// 鍵ファイルは 64 文字と改行で足りる。
+priv const MAX_KEY_FILE_LEN: u64 = 128
+
+/// 暗号化する平文の上限。OAuth の JWT でも数 KiB に収まる。
+pub const MAX_SECRET_LEN: u64 = 65_536
+
+pub const MAX_REF_LEN: u64 = 128
+
+/// 推論・管理トークンの上限。照合時間は候補の長さに比例するため、候補の長さもこれで抑える。
+pub const MAX_TOKEN_LEN: u64 = 512
+
+/// エラーには秘密値を含めない。
+@derive(Copy, Eq, Show)
+pub enum VaultError {
+    /// 環境変数も鍵ファイルもない。
+    KeyMissing
+    /// 64 桁の hex でも、32 バイトの base64 でもない。
+    KeyMalformed
+    /// 全バイトが同じ値。仮の値の消し忘れとみなす。
+    KeyWeak
+    /// 所有者以外に権限がある、または権限を確認できない（`mode` が 0）。
+    KeyFilePermissions { mode: u16 }
+    /// 通常のファイルでない。
+    KeyFileInvalid
+    /// 既存の鍵は上書きしない。保存済みの認証情報をすべて失うため。
+    KeyFileExists
+    KeyFileIo { kind: std.sys.IoKind }
+    RandomUnavailable
+    InvalidLabel
+    EmptySecret
+    SecretTooLong
+    /// 改ざん、鍵違い、または別のレコードの暗号文。どれなのかは区別しない。
+    Rejected
+}
+
+@derive(Copy, Eq, Show)
+pub enum SecretField { ApiKey, OAuthAccess, OAuthRefresh }
+
+/// 暗号文が属する場所。AAD になるので、別の行・列・送信先に移した暗号文は復号できない。
+///
+/// `origin` も含めるので、DB の送信先だけを書き換えて鍵を別のサーバーへ送らせることもできない。
+@derive(Eq, Show)
+pub struct SecretLabel { pub field: SecretField, pub ref_id: str, pub origin: str }
+
+/// `ciphertext` は末尾に 16 バイトの認証タグを含む。
+pub struct Sealed { pub nonce: Vec<u8>, pub ciphertext: Vec<u8> }
+
+pub linear struct Vault { priv key: std.crypto.Secret<[u8; 32]> }
+
+/// `VAMP_MASTER_KEY`、なければ `key_file` から鍵を読む。
+///
+/// 環境変数があれば、空や不正な値でも鍵ファイルには切り替えない。設定の誤りを隠さないため。
+/// 環境変数の値はプロセスの環境領域に残り、消去できない。通常は鍵ファイルを使う。
+pub fn Vault.open(key_file: str) -> Vault needs { std.sys.Env, std.sys.Fs } fails { VaultError } {
+    let from_env = try { std.sys.Env.var_strict(MASTER_KEY_VAR)? } catch { std.Malformed { .. } => fail .KeyMalformed }
+    match move from_env {
+        .Some(text) => {
+            let raw = std.crypto.Secret.new(std.text.into_bytes(move text))
+            defer std.crypto.Secret.wipe(move raw)
+            Vault.from_text(raw.expose_bytes())?
+        }
+        .None => Vault.from_file(key_file)?
+    }
+}
+
+/// 鍵ファイルを読む。シンボリックリンク、通常のファイル以外、所有者以外に権限があるファイルは拒否する。
+///
+/// 検査と読み取りは同じ記述子で行う。`std.sys.Stat` に所有者の情報はないが、所有者以外の権限がないファイルを
+/// 開けたなら、所有者は実行ユーザー自身になる（root で動かす場合を除く）。
+pub fn Vault.from_file(path: str) -> Vault needs { std.sys.Fs } fails { VaultError } {
+    let fd = try { std.sys.Fs.open(path, .ReadNonBlockNoFollow)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail .KeyMissing
+        std.sys.IoError { kind, .. } => fail .KeyFileIo(kind)
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = try { std.sys.Fs.stat_fd(fd)? } catch { std.sys.IoError { kind, .. } => fail .KeyFileIo(kind) }
+    if !(st.kind is .File) || st.len > MAX_KEY_FILE_LEN { fail .KeyFileInvalid }
+    // POSIX のファイルシステムなら種別ビットがあるので 0 にならない。0 は「確認できない」を意味する。
+    if st.mode == 0 || st.mode & 0o077 != 0 { fail .KeyFilePermissions(st.mode & 0o7777) }
+    let text = try { std.sys.Fs.read_regular_bounded_fd(fd, MAX_KEY_FILE_LEN)? } catch {
+        std.sys.IoError { kind, .. } => fail .KeyFileIo(kind)
+    }
+    let raw = std.crypto.Secret.from_mut(mut text)
+    defer std.crypto.Secret.wipe(move raw)
+    Vault.from_text(without_newline(raw.expose_bytes()))?
+}
+
+/// 64 桁の hex か、パディング付き標準 base64（44 文字）だけを受け付ける。前後の空白は許さない。
+pub fn Vault.from_text(text: [u8]) -> Vault fails { VaultError } {
+    let ok = false
+    let zeros: [u8; 32] = [0; 32]
+    let key = std.crypto.Secret.init_with(zeros) { mut k => ok = decode_key(text, mut k) }
+    errdefer std.crypto.Secret.wipe(move key)
+    if !ok { fail .KeyMalformed }
+    let bytes = key.expose_bytes()
+    let differs = false
+    for b in bytes { if b != bytes[0] { differs = true } }
+    if !differs { fail .KeyWeak }
+    Vault { key: move key }
+}
+
+priv fn decode_key(text: [u8], mut out: [u8]) -> bool {
+    if text.len() == KEY_LEN * 2 {
+        for i in 0..KEY_LEN {
+            let .Some(hi) = std.enc.hex_nibble(text[i * 2]) else { return false }
+            let .Some(lo) = std.enc.hex_nibble(text[i * 2 + 1]) else { return false }
+            out[i] = hi * 16 + lo
+        }
+        return true
+    }
+    (try std.enc.base64_decode_into(text, .Standard, mut out)).ok() is .Some(n) && n == KEY_LEN
+}
+
+/// 新しい鍵を `0600` のファイルに作る。親ディレクトリがなければ `0700` で作る。既存のファイルは上書きしない。
+pub fn generate_key_file(path: str) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, PathError, VaultError } {
+    let random = try { std.sys.Random.bytes(KEY_LEN)? } catch { _ => fail .RandomUnavailable }
+    let key = std.crypto.Secret.from_mut(mut random)
+    defer std.crypto.Secret.wipe(move key)
+    let blank: [u8; 64] = [0; 64]
+    let text = std.crypto.Secret.init_with(blank) { mut t =>
+        for i in 0..KEY_LEN {
+            let b = key.expose_bytes()[i]
+            t[i * 2] = std.enc.hex_digit_lower((b >> 4).to_u64())
+            t[i * 2 + 1] = std.enc.hex_digit_lower((b & 15).to_u64())
+        }
+    }
+    defer std.crypto.Secret.wipe(move text)
+    make_private_parent(path)?
+    let fd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, PRIVATE_FILE)? } catch {
+        std.sys.IoError { kind: .Exists, .. } => fail .KeyFileExists
+        _ => ?
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    // 書きかけの鍵を残すと、次の起動が不正な鍵で失敗し続ける。
+    errdefer { let _ = try std.sys.Fs.remove(path) }
+    std.sys.set_file_mode(fd, PRIVATE_FILE)?
+    std.sys.Fs.write_all(fd, text.expose_bytes())?
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+/// 呼び出すたびに新しい nonce を作る。nonce は呼び出し側から指定できない。
+pub fn Vault.seal(v: Vault, label: SecretLabel, plain: [u8]) -> Sealed needs { std.sys.Random } fails { VaultError } {
+    if plain.len() == 0 { fail .EmptySecret }
+    if plain.len() > MAX_SECRET_LEN { fail .SecretTooLong }
+    let aad = label.aad()?
+    let nonce = try { std.sys.Random.bytes(NONCE_LEN)? } catch { _ => fail .RandomUnavailable }
+    if nonce.len() != NONCE_LEN { fail .RandomUnavailable }
+    let out = std.bytes.Bytes.with_capacity(plain.len() + TAG_LEN)
+    try { std.crypto.aes_gcm_seal(v.key.expose_bytes(), nonce, aad, plain, mut out)? } catch { _ => fail .Rejected }
+    Sealed { nonce: move nonce, ciphertext: std.bytes.Bytes.into_vec(move out) }
+}
+
+/// 復号する。戻り値は使い終えたら `wipe` する。
+pub fn Vault.unseal(v: Vault, label: SecretLabel, nonce: [u8], ciphertext: [u8]) -> std.crypto.Secret<std.bytes.Bytes> fails { VaultError } {
+    let aad = label.aad()?
+    if nonce.len() != NONCE_LEN || ciphertext.len() <= TAG_LEN || ciphertext.len() > MAX_SECRET_LEN + TAG_LEN { fail .Rejected }
+    // 先に容量を確保し、伸長で平文の写しが残らないようにする。
+    let out = std.bytes.Bytes.with_capacity(ciphertext.len())
+    try { std.crypto.aes_gcm_open(v.key.expose_bytes(), nonce, aad, ciphertext, mut out)? } catch { _ => fail .Rejected }
+    std.crypto.Secret.from_mut(mut out)
+}
+
+pub fn Vault.close(move v: Vault) {
+    let Vault { key } = move v
+    std.crypto.Secret.wipe(move key)
+}
+
+/// 各要素は区切り文字を含まないことを確かめてあるので、異なるラベルが同じ AAD になることはない。
+priv fn SecretLabel.aad(l: SecretLabel) -> str fails { VaultError } {
+    if !is_ref_id(l.ref_id) || !is_origin(l.origin) { fail .InvalidLabel }
+    let slot = match l.field {
+        .ApiKey => "vamp:v1:credential:${l.ref_id}"
+        .OAuthAccess => "vamp:v1:oauth:${l.ref_id}:access"
+        .OAuthRefresh => "vamp:v1:oauth:${l.ref_id}:refresh"
+    }
+    "$slot\n${l.origin}"
+}
+
+/// 接続 ID と認証情報の参照 ID。英数字と `-` `_` `.` だけで、先頭は英数字。
+///
+/// ログ・HTTP ヘッダ・JSON にそのまま入れても安全な文字に限る。
+pub fn is_ref_id(id: [u8]) -> bool {
+    if id.len() == 0 || id.len() > MAX_REF_LEN || !is_alphanumeric(id[0]) { return false }
+    for c in id { if !(is_alphanumeric(c) || c == '-' || c == '_' || c == '.') { return false } }
+    true
+}
+
+priv fn is_alphanumeric(c: u8) -> bool {
+    c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
+}
+
+/// 一覧表示に使う伏せ字。長い値だけ先頭 3 文字と末尾 4 文字を残す。
+///
+/// 短い値は長さも含めて隠す。残す 7 文字が全体の 3 割を超えない長さを境にする。
+pub fn mask_secret(secret: [u8]) -> str {
+    let n = secret.len()
+    if n < 24 { return "********" }
+    for b in secret { if b <= ' ' || b > '~' { return "********" } }
+    let head = std.text.from_utf8_lossy(secret[..3])
+    let tail = std.text.from_utf8_lossy(secret[n - 4..])
+    "$head****$tail"
+}
+
+@derive(Copy, Eq, Show)
+pub enum TokenConfigError { ClientMissing, AdminMissing, ClientInvalid, AdminInvalid, Identical }
+
+/// 推論用と管理用の待ち受けトークン。表示と JSON 出力では伏せられる。
+pub struct AuthTokens { priv client: std.Redacted<str>, priv admin: std.Redacted<str> }
+
+/// 未設定、空、ヘッダに載せられない文字を含む値、同一の値を拒否する。
+pub fn AuthTokens.new(move client: Option<str>, move admin: Option<str>) -> AuthTokens fails { TokenConfigError } {
+    let c = client ?? ""
+    let a = admin ?? ""
+    if c.is_empty() { fail .ClientMissing }
+    if a.is_empty() { fail .AdminMissing }
+    if !is_token(c) { fail .ClientInvalid }
+    if !is_token(a) { fail .AdminInvalid }
+    if std.crypto.ct_eq(c, a) { fail .Identical }
+    AuthTokens { client: std.Redacted.new(move c), admin: std.Redacted.new(move a) }
+}
+
+pub fn AuthTokens.from_env() -> AuthTokens needs { std.sys.Env } fails { TokenConfigError } {
+    let client = try { std.sys.Env.var_strict(CLIENT_TOKEN_VAR)? } catch { std.Malformed { .. } => fail .ClientInvalid }
+    let admin = try { std.sys.Env.var_strict(ADMIN_TOKEN_VAR)? } catch { std.Malformed { .. } => fail .AdminInvalid }
+    AuthTokens.new(move client, move admin)?
+}
+
+/// 推論経路の検証。管理用トークンは受け付けない。
+pub fn AuthTokens.is_client(t: AuthTokens, candidate: str) -> bool { matches(t.client, candidate) }
+
+/// 管理経路の検証。推論用トークンは受け付けない。
+pub fn AuthTokens.is_admin(t: AuthTokens, candidate: str) -> bool { matches(t.admin, candidate) }
+
+priv fn matches(expected: std.Redacted<str>, candidate: str) -> bool {
+    candidate.len() <= MAX_TOKEN_LEN && std.Redacted.eq_str(expected, candidate)
+}
+
+/// 空白を含まない印字可能な ASCII。
+priv fn is_token(s: [u8]) -> bool {
+    if s.len() == 0 || s.len() > MAX_TOKEN_LEN { return false }
+    for b in s { if b <= ' ' || b > '~' { return false } }
+    true
+}
+
+priv fn without_newline(text: [u8]) -> [u8] {
+    if text.len() > 0 && text[text.len() - 1] == '\n' { text[..text.len() - 1] } else { text }
+}

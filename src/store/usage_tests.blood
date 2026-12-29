@@ -1,0 +1,89 @@
+/// 使用量の保存と集計。
+namespace vamp.store
+
+priv const DAY: u64 = 86_400_000
+
+priv fn event(offset_ms: u64, connection_id: str, model: str) -> UsageEvent {
+    UsageEvent {
+        ts_ms: NOW + offset_ms
+        connection_id: connection_id.clone()
+        model: model.clone()
+        upstream_model: "tiny"
+        protocol: .OpenAiChat
+        status_code: 200
+        latency_ms: 12
+        tokens: vamp.core.TokenUsage { input: 10, output: 5, cache_read: 3, cache_write: 2, cache_write_long: 1 }
+        cost_micros: .Some(100)
+    }
+}
+
+priv fn write_events(first_id: u64, events: [UsageEvent]) needs { sql.Db } fails { sql.Error } {
+    let pending = [PendingEvent { id: first_id + i, event: sanitized(events[i].clone()) } for i in 0..events.len()]
+    sql.tx_write { mut tx => insert_events(tx, pending)? }?
+}
+
+test "usage totals group by day, connection and model within the period" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(memory_options()) } {
+        write_events(1, [
+            event(0, "a", "local/x"),
+            UsageEvent { status_code: 429, error: .Some(.RateLimited), cost_micros: .None, fallback_count: 2, ..event(1, "b", "local/x") },
+            UsageEvent { status_code: 402, error: .Some(.QuotaExhausted), ..event(DAY, "b", "local/y") },
+            UsageEvent { status_code: 502, error: .Some(.Upstream), ..event(2 * DAY, "b", "local/y") },
+        ])?
+        // 終端は含まない。
+        let period = UsageFilter { from_ms: NOW, to_ms: NOW + 2 * DAY }
+        assert usage_totals(.Total, period)? == [UsageTotals {
+            bucket: "total", requests: 3, errors: 2, rate_limited: 2, fallbacks: 2, input_tokens: 30, output_tokens: 15
+            cache_read_tokens: 9, cache_write_tokens: 6, cache_write_long_tokens: 3, cost_micros: 200, unpriced: 1
+        }]
+        let days = usage_totals(.Day, period)?
+        assert ["${d.bucket}:${d.requests}" for d in days] == ["2026-12-30:2", "2026-12-31:1"]
+        assert ["${c.bucket}:${c.requests}" for c in usage_totals(.Connection, period)?] == ["a:1", "b:2"]
+        assert ["${m.bucket}:${m.requests}" for m in usage_totals(.Model, period)?] == ["local/x:2", "local/y:1"]
+        let one = usage_totals(.Total, UsageFilter { connection_id: .Some("b"), model: .Some("local/x"), ..period })?
+        assert one[0].requests == 1
+        assert one[0].cost_micros == 0
+        assert usage_totals(.Total, UsageFilter { to_ms: NOW })?.is_empty()
+    }
+}
+
+test "recent requests come back complete and newest first" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(memory_options()) } {
+        let failed = UsageEvent {
+            status_code: 0, error: .Some(.StreamInterrupted), ttft_ms: .Some(7), cost_micros: .None, fallback_count: 3
+            protocol: .GoogleGenAi, ..event(1, "b", "local/y")
+        }
+        write_events(1, [event(0, "a", "local/x"), failed.clone()])?
+        assert recent_requests(10)? == [failed, event(0, "a", "local/x")]
+        assert recent_requests(1)?.len() == 1
+        assert recent_requests(0)?.is_empty()
+    }
+}
+
+test "rewriting a batch does not duplicate events" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(memory_options()) } {
+        write_events(1, [event(0, "a", "local/x")])?
+        write_events(1, [event(0, "a", "local/x"), event(1, "a", "local/x")])?
+        assert count("usage_events")? == 2
+    }
+}
+
+test "free text and extreme numbers never reach the table" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(memory_options()) } {
+        let hostile = UsageEvent {
+            ts_ms: std.u64.MAX
+            upstream_model: "please summarise my diary"
+            latency_ms: std.u64.MAX
+            tokens: vamp.core.TokenUsage { input: std.u64.MAX, output: std.u64.MAX }
+            cost_micros: .Some(std.u64.MAX)
+            ..event(0, "not an id", "a secret prompt")
+        }
+        write_events(1, [hostile.clone(), hostile.clone(), hostile])?
+        let got = recent_requests(1)?[0].clone()
+        assert got.connection_id == ""
+        assert got.model == ""
+        assert got.upstream_model == ""
+        assert usage_totals(.Total, UsageFilter { to_ms: std.u64.MAX })?.is_empty()
+        assert sql"SELECT sum(input_tokens) FROM usage_events".scalar<u64>()? == 3 * MAX_METRIC
+    }
+}

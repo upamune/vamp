@@ -1,0 +1,143 @@
+/// 使用量の非同期保存。
+namespace vamp.store
+
+priv fn record_many(h: Hub, n: u64) -> u64 {
+    let accepted: u64 = 0
+    for i in 0..n { if h.record_usage(event(i, "a", MODEL)) { accepted += 1 } }
+    accepted
+}
+
+priv fn total_requests() -> u64 needs { sql.Db } fails { sql.Error } {
+    let rows = usage_totals(.Total, UsageFilter { to_ms: MAX_INT })?
+    if rows.is_empty() { 0 } else { rows[0].requests }
+}
+
+test "flush persists every queued event across batches" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(memory_options()), std.sys.Random.Live } {
+        add_locals(["a"])?
+        let h = Hub.open(NOW)?
+        defer Hub.release(move h)
+        let n = BATCH_SIZE * 2 + 7
+        assert record_many(h, n) == n
+        assert total_requests()? == 0
+        assert h.flush(NOW)? == n
+        assert h.flush(NOW)? == 0
+        assert total_requests()? == n
+        assert h.stats() == HubStats { queued: 0, persisted: n, dropped: 0, lost: 0, failures: 0, reload_failures: 0 }
+    }
+}
+
+test "a full queue drops usage but not spending" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(memory_options()), std.sys.Random.Live } {
+        add_paid(["a"], .Some(1_000))?
+        let h = Hub.open(NOW)?
+        defer Hub.release(move h)
+        assert record_many(h, QUEUE_CAPACITY + 3) == QUEUE_CAPACITY
+        assert h.stats().dropped == 3
+        assert send(h, "", tokens(40, 2), NOW)? == "a"
+        assert h.flush(NOW)? == QUEUE_CAPACITY
+        assert load_runtime_states()?[0].spent.daily_micros == 42
+    }
+}
+
+test "spending and quotas survive a restart" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(memory_options()), std.sys.Random.Live } {
+        add_paid(["a"], .Some(100))?
+        let first = Hub.open(NOW)?
+        defer Hub.release(move first)
+        assert send(first, "", tokens(85, 0), NOW)? == "a"
+        assert record_many(first, 1) == 1
+        assert first.flush(NOW)? == 1
+
+        let second = Hub.open(NOW)?
+        defer Hub.release(move second)
+        assert spent_now(second, NOW) == [85u64]
+        assert send(second, "", tokens(1, 0), NOW)? == "-"
+        // 番号は続きから振るので、再起動の前後で衝突しない。
+        assert record_many(second, 1) == 1
+        assert second.flush(NOW)? == 1
+        assert total_requests()? == 2
+    }
+}
+
+test "a failed write is retried without losing or repeating events" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(memory_options()), std.sys.Random.Live } {
+        add_paid(["a"], .None)?
+        let h = Hub.open(NOW)?
+        defer Hub.release(move h)
+        assert record_many(h, 5) == 5
+        assert send(h, "", tokens(9, 0), NOW)? == "a"
+        let _ = sql"ALTER TABLE usage_events RENAME TO hidden".exec()?
+        assert (try h.flush(NOW)).is_err()
+        assert load_runtime_states()?.is_empty()
+        assert h.stats().failures == 1
+        assert h.stats().lost == 0
+        let _ = sql"ALTER TABLE hidden RENAME TO usage_events".exec()?
+        assert record_many(h, 2) == 2
+        assert h.flush(NOW)? == 7
+        assert total_requests()? == 7
+        assert load_runtime_states()?[0].spent.daily_micros == 9
+    }
+}
+
+test "a batch that can never be written does not block later ones" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(memory_options()), std.sys.Random.Live } {
+        add_locals(["a"])?
+        let h = Hub.open(NOW)?
+        defer Hub.release(move h)
+        let _ = sql"CREATE TRIGGER refuse BEFORE INSERT ON usage_events BEGIN SELECT RAISE(ABORT, 'refused'); END".exec()?
+        assert record_many(h, 4) == 4
+        assert (try h.flush(NOW)).is_err()
+        assert h.stats().lost == 4
+        let _ = sql"DROP TRIGGER refuse".exec()?
+        assert record_many(h, 1) == 1
+        assert h.flush(NOW)? == 1
+    }
+}
+
+test "the background writer drains everything after close" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("vamp-writer")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("vamp/vamp.db")?
+        prepare_database(path)?
+        provide { sql.sqlite.Open(path, open_options()) } {
+            configure_session()?
+            add_paid(["a"], .None)?
+            let h = Hub.open(NOW)?
+            defer Hub.release(move h)
+            let accepted: u64 = 0
+            scope {
+                let writer = fork { h.run() }
+                let t1 = fork { record_many(h, 1_000) }
+                let t2 = fork { record_many(h, 1_000) }
+                let t3 = fork { send_many(h, 4) }
+                accepted = std.tasks.Task.join_ok(move t1) + std.tasks.Task.join_ok(move t2)
+                let sent = std.tasks.Task.join_ok(move t3)
+                h.close()
+                h.close()
+                std.tasks.Task.join_ok(move writer)
+                assert sent == 4
+            }
+            assert accepted == 2_000
+            assert total_requests()? == 2_000
+            assert h.stats() == HubStats { queued: 0, persisted: 2_000, dropped: 0, lost: 0, failures: 0, reload_failures: 0 }
+            assert load_runtime_states()?[0].spent.daily_micros == 80
+            assert !h.record_usage(event(0, "a", MODEL))
+        }
+    }
+}
+
+test "a timed pause ends without a manual reload" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(memory_options()), std.sys.Random.Live } {
+        add_locals(["a"])?
+        set_connection_state("a", .Pause(.Some(NOW + MINUTE)), stamp(0))?
+        let h = Hub.open(NOW)?
+        defer Hub.release(move h)
+        assert !h.reload_if_due(NOW + MINUTE - 1)?
+        assert send(h, "", tokens(1, 1), NOW)? == "-"
+        assert h.reload_if_due(NOW + MINUTE)?
+        assert !h.reload_if_due(NOW + MINUTE)?
+        assert send(h, "", tokens(1, 1), NOW + MINUTE)? == "a"
+    }
+}

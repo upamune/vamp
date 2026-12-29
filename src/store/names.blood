@@ -1,0 +1,171 @@
+/// 列挙型と、DB・API に出す名前の対応。
+///
+/// 保存済みの行を読めなくなるので、既存の名前は変えない。
+namespace vamp.store
+
+/// 変更を行った経路。
+@derive(Copy, Eq, Show)
+pub enum Actor { Cli, Mcp, System }
+
+@derive(Copy, Eq, Show)
+pub enum AuditAction {
+    CredentialRegistered
+    CredentialRotated
+    CredentialDeleted
+    OAuthSaved
+    ConnectionAdded
+    ConnectionUpdated
+    ConnectionRemoved
+    ConnectionStateChanged
+    PriorityChanged
+    LimitsChanged
+    RoutingChanged
+    CatalogChanged
+}
+
+/// リクエストが失敗した理由。
+///
+/// 上流のエラー文には入力の一部が含まれうるので、文字列ではなく分類だけを残す。
+@derive(Copy, Eq, Show)
+pub enum ErrorKind {
+    RateLimited
+    QuotaExhausted
+    /// 5xx、タイムアウト、接続断。
+    Upstream
+    Unauthorized
+    BadRequest
+    /// SSE の送信を始めた後の失敗。
+    StreamInterrupted
+    ClientClosed
+    NoRoute
+    NoneEligible
+}
+
+/// `BadRequest` を含むすべての失敗を分類する。
+pub fn error_kind_of(f: vamp.core.Failure) -> ErrorKind {
+    match f {
+        .RateLimited(_) => .RateLimited
+        .QuotaExhausted(_) => .QuotaExhausted
+        .Transient => .Upstream
+        .Unauthorized => .Unauthorized
+        .BadRequest => .BadRequest
+    }
+}
+
+pub fn protocol_name(p: vamp.core.WireProtocol) -> str {
+    match p {
+        .OpenAiChat => "openai-chat"
+        .OpenAiResponses => "openai-responses"
+        .AnthropicMessages => "anthropic-messages"
+        .GoogleGenAi => "google-genai"
+    }
+}
+
+pub fn protocol_from(name: str) -> Option<vamp.core.WireProtocol> {
+    let all: [vamp.core.WireProtocol; 4] = [.OpenAiChat, .OpenAiResponses, .AnthropicMessages, .GoogleGenAi]
+    for p in all { if protocol_name(p) == name { return .Some(p) } }
+    .None
+}
+
+pub fn billing_name(b: vamp.core.BillingKind) -> str {
+    match b {
+        .Subscription => "subscription"
+        .Credits => "credits"
+        .Free => "free"
+        .Paid => "paid"
+    }
+}
+
+pub fn billing_from(name: str) -> Option<vamp.core.BillingKind> {
+    let all: [vamp.core.BillingKind; 4] = [.Subscription, .Credits, .Free, .Paid]
+    for b in all { if billing_name(b) == name { return .Some(b) } }
+    .None
+}
+
+pub fn auth_name(a: vamp.core.AuthKind) -> str {
+    match a {
+        .ApiKey => "api_key"
+        .OAuth => "oauth"
+    }
+}
+
+pub fn auth_from(name: str) -> Option<vamp.core.AuthKind> {
+    let all: [vamp.core.AuthKind; 2] = [.ApiKey, .OAuth]
+    for a in all { if auth_name(a) == name { return .Some(a) } }
+    .None
+}
+
+pub fn state_name(s: vamp.core.ConnectionState) -> str {
+    match s {
+        .Active => "active"
+        .Paused => "paused"
+        .Disabled => "disabled"
+    }
+}
+
+pub fn state_from(name: str) -> Option<vamp.core.ConnectionState> {
+    let all: [vamp.core.ConnectionState; 3] = [.Active, .Paused, .Disabled]
+    for s in all { if state_name(s) == name { return .Some(s) } }
+    .None
+}
+
+pub fn mode_name(m: vamp.core.SelectionMode) -> str {
+    match m {
+        .Order => "order"
+        .Smart => "smart"
+        .LeastUsed => "least-used"
+    }
+}
+
+pub fn mode_from(name: str) -> Option<vamp.core.SelectionMode> {
+    let all: [vamp.core.SelectionMode; 3] = [.Order, .Smart, .LeastUsed]
+    for m in all { if mode_name(m) == name { return .Some(m) } }
+    .None
+}
+
+pub fn error_kind_name(e: ErrorKind) -> str {
+    match e {
+        .RateLimited => "rate_limited"
+        .QuotaExhausted => "quota_exhausted"
+        .Upstream => "upstream"
+        .Unauthorized => "unauthorized"
+        .BadRequest => "bad_request"
+        .StreamInterrupted => "stream_interrupted"
+        .ClientClosed => "client_closed"
+        .NoRoute => "no_route"
+        .NoneEligible => "none_eligible"
+    }
+}
+
+pub fn error_kind_from(name: str) -> Option<ErrorKind> {
+    let all: [ErrorKind; 9] = [
+        .RateLimited, .QuotaExhausted, .Upstream, .Unauthorized, .BadRequest, .StreamInterrupted, .ClientClosed, .NoRoute, .NoneEligible,
+    ]
+    for e in all { if error_kind_name(e) == name { return .Some(e) } }
+    .None
+}
+
+pub fn actor_name(a: Actor) -> str {
+    match a {
+        .Cli => "cli"
+        .Mcp => "mcp"
+        .System => "system"
+    }
+}
+
+pub fn action_name(a: AuditAction) -> str {
+    match a {
+        .CredentialRegistered => "credential.register"
+        .CredentialRotated => "credential.rotate"
+        .CredentialDeleted => "credential.delete"
+        .OAuthSaved => "oauth.save"
+        .ConnectionAdded => "connection.add"
+        .ConnectionUpdated => "connection.update"
+        .ConnectionRemoved => "connection.remove"
+        .ConnectionStateChanged => "connection.state"
+        .PriorityChanged => "connection.priority"
+        .LimitsChanged => "limits.set"
+        .RoutingChanged => "routing.set"
+        .CatalogChanged => "catalog.set"
+    }
+}

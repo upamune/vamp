@@ -1,0 +1,494 @@
+/// 接続ごとの稼働状態と、1 リクエストの予約から精算まで。
+///
+/// 流れは `begin_route` → `dispatch` → 送信 → 結果の記録。
+/// 予約に成功すると `Ticket` を返す。`Ticket` は必ず一度だけ `succeed`・`record_failure`・`abandon`・`cancel` のどれかに渡す。
+/// 渡し忘れや二重の精算はコンパイルエラーになる。
+namespace vamp.store
+
+/// 1 接続が覚えるモデル別クールダウンの数。モデル名はクライアントが決めるので、際限なく増やさない。
+priv const MAX_COOLDOWNS: u64 = 256
+
+priv struct Account {
+    priv id: str
+    /// 同じ ID で作り直した接続を、前の接続と区別する番号。
+    priv generation: u64
+    /// 予約と精算に使う現行の上限。進行中のリクエストが古い設定で選んでも、ここで確かめ直す。
+    priv limits: vamp.core.AccountLimits
+    priv usage: vamp.core.AccountUsage
+    priv short_quota: Option<vamp.core.QuotaWindow>
+    priv weekly_quota: Option<vamp.core.QuotaWindow>
+    priv auth_error: bool
+    /// 前回の保存から変わったか。
+    priv dirty: bool = false
+    priv cooldowns: std.SecureMap<str, vamp.core.CooldownState>
+}
+
+priv struct Runtime {
+    priv key: std.crypto.SipKey
+    priv accounts: Vec<Account> = []
+    /// 接続 ID から `accounts` の添字を引く。
+    priv slots: std.SecureMap<str, u64>
+    priv sticky: vamp.core.StickySessions
+    priv sticky_enabled: bool
+    priv next_generation: u64 = 1
+}
+
+/// 1 リクエストの入力。トークン数は上限の見積もり。
+pub struct RouteInput {
+    /// クライアントが送ったモデル名。
+    pub model: str
+    /// 会話 ID。なければ空。
+    pub thread: str = ""
+    pub input_tokens: u64
+    pub max_output_tokens: u64
+}
+
+/// 1 リクエストの経路選択。終わったら `release` する。
+///
+/// 開始時のスナップショットを自分で持つので、途中で設定が差し替わっても、別の設定と取り違えることはない。
+/// 課金許可も開始時に確定し、再試行しても変わらない。
+pub linear struct ActiveRoute {
+    priv snapshot: std.sync.Shared<Snapshot>
+    priv request: vamp.core.RouteRequest
+    priv thread: str
+    priv session: vamp.core.RouteSession
+}
+
+/// 1 回の送信の予約と、その送信先。
+pub linear struct Ticket {
+    pub connection_id: str
+    pub target: Target
+    pub reason: vamp.core.RouteReason
+    pub fallback_count: u8
+    priv billing: vamp.core.BillingKind
+    /// 予約の見積もりに使った単価。精算にも同じものを使う。
+    priv pricing: Option<vamp.core.ModelPricing>
+    priv generation: u64
+    priv reservation: vamp.core.Reservation
+}
+
+/// 送信先。認証情報は `open_credential` か `open_oauth_tokens` に `credential_ref` と `base_url` を渡して復号する。
+@derive(Eq, Show)
+pub struct Target {
+    pub base_url: str
+    pub upstream_model: str
+    pub protocol: vamp.core.WireProtocol
+    pub auth: vamp.core.AuthKind
+    pub credential_ref: Option<str>
+    pub allow_private_host: bool
+}
+
+/// 失敗を記録した後の動作。
+pub linear enum AfterFailure {
+    /// OAuth トークンを更新し、同じ予約のまま一度だけ送り直す。更新に失敗したら、もう一度 `record_failure` に渡す。
+    RefreshAuth { ticket: Ticket }
+    /// `dispatch` で次の接続を選ぶ。
+    TryNext
+    /// クライアントへ失敗を返して終わる。
+    Finish
+}
+
+/// 接続の状態の一覧用。
+@derive(Eq, Show)
+pub struct AccountView {
+    pub connection_id: str
+    pub limits: vamp.core.AccountLimits
+    pub spent: vamp.core.BudgetSpent
+    /// 予約中の分も含む、最も高い使用率（千分率）。
+    pub usage_permille: u64
+    pub short_quota: Option<vamp.core.QuotaWindow>
+    pub weekly_quota: Option<vamp.core.QuotaWindow>
+    pub auth_error: bool
+    pub cooldowns: Vec<ModelCooldown>
+}
+
+@derive(Eq, Show)
+pub struct ModelCooldown { pub model: str, pub availability: vamp.core.Availability }
+
+// ---- リクエスト ----
+
+/// モデル名を正規化し、主経路と課金許可を確定する。会話の固定先があれば優先候補にする。
+pub fn Hub.begin_route(h: Hub, move input: RouteInput, now_ms: u64) -> ActiveRoute fails { vamp.core.ModelError } {
+    let snapshot = h.snapshot()
+    errdefer std.sync.Shared.release(move snapshot)
+    let resolved = snapshot.with { s => try s.table.resolve_model(input.model) }
+    let model = match resolved {
+        .Ok(id) => id
+        .Err(e) => fail e
+    }
+    let bound: Option<str> = .None
+    if !input.thread.is_empty() {
+        bound = h.runtime.with { mut r =>
+            if r.sticky.lookup(input.thread, model, now_ms) is .Some(id) { .Some(id.to_owned()) } else { .None }
+        }
+    }
+    let session = snapshot.with { s => s.table.begin(model) }
+    let request = snapshot.with { s =>
+        vamp.core.RouteRequest {
+            model: model.clone()
+            mode: s.settings.mode
+            sticky: if bound is .Some(id) { s.table.index_of(id) } else { .None }
+            input_tokens: input.input_tokens
+            max_output_tokens: input.max_output_tokens
+        }
+    }
+    ActiveRoute { snapshot: move snapshot, request: move request, thread: input.thread, session }
+}
+
+pub fn ActiveRoute.release(move route: ActiveRoute) {
+    let ActiveRoute { snapshot, .. } = move route
+    std.sync.Shared.release(move snapshot)
+}
+
+/// 正規化した `provider/model`。
+pub fn ActiveRoute.model(route: ActiveRoute) -> str { route.request.model.clone() }
+
+/// SSE の送信開始を記録する。以後の失敗では再試行しない。
+pub fn ActiveRoute.stream_started(mut route: ActiveRoute) { route.session.stream_started() }
+
+/// 使用量の記録に残す実費。定額と無料は 0、単価が不明なら `.None`。
+pub fn Ticket.cost_micros(t: Ticket, tokens: vamp.core.TokenUsage) -> Option<u64> {
+    if t.billing is .Subscription | .Free { return .Some(0) }
+    let .Some(p) = t.pricing else { return .None }
+    // 計算できないほど大きい申告は、予算を使い切ったものとして扱う。
+    .Some(p.cost_micros(tokens) ?? std.u64.MAX)
+}
+
+/// 精算する負荷。使用量が不明なら予約の全額。
+priv fn Ticket.load_of(t: Ticket, tokens: Option<vamp.core.TokenUsage>) -> vamp.core.Load {
+    let .Some(u) = tokens else { return t.reservation.load }
+    vamp.core.Load {
+        cost_micros: t.cost_micros(u) ?? 0
+        input_tokens: u.input.saturating_add(u.cache_read).saturating_add(u.cache_write).saturating_add(u.cache_write_long)
+        output_tokens: u.output
+    }
+}
+
+/// 次の接続を選び、上限の確認と予約を不可分に行う。
+pub fn Hub.dispatch(h: Hub, mut route: ActiveRoute, now_ms: u64) -> Ticket fails { vamp.core.RouteStop } {
+    let session = route.session
+    let picked = route.snapshot.with { s =>
+        h.runtime.with { mut r => try next_ticket(mut r, s, route.request, mut session, now_ms) }
+    }
+    route.session = session
+    match move picked {
+        .Ok(ticket) => ticket
+        .Err(stop) => fail stop
+    }
+}
+
+priv fn next_ticket(mut r: Runtime, s: Snapshot, req: vamp.core.RouteRequest, mut session: vamp.core.RouteSession, now_ms: u64) -> Ticket fails { vamp.core.RouteStop } {
+    let states = r.states_for(s.table, req.model)
+    loop {
+        let d = s.table.next_dispatch(states, mut session, req, now_ms)?
+        // 新しい設定で上限が下がったか接続が消えていれば予約できないので、次の候補へ進む。
+        if r.reserve(s, d, req.model, now_ms) is .Some(ticket) { break ticket }
+    }
+}
+
+/// 応答を最後まで受け取った。使用量で精算し、会話をこの接続に固定する。
+///
+/// `tokens` が `.None`（使用量が不明）なら、予約した上限をそのまま使ったものとして計上する。
+pub fn Hub.succeed(h: Hub, route: ActiveRoute, move t: Ticket, tokens: Option<vamp.core.TokenUsage>, now_ms: u64) {
+    let actual = t.load_of(tokens)
+    let model = route.request.model.clone()
+    let connection_id = t.connection_id.clone()
+    let slot = h.settle(move t, actual, now_ms)
+    h.runtime.with { mut r =>
+        // 精算の直後に設定が差し替わると添字がずれるので、世代と合わせて引き直す。
+        let .Some(generation) = slot else { return }
+        let .Some(i) = r.find(connection_id, generation) else { return }
+        r.accounts[i].clear_auth_error()
+        r.accounts[i].record_success(model, now_ms)
+        if r.sticky_enabled { r.sticky.bind(route.thread, model, connection_id, now_ms) }
+    }
+}
+
+/// 失敗を記録し、次の動作を返す。
+///
+/// `tokens` は課金された分。応答が始まる前の失敗なら `.Some(TokenUsage {})`、使用量が不明なら `.None` を渡す。
+pub fn Hub.record_failure(h: Hub, mut route: ActiveRoute, move t: Ticket, failure: vamp.core.Failure, tokens: Option<vamp.core.TokenUsage>, now_ms: u64) -> AfterFailure {
+    let policy = route.snapshot.with { s => s.settings.cooldown }
+    let session = route.session
+    let step = h.runtime.with { mut r =>
+        let slot = r.find(t.connection_id, t.generation)
+        let state = if slot is .Some(i) { r.accounts[i].cooldown_of(route.request.model) } else { vamp.core.CooldownState.new() }
+        let next = session.record_failure(t.target.auth, mut state, policy, failure, now_ms)
+        if slot is .Some(i) && !(next is .RefreshAuth) {
+            store_cooldown(mut r.accounts[i], route.request.model, state, now_ms)
+            if failure is .Unauthorized { r.accounts[i].auth_error = true }
+        }
+        next
+    }
+    route.session = session
+    if step is .RefreshAuth { return .RefreshAuth(move t) }
+    let actual = t.load_of(tokens)
+    let _ = h.settle(move t, actual, now_ms)
+    if step is .TryNext { .TryNext } else { .Finish }
+}
+
+/// クライアントが切断した。接続の失敗とは数えず、使った分だけを精算する。`tokens` の扱いは `succeed` と同じ。
+pub fn Hub.abandon(h: Hub, route: ActiveRoute, move t: Ticket, tokens: Option<vamp.core.TokenUsage>, now_ms: u64) {
+    let actual = t.load_of(tokens)
+    let _ = h.settle(move t, actual, now_ms)
+}
+
+/// 予約した接続がまだあれば精算し、その世代を返す。
+priv fn Hub.settle(h: Hub, move t: Ticket, actual: vamp.core.Load, now_ms: u64) -> Option<u64> {
+    let Ticket { connection_id, generation, reservation, .. } = move t
+    h.runtime.with { mut r =>
+        let .Some(i) = r.find(connection_id, generation) else { return .None }
+        let limits = r.accounts[i].limits
+        r.accounts[i].usage.settle(limits, move reservation, actual, now_ms)
+        r.accounts[i].dirty = true
+        .Some(generation)
+    }
+}
+
+/// 上流へ送らなかった予約を取り消す。
+pub fn Hub.cancel(h: Hub, move t: Ticket, now_ms: u64) {
+    let Ticket { connection_id, generation, reservation, .. } = move t
+    h.runtime.with { mut r =>
+        let .Some(i) = r.find(connection_id, generation) else { return }
+        let limits = r.accounts[i].limits
+        r.accounts[i].usage.cancel(limits, move reservation, now_ms)
+    }
+}
+
+/// 応答ヘッダなどから分かった利用枠を記録する。`.None` の枠は変えない。
+pub fn Hub.update_quota(h: Hub, t: Ticket, short_quota: Option<vamp.core.QuotaWindow>, weekly_quota: Option<vamp.core.QuotaWindow>, now_ms: u64) {
+    h.runtime.with { mut r =>
+        let .Some(i) = r.find(t.connection_id, t.generation) else { return }
+        if short_quota is .Some(w) { r.accounts[i].short_quota = .Some(bounded(w, now_ms)) }
+        if weekly_quota is .Some(w) { r.accounts[i].weekly_quota = .Some(bounded(w, now_ms)) }
+        r.accounts[i].dirty = true
+    }
+}
+
+/// 遠い未来の時刻を申告されても、接続を永久に止めない。
+priv fn bounded(w: vamp.core.QuotaWindow, now_ms: u64) -> vamp.core.QuotaWindow {
+    let latest = now_ms.saturating_add(vamp.core.MAX_RESET_HORIZON_MS)
+    vamp.core.QuotaWindow { used_permille: w.used_permille, resets_at_ms: std.num.min(w.resets_at_ms, latest) }
+}
+
+// ---- 管理操作と表示 ----
+
+/// 再ログインやキーの差し替えの後に、停止をすべて解く。接続がなければ `false`。
+pub fn Hub.reset_cooldowns(h: Hub, connection_id: str) -> bool {
+    h.runtime.with { mut r =>
+        let .Some(i) = r.slot_of(connection_id) else { return false }
+        r.accounts[i].cooldowns.clear()
+        r.accounts[i].clear_auth_error()
+        true
+    }
+}
+
+/// 送信せずに、今の設定と稼働状態での経路を調べる。
+pub fn Hub.explain_route(h: Hub, input: RouteInput, now_ms: u64) -> vamp.core.RouteExplanation fails { vamp.core.ModelError } {
+    let route = h.begin_route(input.clone(), now_ms)?
+    let states = route.snapshot.with { s => h.runtime.with { mut r => r.states_for(s.table, route.request.model) } }
+    let out = route.snapshot.with { s => s.table.explain_route(states, route.request, now_ms) }
+    route.release()
+    out
+}
+
+/// 優先度の順に並べた稼働状態。正常なモデルのクールダウンは省く。
+pub fn Hub.accounts(h: Hub, now_ms: u64) -> Vec<AccountView> {
+    let s = h.snapshot()
+    defer std.sync.Shared.release(move s)
+    let ids = s.with { snap => [m.id.clone() for m in snap.meta] }
+    h.runtime.with { mut r =>
+        let out: Vec<AccountView> = []
+        for id in ids {
+            let .Some(i) = r.slot_of(id) else { continue }
+            let a = r.accounts[i]
+            let cooldowns: Vec<ModelCooldown> = []
+            let models = a.cooldowns.keys_view()
+            let states = a.cooldowns.values_view()
+            for k in 0..models.len() {
+                let availability = states[k].availability(now_ms)
+                if !(availability is .Available) { cooldowns.push(ModelCooldown { model: models[k].clone(), availability }) }
+            }
+            out.push(AccountView {
+                connection_id: id.clone()
+                limits: a.limits
+                spent: a.usage.spent()
+                usage_permille: a.usage.usage_permille(a.limits, now_ms)
+                short_quota: a.short_quota
+                weekly_quota: a.weekly_quota
+                auth_error: a.auth_error
+                cooldowns
+            })
+        }
+        out
+    }
+}
+
+// ---- 稼働状態の内部操作（`runtime` のロック中に呼ぶ）----
+
+priv fn new_runtime(key: std.crypto.SipKey, settings: RoutingSettings) -> Runtime {
+    Runtime {
+        slots: std.SecureMap.with_key<str, u64>(key)
+        sticky: vamp.core.StickySessions.new(settings.sticky, key)
+        sticky_enabled: settings.sticky_enabled
+        key
+    }
+}
+
+/// 設定に合わせて接続を増減する。すでにある接続の消費額・予約・クールダウンは、DB の値で上書きしない。
+priv fn reconcile(mut r: Runtime, d: SnapshotData, now_ms: u64) {
+    r.accounts.retain { a => d.table.index_of(a.id).is_some() }
+    r.slots.clear()
+    for i in 0..r.accounts.len() { r.slots.insert(r.accounts[i].id.clone(), i) }
+    for n in 0..d.table.len() {
+        let .Some(c) = d.table.connection(n.to_u16()) else { continue }
+        if r.slot_of(c.id) is .Some(i) {
+            r.accounts[i].limits = c.limits
+            continue
+        }
+        let saved = StoredRuntime { connection_id: c.id.clone(), spent: vamp.core.BudgetSpent {} }
+        for s in d.runtime { if s.connection_id == c.id { saved = s.clone() } }
+        r.slots.insert(c.id.clone(), r.accounts.len())
+        r.accounts.push(Account {
+            id: c.id.clone()
+            generation: r.next_generation
+            limits: c.limits
+            usage: vamp.core.AccountUsage.resume(saved.spent, now_ms)
+            short_quota: saved.short_quota
+            weekly_quota: saved.weekly_quota
+            auth_error: saved.auth_error
+            cooldowns: std.SecureMap.with_key<str, vamp.core.CooldownState>(r.key)
+        })
+        r.next_generation += 1
+    }
+    r.sticky_enabled = d.settings.sticky_enabled
+    r.sticky.set_options(d.settings.sticky)
+    let enabled = r.sticky_enabled
+    r.sticky.retain_connections({ id => enabled && d.table.index_of(id).is_some() })
+}
+
+priv fn Runtime.slot_of(r: Runtime, connection_id: str) -> Option<u64> { r.slots.get_cloned_str(connection_id) }
+
+priv fn Runtime.find(r: Runtime, connection_id: str, generation: u64) -> Option<u64> {
+    let .Some(i) = r.slot_of(connection_id) else { return .None }
+    if r.accounts[i].generation == generation { .Some(i) } else { .None }
+}
+
+/// 消えた接続の分は空の状態にする。選ばれても `reserve` が断る。
+priv fn Runtime.states_for(r: Runtime, table: vamp.core.RoutingTable, model: str) -> Vec<vamp.core.AccountRuntime> {
+    let out = Vec.with_capacity<vamp.core.AccountRuntime>(table.len())
+    for n in 0..table.len() {
+        let state = vamp.core.AccountRuntime {}
+        if table.connection(n.to_u16()) is .Some(c) && r.slot_of(c.id) is .Some(i) {
+            let a = r.accounts[i]
+            state = vamp.core.AccountRuntime {
+                cooldown: a.cooldown_of(model)
+                usage: a.usage
+                short_quota: a.short_quota
+                weekly_quota: a.weekly_quota
+            }
+        }
+        out.push(state)
+    }
+    out
+}
+
+priv fn Runtime.reserve(mut r: Runtime, s: Snapshot, d: vamp.core.Dispatch, model: str, now_ms: u64) -> Option<Ticket> {
+    let .Some(c) = s.table.connection(d.connection) else { return .None }
+    let .Some(i) = r.slot_of(c.id) else { return .None }
+    let limits = r.accounts[i].limits
+    let reserved = try r.accounts[i].usage.try_reserve(limits, d.load, now_ms)
+    match move reserved {
+        .Ok(reservation) => .Some(Ticket {
+            connection_id: c.id.clone()
+            target: target_of(s, d.connection, c, model)
+            reason: d.reason
+            fallback_count: d.fallback_count
+            billing: c.billing
+            pricing: s.table.pricing(d.connection, model)
+            generation: r.accounts[i].generation
+            reservation
+        })
+        .Err(_) => .None
+    }
+}
+
+priv fn target_of(s: Snapshot, index: u16, c: vamp.core.Connection, model: str) -> Target {
+    let upstream = s.table.upstream_model(index, model) ?? ""
+    let m = s.meta[index.to_u64()]
+    Target {
+        base_url: m.base_url.clone()
+        upstream_model: upstream.to_owned()
+        protocol: c.protocol
+        auth: c.auth
+        credential_ref: m.credential_ref.clone()
+        allow_private_host: m.allow_private_host
+    }
+}
+
+/// 変更のあった接続の、保存する値。
+priv fn take_dirty(mut r: Runtime) -> Vec<StoredRuntime> {
+    let out: Vec<StoredRuntime> = []
+    for i in 0..r.accounts.len() {
+        if !r.accounts[i].dirty { continue }
+        r.accounts[i].dirty = false
+        let a = r.accounts[i]
+        out.push(StoredRuntime {
+            connection_id: a.id.clone()
+            spent: a.usage.spent()
+            short_quota: a.short_quota
+            weekly_quota: a.weekly_quota
+            auth_error: a.auth_error
+        })
+    }
+    out
+}
+
+/// 保存に失敗した接続を、次の保存の対象に戻す。
+priv fn mark_dirty(mut r: Runtime, states: [StoredRuntime]) {
+    for s in states { if r.slot_of(s.connection_id) is .Some(i) { r.accounts[i].dirty = true } }
+}
+
+priv fn Account.cooldown_of(a: Account, model: str) -> vamp.core.CooldownState {
+    a.cooldowns.get_cloned_str(model) ?? vamp.core.CooldownState.new()
+}
+
+/// 精算と別に変わるので、保存の対象にするところまでをまとめて行う。
+priv fn Account.clear_auth_error(mut a: Account) {
+    if !a.auth_error { return }
+    a.auth_error = false
+    a.dirty = true
+}
+
+priv fn Account.record_success(mut a: Account, model: str, now_ms: u64) {
+    let .Some(state) = a.cooldowns.get_cloned_str(model) else { return }
+    state.record_success(now_ms)
+    a.cooldowns.insert(model.clone(), state)
+}
+
+priv fn store_cooldown(mut a: Account, model: str, state: vamp.core.CooldownState, now_ms: u64) {
+    if state == vamp.core.CooldownState.new() { return }
+    if !a.cooldowns.contains_str(model) && a.cooldowns.len() >= MAX_COOLDOWNS { a.evict_cooldown(now_ms) }
+    a.cooldowns.insert(model.clone(), state)
+}
+
+/// 停止中でないものを捨てる。すべて停止中なら、最も早く解けるものを捨てる。
+priv fn Account.evict_cooldown(mut a: Account, now_ms: u64) {
+    a.cooldowns.retain { _, s => stopped_until(s, now_ms) > 0 }
+    if a.cooldowns.len() < MAX_COOLDOWNS { return }
+    let first: u64 = 0
+    let states = a.cooldowns.values_view()
+    for i in 0..states.len() {
+        if stopped_until(states[i], now_ms) < stopped_until(states[first], now_ms) { first = i }
+    }
+    let victim = a.cooldowns.keys_view()[first].clone()
+    let _ = a.cooldowns.remove(victim)
+}
+
+/// 停止中なら解除時刻、そうでなければ 0。
+priv fn stopped_until(s: vamp.core.CooldownState, now_ms: u64) -> u64 {
+    match s.availability(now_ms) {
+        .Cooling(until_ms) | .AuthError(until_ms) => until_ms
+        .Available | .HalfOpen => 0
+    }
+}

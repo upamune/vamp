@@ -379,3 +379,21 @@ test "reserving and settling allocate nothing" {
     assert reserve_and_settle(mut u, limits, guess, cost(50), JAN_30)
     assert !reserve_and_settle(mut u, limits, guess, cost(50), JAN_30)
 }
+
+test "saved spending resumes only within its period" {
+    let limits = AccountLimits { budget: BudgetLimits { daily_micros: .Some(100), monthly_micros: .Some(1000) } }
+    let u = AccountUsage {}
+    assert reserve_and_settle(mut u, limits, cost(60), cost(50), JAN_30)
+    let _ = u.try_reserve(limits, cost(10), JAN_30)?
+    // 予約中の分は保存しない。
+    let saved = u.spent()
+    assert saved.daily_micros == 50 && saved.monthly_micros == 50
+    assert AccountUsage.resume(saved, JAN_30).spent() == saved
+    let tomorrow = AccountUsage.resume(saved, JAN_30 + MS_PER_DAY).spent()
+    assert tomorrow.daily_micros == 0 && tomorrow.monthly_micros == 50
+    let next_month = AccountUsage.resume(saved, JAN_30 + 3 * MS_PER_DAY).spent()
+    assert next_month.daily_micros == 0 && next_month.monthly_micros == 0
+    // 時計が戻っても、使った額は消えない。
+    let earlier = AccountUsage.resume(saved, JAN_30 - 40 * MS_PER_DAY).spent()
+    assert earlier.daily_micros == 50 && earlier.monthly_micros == 50
+}

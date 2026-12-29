@@ -1,0 +1,106 @@
+/// SQLite の初期化。
+///
+/// `sql.sqlite.Open` はレイヤーなので、関数では返せない。プロセスの入口で次の順に使う。
+///
+/// ```blood
+/// store.prepare_database(path)?
+/// provide { sql.sqlite.Open(path, store.open_options()) } {
+///     store.configure_session()?
+///     // ここから先のタスクは、この 1 つのプールを共有する。
+/// }
+/// ```
+namespace vamp.store
+
+/// 所有者だけが読み書きできる。
+priv const PRIVATE_FILE: u32 = 0o600
+priv const PRIVATE_DIR: u32 = 0o700
+/// グループとその他の書き込みビット。
+priv const SHARED_WRITE: u16 = 0o022
+
+@derive(Copy, Eq, Show)
+pub enum PathError {
+    /// `HOME` がない。
+    NoHome
+    /// 親ディレクトリを他のユーザーが書き換えられる。
+    InsecureDirectory { mode: u16 }
+    /// 通常のファイルでない。シンボリックリンクも含む。
+    NotRegularFile
+    /// ジャーナルモードか外部キーの設定が効いていない。
+    Misconfigured
+}
+
+/// 既定の設定ディレクトリ `~/.config/vamp`。
+pub fn default_directory() -> str needs { std.sys.Env } fails { PathError } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if !home.starts_with("/") { fail .NoHome }
+    std.path.join(home, ".config/vamp")
+}
+
+/// 本番用の設定。`readers` の既定値は 0 なので明示する。
+pub fn open_options() -> sql.sqlite.OpenOptions {
+    sql.sqlite.OpenOptions { readers: 4, busy_ms: 5_000, stmt_cache: .Lru { cap: 64 } }
+}
+
+/// `sql.sqlite.MemoryWith` に渡す、スキーマ適用済みのインメモリ DB の設定。
+pub fn memory_options() -> sql.sqlite.MemoryOptions {
+    sql.sqlite.MemoryOptions { migrations: migrations() }
+}
+
+/// DB ファイルを所有者専用で用意し、スキーマを適用する。
+///
+/// 並行リーダーは、開いた時点で WAL の DB ファイルがなければ作られない。そのため、`open_options` で開く前にここで作っておく。
+pub fn prepare_database(path: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, PathError, sql.Error } {
+    make_private_parent(path)?
+    restrict_file(path, .ReadWriteCreateNoFollow)?
+    // 以前の異常終了で残ったファイル。新しく作られるときは本体のモードを引き継ぐ。
+    for suffix in ["-wal", "-shm"] {
+        let _ = try { restrict_file("$path$suffix", .ReadWriteNoFollow)?; true } catch {
+            std.sys.IoError { kind: .NotFound, .. } => false
+            _ => ?
+        }
+    }
+    provide { sql.sqlite.Open(path, .{}) } {
+        let _ = migrate()?
+        configure_session()?
+    }
+}
+
+/// 開いた DB の設定を確かめ、書き込みをコミットごとに同期させる。`Open` で開くたびに呼ぶ。
+///
+/// 既定の `synchronous = NORMAL` は、電源断で直近のコミットを失う。
+/// 更新のたびに古いものが無効になる OAuth のリフレッシュトークンを失わないよう、`FULL` にする。
+pub fn configure_session() needs { sql.sqlite.Sqlite } fails { sql.Error, PathError } {
+    sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
+    let wal = sql.sqlite.Sqlite.pragma_str("journal_mode")? == "wal"
+    if !wal || sql.sqlite.Sqlite.pragma_i64("foreign_keys")? != 1 { fail .Misconfigured }
+}
+
+/// `path` の親ディレクトリを `0700` で作る。すでにあれば、他のユーザーが書き込めないことを確かめる。
+priv fn make_private_parent(path: str) needs { std.sys.Fs } fails { std.sys.IoError, PathError } {
+    let dir = std.path.parent(path) ?? "."
+    if dir.is_empty() { dir = "." }
+    if !std.sys.Fs.exists(dir)? {
+        if (try std.path.parent(dir)).ok() is .Some(above) && !above.is_empty() { std.sys.Fs.make_dir_all(above)? }
+        let _ = try { std.sys.Fs.create_dir_mode(dir, PRIVATE_DIR)?; true } catch {
+            // 同時に起動した別のプロセスが作った。下の検査に任せる。
+            std.sys.IoError { kind: .Exists, .. } => false
+            _ => ?
+        }
+    }
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(dir))?
+    if !(st.kind is .Dir) { fail std.sys.io(.NotDir, dir) }
+    if st.mode & SHARED_WRITE != 0 { fail .InsecureDirectory(st.mode & 0o7777) }
+}
+
+/// 開いたファイル自体を検査して `0600` にする。パスで調べ直さないので、途中で差し替えられない。
+priv fn restrict_file(path: str, how: std.sys.OpenHow) needs { std.sys.Fs } fails { std.sys.IoError, PathError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), how, PRIVATE_FILE)?
+    defer std.sys.Fs.close_quiet(move fd)
+    if !(std.sys.Fs.stat_fd(fd)?.kind is .File) { fail .NotRegularFile }
+    std.sys.set_file_mode(fd, PRIVATE_FILE)?
+}
+
+/// 壁時計の時刻（ミリ秒）。1970 年より前なら 0。
+pub fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.num.max(std.sys.Clock.wall().ns, 0).to_u64() / 1_000_000
+}

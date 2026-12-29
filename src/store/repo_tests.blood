@@ -1,0 +1,375 @@
+/// インメモリ DB を使うテスト。鍵と秘密値はすべてダミー値。
+namespace vamp.store
+
+priv const NOW: u64 = 1_798_600_000_000
+priv const ORIGIN: str = "https://api.test"
+priv const HOSTILE: str = "x'); DROP TABLE connections; --"
+
+priv fn stamp(offset_ms: u64) -> Stamp { Stamp { actor: .Cli, now_ms: NOW + offset_ms } }
+
+priv fn dummy_vault() -> Vault fails { VaultError } {
+    Vault.from_text("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")?
+}
+
+/// 認証の要らないローカルのサーバー。
+priv fn local_spec(id: str) -> ConnectionSpec {
+    ConnectionSpec {
+        id: id.clone()
+        provider: "local"
+        protocol: .OpenAiChat
+        billing: .Free
+        mapping_text: "*/*"
+        base_url: "http://127.0.0.1:11434"
+        allow_private_host: true
+    }
+}
+
+priv fn keyed_spec(id: str, ref_id: str) -> ConnectionSpec {
+    ConnectionSpec {
+        id: id.clone()
+        provider: "anthropic"
+        protocol: .AnthropicMessages
+        billing: .Paid
+        mapping_text: "anthropic/*"
+        base_url: "https://api.test/v1"
+        credential_ref: .Some(ref_id.clone())
+    }
+}
+
+priv fn credential(ref_id: str) -> CredentialSpec {
+    CredentialSpec { ref_id: ref_id.clone(), provider: "anthropic", origin: ORIGIN }
+}
+
+priv fn add_locals(ids: [str]) needs { sql.Db } fails { sql.Error, RepoError } {
+    for id in ids { add_connection(local_spec(id), .None, stamp(0))? }
+}
+
+/// 優先度の順に並べた ID。優先度が 0 からの連番であることも確かめる。
+priv fn check_order() -> str needs { sql.Db, std.test.Asserts } fails { sql.Error, RepoError } {
+    let ids: Vec<str> = []
+    let list = list_connections()?
+    for i in 0..list.len() {
+        assert list[i].priority.to_u64() == i
+        ids.push(list[i].spec.id.clone())
+    }
+    std.text.join(ids, ",")
+}
+
+/// 追加が `AlreadyExists` 以外の理由で断られたか。成功なら `false`。
+priv fn is_refused(s: ConnectionSpec) -> bool needs { sql.Db } fails { sql.Error, RepoError } {
+    try { add_connection(s, .None, stamp(0))?; false } catch {
+        RepoError.InvalidId | RepoError.InvalidProvider | RepoError.InvalidUrl | RepoError.CredentialMismatch => true
+        RepoError.InvalidMapping(_) | RepoError.OutOfRange(_) => true
+        _ => ?
+    }
+}
+
+priv fn count(table: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    let name = sql.ident(table)
+    sql"SELECT count(*) FROM $name".scalar<i64>()?
+}
+
+test "migrations are idempotent and create every table" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        assert migrate()? == migrations().len()
+        assert migrate()? == 0
+        for name in [
+            "account_limits", "account_runtime_state", "audit_log", "connections", "credentials", "model_catalog", "oauth_tokens",
+            "routing_settings", "usage_events",
+        ] {
+            assert count(name)? == 0
+        }
+    }
+}
+
+test "connections round-trip with every field" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(memory_options()), std.sys.Random.Live } {
+        let v = dummy_vault()?
+        defer Vault.close(move v)
+        register_credential(v, credential("key-1"), "dummy-secret-0123456789", stamp(0))?
+        let pricing = vamp.core.ModelPricing { base: vamp.core.Rates { input: 1, output: 2, cache_read: 3, cache_write: 4, cache_write_long: 5 } }
+        let spec = ConnectionSpec {
+            keep_provider_prefix: true
+            allow_paid_fallback: true
+            max_cost_multiplier_permille: 1_500
+            pricing: .Some(pricing)
+            ..keyed_spec("main", "key-1")
+        }
+        add_connection(spec, .None, stamp(5))?
+        let got = get_connection("main")?
+        assert got == StoredConnection {
+            spec: spec.clone(), state: .Active, pause_until_ms: .None, priority: 0, created_at_ms: NOW + 5, updated_at_ms: NOW + 5
+        }
+        let changed = ConnectionSpec { mapping_text: "anthropic/claude-*", billing: .Subscription, ..keyed_spec("main", "key-1") }
+        update_connection(changed, stamp(9))?
+        let after = get_connection("main")?
+        assert after.spec == changed
+        assert after.created_at_ms == NOW + 5
+        assert after.updated_at_ms == NOW + 9
+        assert try { update_connection(local_spec("missing"), stamp(9))?; false } catch { RepoError.NotFound => true, _ => ? }
+    }
+}
+
+test "adding, moving and removing connections keeps priorities contiguous" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(memory_options()) } {
+        add_locals(["a", "b", "c", "d"])?
+        assert check_order()? == "a,b,c,d"
+        set_priority("d", 0, stamp(1))?
+        assert check_order()? == "d,a,b,c"
+        set_priority("d", 2, stamp(1))?
+        assert check_order()? == "a,b,d,c"
+        // 範囲外は末尾に寄せる。
+        set_priority("a", std.u32.MAX, stamp(1))?
+        assert check_order()? == "b,d,c,a"
+        add_connection(local_spec("e"), .Some(1), stamp(1))?
+        assert check_order()? == "b,e,d,c,a"
+        remove_connection("d", stamp(1))?
+        assert check_order()? == "b,e,c,a"
+        assert try { set_priority("d", 0, stamp(1))?; false } catch { RepoError.NotFound => true, _ => ? }
+        assert try { remove_connection("d", stamp(1))?; false } catch { RepoError.NotFound => true, _ => ? }
+        assert check_order()? == "b,e,c,a"
+    }
+}
+
+/// 参照モデル。`id` を除いてから `at` の位置へ入れる。
+priv fn moved(ids: [str], id: str, at: u64) -> Vec<str> {
+    let rest = [x.clone() for x in ids if x != id]
+    let i = std.num.min(at, rest.len())
+    let out = rest.view_of()[..i].to_vec()
+    out.push(id.clone())
+    for x in rest.view_of()[i..] { out.push(x.clone()) }
+    out
+}
+
+test "reordering matches a list model (fuzz)" (seed: u64, mut t: std.Tape) {
+    let ids = ["c$i" for i in 0..t.uint_span(1, 8)]
+    let id = "c${t.pick(10)}"
+    let at = t.pick(10)
+    assert move_to(ids, id, at) == moved(ids, id, at)
+}
+
+/// DB を使うテストは `--fuzz` で動かせないので、決まった乱数列で操作を繰り返す。
+test "random connection edits keep priorities in the model's order" {
+    for seed in 0..8u64 {
+        provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(memory_options()) } { check_random_edits(std.tape.fresh(seed))? }
+    }
+}
+
+priv fn check_random_edits(move t: std.Tape) needs { sql.Db, std.test.Asserts } fails { sql.Error, RepoError } {
+    let model: Vec<str> = []
+    for step in 0..12u64 {
+        let at = t.pick(6)
+        if model.len() < 2 || t.pick(4) == 0 {
+            let id = "c$step"
+            add_connection(local_spec(id), .Some(at.to_u32()), stamp(step))?
+            model = moved(model, id, at)
+        } else {
+            let id = model[t.pick(model.len())].clone()
+            if t.pick(4) == 0 {
+                remove_connection(id, stamp(step))?
+                model = [x.clone() for x in model if x != id]
+            } else {
+                set_priority(id, at.to_u32(), stamp(step))?
+                model = moved(model, id, at)
+            }
+        }
+        assert check_order()? == std.text.join(model, ",")
+    }
+}
+
+test "invalid connections are refused before anything is written" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(memory_options()) } {
+        let ok = local_spec("ok")
+        assert is_refused(ConnectionSpec { id: "", ..ok.clone() })?
+        assert is_refused(ConnectionSpec { id: HOSTILE, ..ok.clone() })?
+        assert is_refused(ConnectionSpec { provider: "a/b", ..ok.clone() })?
+        assert is_refused(ConnectionSpec { provider: HOSTILE, ..ok.clone() })?
+        assert is_refused(ConnectionSpec { mapping_text: "-", ..ok.clone() })?
+        for url in ["", "ftp://api.test", "https://user@api.test", "https://api.test/?k=v", "file:///etc/passwd", "https://API.test"] {
+            assert is_refused(ConnectionSpec { base_url: url.clone(), ..ok.clone() })?
+        }
+        // 平文 HTTP と認証なしは、ローカルのサーバーだと明示したときだけ許す。
+        assert is_refused(ConnectionSpec { allow_private_host: false, ..ok.clone() })?
+        assert is_refused(ConnectionSpec { allow_private_host: false, base_url: "https://api.test", ..ok.clone() })?
+        assert count("connections")? == 0
+        assert count("audit_log")? == 0
+        add_connection(ok, .None, stamp(0))?
+        assert try { add_connection(ok, .None, stamp(0))?; false } catch { RepoError.AlreadyExists => true, _ => ? }
+    }
+}
+
+test "hostile strings are stored and matched as plain data" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(memory_options()) } {
+        add_locals(["a", "b"])?
+        assert try { get_connection(HOSTILE)?; false } catch { RepoError.NotFound => true, _ => ? }
+        assert try { remove_connection("a' OR '1'='1", stamp(0))?; false } catch { RepoError.NotFound => true, _ => ? }
+        assert try { delete_credential(HOSTILE, stamp(0))?; false } catch { RepoError.NotFound => true, _ => ? }
+        assert get_account_limits(HOSTILE)? == vamp.core.AccountLimits {}
+        let filter = UsageFilter { to_ms: MAX_INT, connection_id: .Some("a' OR 1=1 --"), model: .Some(HOSTILE) }
+        assert usage_totals(.Total, filter)?.is_empty()
+        // コメントには任意の文字を書ける。
+        let note = "# $HOSTILE\n*/*"
+        update_connection(ConnectionSpec { mapping_text: note.clone(), ..local_spec("a") }, stamp(1))?
+        assert get_connection("a")?.spec.mapping_text == note
+        assert check_order()? == "a,b"
+    }
+}
+
+test "a failure inside a transaction rolls back every write" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(memory_options()) } {
+        add_locals(["a", "b", "c"])?
+        let audits = count("audit_log")?
+        // 監査ログを書けなくして、変更だけが残らないことを確かめる。
+        let _ = sql"CREATE TRIGGER refuse BEFORE INSERT ON audit_log BEGIN SELECT RAISE(ABORT, 'refused'); END".exec()?
+        assert try { add_connection(local_spec("d"), .Some(0), stamp(1))?; false } catch { sql.Error.Constraint => true, _ => ? }
+        assert try { set_priority("c", 0, stamp(1))?; false } catch { sql.Error.Constraint => true, _ => ? }
+        assert try { remove_connection("a", stamp(1))?; false } catch { sql.Error.Constraint => true, _ => ? }
+        assert try { set_connection_state("a", .Deactivate, stamp(1))?; false } catch { sql.Error.Constraint => true, _ => ? }
+        assert try { set_account_limits("a", vamp.core.AccountLimits {}, stamp(1))?; false } catch { sql.Error.Constraint => true, _ => ? }
+        assert try { save_routing_settings(RoutingSettings { mode: .Smart }, stamp(1))?; false } catch { sql.Error.Constraint => true, _ => ? }
+        assert check_order()? == "a,b,c"
+        assert get_connection("a")?.state == .Active
+        assert count("account_limits")? == 0
+        assert count("routing_settings")? == 0
+        assert count("audit_log")? == audits
+    }
+}
+
+test "state changes follow pause and resume rules" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(memory_options()) } {
+        add_locals(["a"])?
+        assert try { set_connection_state("a", .Resume, stamp(0))?; false } catch { RepoError.NotPaused => true, _ => ? }
+        assert try { set_connection_state("a", .Pause(.Some(NOW)), stamp(0))?; false } catch { RepoError.OutOfRange(_) => true, _ => ? }
+        set_connection_state("a", .Pause(.Some(NOW + 100)), stamp(0))?
+        let c = get_connection("a")?
+        assert c.state == .Paused
+        assert c.pause_until_ms == .Some(NOW + 100)
+        set_connection_state("a", .Resume, stamp(1))?
+        assert get_connection("a")?.pause_until_ms == .None
+        set_connection_state("a", .Deactivate, stamp(2))?
+        // 無効にした接続を `Resume` で戻せると、停止した意図が失われる。
+        assert try { set_connection_state("a", .Resume, stamp(2))?; false } catch { RepoError.NotPaused => true, _ => ? }
+        assert get_connection("a")?.state == .Disabled
+        set_connection_state("a", .Activate, stamp(3))?
+        assert get_connection("a")?.state == .Active
+    }
+}
+
+test "limits, settings and prices round-trip and reject out-of-range values" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(memory_options()) } {
+        add_locals(["a"])?
+        let limits = vamp.core.AccountLimits {
+            budget: vamp.core.BudgetLimits { daily_micros: .Some(0), monthly_micros: .Some(MAX_INT) }
+            rate: vamp.core.RateLimits { requests: .Some(std.u32.MAX), input_tokens: .None, output_tokens: .Some(1) }
+        }
+        set_account_limits("a", limits, stamp(0))?
+        assert get_account_limits("a")? == limits
+        set_account_limits("a", vamp.core.AccountLimits {}, stamp(0))?
+        assert get_account_limits("a")? == vamp.core.AccountLimits {}
+        let huge = vamp.core.AccountLimits { budget: vamp.core.BudgetLimits { daily_micros: .Some(MAX_INT + 1) } }
+        assert try { set_account_limits("a", huge, stamp(0))?; false } catch { RepoError.OutOfRange(_) => true, _ => ? }
+        assert try { set_account_limits("b", limits, stamp(0))?; false } catch { RepoError.NotFound => true, _ => ? }
+
+        assert load_routing_settings()?.mode == .Order
+        let s = RoutingSettings {
+            mode: .LeastUsed
+            cooldown: vamp.core.CooldownPolicy { allowed_fails: vamp.core.AllowedFails(5), window_ms: 7, quota_ms: 11 }
+            sticky_enabled: false
+            sticky: vamp.core.StickyOptions { capacity: 9, ttl_ms: 10 }
+        }
+        save_routing_settings(s, stamp(0))?
+        let got = load_routing_settings()?
+        assert got.mode == .LeastUsed
+        assert got.cooldown.allowed_fails == 5
+        assert got.cooldown.window_ms == 7
+        assert got.cooldown.quota_ms == 11
+        assert !got.sticky_enabled
+        assert got.sticky == s.sticky
+        let zero = RoutingSettings { sticky: vamp.core.StickyOptions { capacity: 0 } }
+        assert try { save_routing_settings(zero, stamp(0))?; false } catch { RepoError.OutOfRange(_) => true, _ => ? }
+
+        let p = vamp.core.ModelPricing { base: vamp.core.Rates { input: 9, output: 9, cache_read: 9, cache_write: 9, cache_write_long: 9 } }
+        set_model_pricing("local", "tiny", p, stamp(0))?
+        let data = load_snapshot_data(NOW)?
+        assert data.table.pricing(0, "local/tiny") == .Some(p)
+        delete_model_pricing("local", "tiny", stamp(0))?
+        assert load_snapshot_data(NOW)?.table.pricing(0, "local/tiny") == .None
+    }
+}
+
+priv fn state_at(t: vamp.core.RoutingTable, index: u16) -> Option<vamp.core.ConnectionState> {
+    let .Some(c) = t.connection(index) else { return .None }
+    .Some(c.state)
+}
+
+test "snapshot data follows priority order and resolves timed pauses" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(memory_options()) } {
+        add_locals(["a", "b", "c"])?
+        set_priority("c", 0, stamp(0))?
+        set_connection_state("a", .Pause(.Some(NOW + 100)), stamp(0))?
+        set_connection_state("b", .Pause(.Some(NOW + 50)), stamp(0))?
+        let early = load_snapshot_data(NOW + 49)?
+        assert early.resumes_at_ms == .Some(NOW + 50)
+        assert [m.id.clone() for m in early.meta] == ["c", "a", "b"]
+        assert (early.table.index_of("a") ?? 9) == 1
+        assert state_at(early.table, 2) == .Some(.Paused)
+        let late = load_snapshot_data(NOW + 50)?
+        assert state_at(late.table, 2) == .Some(.Active)
+        assert late.resumes_at_ms == .Some(NOW + 100)
+    }
+}
+
+test "rows damaged outside the repository are refused, not skipped" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(memory_options()) } {
+        add_locals(["a", "b"])?
+        for damage in [
+            sql"UPDATE connections SET protocol = 'smtp' WHERE id = 'b'",
+            sql"UPDATE connections SET protocol = 'openai-chat', base_url = 'http://169.254.169.254', allow_private_host = 0 WHERE id = 'b'",
+            sql"UPDATE connections SET base_url = 'https://api.test', mapping_text = '-' WHERE id = 'b'",
+            sql"UPDATE connections SET mapping_text = '*/*', custom_pricing_json = '{' WHERE id = 'b'",
+        ] {
+            let _ = damage.exec()?
+            assert try { load_snapshot_data(NOW)?; false } catch { RepoError.Corrupt { table: "connections", id: "b" } => true, _ => ? }
+        }
+    }
+}
+
+test "account runtime state survives and ignores removed connections" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(memory_options()) } {
+        add_locals(["a"])?
+        let s = StoredRuntime {
+            connection_id: "a"
+            spent: vamp.core.BudgetSpent { day: 20_000, daily_micros: 7, month: 24_000, monthly_micros: std.u64.MAX }
+            short_quota: .Some(vamp.core.QuotaWindow { used_permille: 1_000, resets_at_ms: NOW })
+            auth_error: true
+        }
+        save_runtime_states([s.clone(), StoredRuntime { connection_id: "gone", ..s.clone() }], NOW)?
+        let got = load_runtime_states()?
+        assert got.len() == 1
+        // SQLite の整数に収まらない額は、最大値に丸める。
+        assert got[0] == StoredRuntime { spent: vamp.core.BudgetSpent { monthly_micros: MAX_INT, ..s.spent }, ..s.clone() }
+        remove_connection("a", stamp(1))?
+        assert load_runtime_states()?.is_empty()
+    }
+}
+
+test "every change leaves one audit record without free text" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(memory_options()) } {
+        add_locals(["a", "b"])?
+        set_priority("b", 0, Stamp { actor: .Mcp, now_ms: NOW + 1 })?
+        set_connection_state("a", .Pause(.Some(NOW + 9)), stamp(2))?
+        save_routing_settings(RoutingSettings { mode: .Smart }, stamp(3))?
+        remove_connection("a", stamp(4))?
+        let log = list_audit(10)?
+        assert log.len() == 6
+        assert ["${r.action} ${r.target_id} ${r.detail_json}" for r in log.view_of()[..4]] == [
+            "connection.remove a {}",
+            "routing.set routing {\"selection_mode\":\"smart\"}",
+            "connection.state a {\"state\":\"paused\",\"until_ms\":${NOW + 9}}",
+            "connection.priority b {\"priority\":0}",
+        ]
+        assert log[3].actor == "mcp"
+        assert list_audit(2)?.len() == 2
+        assert list_audit(std.u64.MAX)?.len() == 6
+    }
+}

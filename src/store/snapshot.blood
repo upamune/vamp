@@ -1,0 +1,96 @@
+/// 設定スナップショットと稼働状態の入れ物。データプレーンが DB に触れずに済むよう、必要なものをすべてメモリに置く。
+///
+/// - 設定（`Snapshot`）は不変で、`reload` が丸ごと差し替える。リクエストは開始時に 1 つ受け取り、終わるまで同じものを使う。
+/// - 稼働状態（予算・レート・クールダウン・会話の固定先）は 1 つのロックで守り、差し替えても引き継ぐ。
+///
+/// ロックの順は `reload_gate` → `runtime` → `current`。`writer` のロック中に取ってよいのは `runtime` だけ。
+namespace vamp.store
+
+/// ある時点の設定一式。
+pub struct Snapshot {
+    /// 差し替えるたびに 1 増える。
+    pub version: u64
+    pub table: vamp.core.RoutingTable
+    /// 添字は `table` と同じ。
+    pub meta: Vec<ConnectionMeta>
+    pub settings: RoutingSettings
+    /// この時刻を過ぎたら、期限付きの一時停止を解くために読み直す。
+    pub resumes_at_ms: Option<u64>
+}
+
+/// プロセスに 1 つ。タスク間で共有するため `linear` にはできないので、使い終えたら忘れずに `release` する。
+pub struct Hub {
+    priv current: std.sync.Mutex<std.sync.Shared<Snapshot>>
+    priv runtime: std.sync.Mutex<Runtime>
+    /// 最後に読み込んだ版。読み込みを 1 つずつ行い、古い設定で上書きしないようにする。
+    priv reload_gate: std.sync.Mutex<u64>
+    priv queue: std.sync.Channel<UsageEvent>
+    priv wake: std.sync.Channel<()>
+    priv writer: std.sync.Mutex<WriterState>
+    priv counters: Counters
+}
+
+/// DB から設定と稼働状態を読んで始める。
+pub fn Hub.open(now_ms: u64) -> Hub needs { sql.Db, std.sys.Random } fails { sql.Error, RepoError, std.os.Errno } {
+    let key = std.crypto.SipKey.random()?
+    let data = load_snapshot_data(now_ms)?
+    let last_id = last_event_id()?
+    let runtime = new_runtime(key, data.settings)
+    reconcile(mut runtime, data, now_ms)
+    Hub {
+        current: std.sync.Mutex.new(std.sync.Shared.new(snapshot_of(move data, 1)))
+        runtime: std.sync.Mutex.new(move runtime)
+        reload_gate: std.sync.Mutex.new(1)
+        queue: std.sync.Channel.new(QUEUE_CAPACITY)
+        wake: std.sync.Channel.new(1)
+        writer: std.sync.Mutex.new(WriterState { last_id })
+        counters: new_counters()
+    }
+}
+
+/// 残っている使用量は書かない。先に `close` と `flush` を済ませる。
+pub fn Hub.release(move h: Hub) {
+    let Hub { current, runtime, reload_gate, queue, wake, writer, .. } = move h
+    std.sync.Shared.release(std.sync.Mutex.into_inner(move current))
+    let _ = std.sync.Mutex.into_inner(move runtime)
+    let _ = std.sync.Mutex.into_inner(move reload_gate)
+    let _ = std.sync.Mutex.into_inner(move writer)
+    std.sync.Channel.release(move queue)
+    std.sync.Channel.release(move wake)
+}
+
+/// 今の設定。使い終えたら `Shared.release` する。リクエストの処理には `begin_route` を使う。
+pub fn Hub.snapshot(h: Hub) -> std.sync.Shared<Snapshot> { h.current.with { mut s => s.share() } }
+
+/// DB の設定を読み直し、まとめて差し替える。失敗したら今の設定を使い続ける。
+///
+/// 続けて使う接続の予算・クールダウン・会話の固定先は引き継ぎ、なくなった接続の分は捨てる。新しい版の番号を返す。
+pub fn Hub.reload(h: Hub, now_ms: u64) -> u64 needs { sql.Db } fails { sql.Error, RepoError } {
+    h.reload_gate.with { mut version =>
+        let data = load_snapshot_data(now_ms)?
+        version += 1
+        let next = version
+        h.runtime.with { mut r =>
+            reconcile(mut r, data, now_ms)
+            // 稼働状態と設定が食い違って見えないよう、同じロックの中で差し替える。
+            let fresh = std.sync.Shared.new(snapshot_of(move data, next))
+            let old = h.current.with { mut s => std.mem.replace(mut s, move fresh) }
+            std.sync.Shared.release(move old)
+        }
+        next
+    }
+}
+
+/// 期限付きの一時停止が解ける時刻を過ぎていれば読み直す。
+pub fn Hub.reload_if_due(h: Hub, now_ms: u64) -> bool needs { sql.Db } fails { sql.Error, RepoError } {
+    let s = h.snapshot()
+    let due = s.with { snap => if snap.resumes_at_ms is .Some(at) { at <= now_ms } else { false } }
+    std.sync.Shared.release(move s)
+    if due { let _ = h.reload(now_ms)? }
+    due
+}
+
+priv fn snapshot_of(move d: SnapshotData, version: u64) -> Snapshot {
+    let SnapshotData { table, meta, settings, resumes_at_ms, .. } = move d
+    Snapshot { version, table, meta, settings, resumes_at_ms }
+}

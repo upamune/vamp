@@ -1,0 +1,651 @@
+/// 接続・上限・ルーティング設定の保存と、データプレーンへ渡す設定の組み立て。
+///
+/// SQL はすべて `sql"..."` の束縛変数で組み立てる。書き込む前に、読み込み時と同じ規則で値を検証する。
+namespace vamp.store
+
+/// 登録できる接続の数。並べ替えと重複検査は件数の 2 乗の時間がかかる。
+pub const MAX_CONNECTIONS: u64 = 256
+
+/// SQLite の整数で表せる最大値。
+priv const MAX_INT: u64 = 9_223_372_036_854_775_807
+
+priv const MAX_MAPPING_LEN: u64 = 65_536
+
+priv const MAX_STICKY_CAPACITY: u64 = 65_536
+
+@derive(Eq, Show)
+pub enum RepoError {
+    NotFound
+    AlreadyExists
+    InvalidId
+    InvalidProvider
+    /// 正規の形でない URL、または `allow_private_host` なしの平文 HTTP。
+    InvalidUrl
+    InvalidMapping { error: vamp.core.MappingError }
+    OutOfRange { field: str }
+    /// 認証情報の種類・プロバイダー・送信先が接続と合わない。
+    CredentialMismatch
+    /// 接続が使っている認証情報は消せない。
+    CredentialInUse
+    /// 停止中（`Paused`）でない接続の `Resume`。
+    NotPaused
+    /// 保存した値を解釈できない。
+    Corrupt { table: str, id: str }
+}
+
+/// 利用者が決める接続の設定。状態と優先度は専用の関数で変える。
+@derive(Eq, Show)
+pub struct ConnectionSpec {
+    pub id: str
+    pub provider: str
+    pub protocol: vamp.core.WireProtocol
+    pub auth: vamp.core.AuthKind = .ApiKey
+    pub billing: vamp.core.BillingKind
+    pub mapping_text: str
+    pub base_url: str
+    /// 事前に登録した認証情報の参照 ID。認証の要らないローカルのサーバーなら `.None`。
+    pub credential_ref: Option<str> = .None
+    pub allow_private_host: bool = false
+    pub keep_provider_prefix: bool = false
+    pub allow_paid_fallback: bool = false
+    pub max_cost_multiplier_permille: u32 = vamp.core.MULTIPLIER_ONE
+    pub pricing: Option<vamp.core.ModelPricing> = .None
+}
+
+@derive(Eq, Show)
+pub struct StoredConnection {
+    pub spec: ConnectionSpec
+    pub state: vamp.core.ConnectionState
+    /// 一時停止が自動で解ける時刻。`.None` なら `Resume` するまで続く。
+    pub pause_until_ms: Option<u64>
+    pub priority: u32
+    pub created_at_ms: u64
+    pub updated_at_ms: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum StateChange {
+    Activate
+    Deactivate
+    Pause { until_ms: Option<u64> }
+    /// 一時停止だけを解く。無効にした接続は `Activate` で戻す。
+    Resume
+}
+
+@derive(Copy)
+pub struct RoutingSettings {
+    pub mode: vamp.core.SelectionMode = .Order
+    pub cooldown: vamp.core.CooldownPolicy = vamp.core.CooldownPolicy {}
+    pub sticky_enabled: bool = true
+    pub sticky: vamp.core.StickyOptions = vamp.core.StickyOptions {}
+}
+
+/// 接続ごとの送信先と認証情報の参照。並びは `RoutingTable` の添字と一致する。
+@derive(Eq, Show)
+pub struct ConnectionMeta {
+    pub id: str
+    pub base_url: str
+    pub credential_ref: Option<str>
+    pub allow_private_host: bool
+}
+
+/// 再起動をまたいで引き継ぐアカウントの状態。
+@derive(Eq, Show)
+pub struct StoredRuntime {
+    pub connection_id: str
+    pub spent: vamp.core.BudgetSpent
+    pub short_quota: Option<vamp.core.QuotaWindow> = .None
+    pub weekly_quota: Option<vamp.core.QuotaWindow> = .None
+    pub auth_error: bool = false
+}
+
+/// ある時点の DB から読んだ、互いに矛盾のない設定一式。
+pub struct SnapshotData {
+    pub table: vamp.core.RoutingTable
+    pub meta: Vec<ConnectionMeta>
+    pub settings: RoutingSettings
+    pub runtime: Vec<StoredRuntime>
+    /// 期限付きの一時停止が最初に解ける時刻。
+    pub resumes_at_ms: Option<u64>
+}
+
+@derive(sql.Row)
+priv struct ConnectionRow {
+    priv id: str
+    priv provider: str
+    priv protocol: str
+    priv auth_kind: str
+    priv billing_kind: str
+    priv state: str
+    priv pause_until_ms: Option<u64>
+    priv priority: u32
+    priv mapping_text: str
+    priv base_url: str
+    priv allow_private_host: bool
+    priv keep_provider_prefix: bool
+    priv allow_paid_fallback: bool
+    priv max_cost_multiplier_permille: u32
+    priv credential_ref: Option<str>
+    priv custom_pricing_json: Option<str>
+    priv created_at_ms: u64
+    priv updated_at_ms: u64
+}
+
+@derive(sql.Row)
+priv struct LimitsRow {
+    priv connection_id: str
+    priv daily_micros: Option<u64>
+    priv monthly_micros: Option<u64>
+    priv rpm: Option<u32>
+    priv itpm: Option<u32>
+    priv otpm: Option<u32>
+}
+
+@derive(sql.Row)
+priv struct RuntimeRow {
+    priv connection_id: str
+    priv daily_period: u64
+    priv daily_spent_micros: u64
+    priv monthly_period: u64
+    priv monthly_spent_micros: u64
+    priv short_quota_used_permille: Option<u16>
+    priv short_quota_resets_at_ms: Option<u64>
+    priv weekly_quota_used_permille: Option<u16>
+    priv weekly_quota_resets_at_ms: Option<u64>
+    priv auth_error: bool
+}
+
+@derive(sql.Row)
+priv struct SettingsRow {
+    priv selection_mode: str
+    priv allowed_fails: u8
+    priv window_ms: u64
+    priv cooldown_ms: u64
+    priv max_cooldown_ms: u64
+    priv rate_limit_ms: u64
+    priv quota_ms: u64
+    priv sticky_enabled: bool
+    priv sticky_capacity: u64
+    priv sticky_ttl_ms: u64
+}
+
+@derive(sql.Row)
+priv struct CatalogRow { priv provider: str, priv model: str, priv pricing_json: str }
+
+// ---- 接続 ----
+
+/// `position` の位置に加え、以降を後ろへずらす。`.None` なら末尾。
+pub fn add_connection(spec: ConnectionSpec, position: Option<u32>, by: Stamp) needs { sql.Db } fails { sql.Error, RepoError } {
+    let _ = validate_spec(spec)?
+    sql.tx_write { mut tx =>
+        let ids = ordered_ids(tx)?
+        if ids.contains(spec.id) { fail RepoError.AlreadyExists }
+        if ids.len() >= MAX_CONNECTIONS { fail RepoError.OutOfRange("connections") }
+        check_credential(tx, spec)?
+        let at = std.num.min((position ?? std.u32.MAX).to_u64(), ids.len()).to_u32()
+        let protocol = protocol_name(spec.protocol)
+        let auth = auth_name(spec.auth)
+        let billing = billing_name(spec.billing)
+        let pricing = encode_pricing(spec.pricing)
+        let _ = tx.exec(sql"INSERT INTO connections(
+                id, provider, protocol, auth_kind, billing_kind, state, pause_until_ms, priority, mapping_text, base_url,
+                allow_private_host, keep_provider_prefix, allow_paid_fallback, max_cost_multiplier_permille,
+                credential_ref, custom_pricing_json, created_at_ms, updated_at_ms)
+            VALUES(
+                ${spec.id}, ${spec.provider}, $protocol, $auth, $billing, 'active', NULL, $at, ${spec.mapping_text}, ${spec.base_url},
+                ${spec.allow_private_host}, ${spec.keep_provider_prefix}, ${spec.allow_paid_fallback}, ${spec.max_cost_multiplier_permille},
+                ${spec.credential_ref}, $pricing, ${by.now_ms}, ${by.now_ms})")?
+        renumber(tx, move_to(ids, spec.id, at.to_u64()))?
+        write_audit(tx, by, .ConnectionAdded, spec.id, .Priority(at))?
+    }?
+}
+
+/// 設定をまとめて置き換える。状態と優先度は変えない。
+pub fn update_connection(spec: ConnectionSpec, by: Stamp) needs { sql.Db } fails { sql.Error, RepoError } {
+    let _ = validate_spec(spec)?
+    sql.tx_write { mut tx =>
+        check_credential(tx, spec)?
+        let protocol = protocol_name(spec.protocol)
+        let auth = auth_name(spec.auth)
+        let billing = billing_name(spec.billing)
+        let pricing = encode_pricing(spec.pricing)
+        let changed = tx.exec(sql"UPDATE connections SET
+                provider = ${spec.provider}, protocol = $protocol, auth_kind = $auth, billing_kind = $billing,
+                mapping_text = ${spec.mapping_text}, base_url = ${spec.base_url},
+                allow_private_host = ${spec.allow_private_host}, keep_provider_prefix = ${spec.keep_provider_prefix},
+                allow_paid_fallback = ${spec.allow_paid_fallback}, max_cost_multiplier_permille = ${spec.max_cost_multiplier_permille},
+                credential_ref = ${spec.credential_ref}, custom_pricing_json = $pricing, updated_at_ms = ${by.now_ms}
+            WHERE id = ${spec.id}")?
+        if changed == 0 { fail RepoError.NotFound }
+        write_audit(tx, by, .ConnectionUpdated, spec.id, .Empty)?
+    }?
+}
+
+/// 上限と稼働状態も消し、残りの優先度を詰める。使用量と監査の記録は残す。
+pub fn remove_connection(id: str, by: Stamp) needs { sql.Db } fails { sql.Error, RepoError } {
+    sql.tx_write { mut tx =>
+        if tx.exec(sql"DELETE FROM connections WHERE id = $id")? == 0 { fail RepoError.NotFound }
+        renumber(tx, ordered_ids(tx)?)?
+        write_audit(tx, by, .ConnectionRemoved, id, .Empty)?
+    }?
+}
+
+pub fn set_connection_state(id: str, change: StateChange, by: Stamp) needs { sql.Db } fails { sql.Error, RepoError } {
+    let until: Option<u64> = if change is .Pause(at) { at } else { .None }
+    if until is .Some(at) && (at <= by.now_ms || at > MAX_INT) { fail .OutOfRange("until_ms") }
+    let next: vamp.core.ConnectionState = match change {
+        .Activate | .Resume => .Active
+        .Deactivate => .Disabled
+        .Pause(_) => .Paused
+    }
+    let name = state_name(next)
+    sql.tx_write { mut tx =>
+        let current = tx.scalar_opt<str>(sql"SELECT state FROM connections WHERE id = $id")?
+        let .Some(state) = current else { fail RepoError.NotFound }
+        if change is .Resume && state != state_name(.Paused) { fail RepoError.NotPaused }
+        let _ = tx.exec(sql"UPDATE connections SET state = $name, pause_until_ms = $until, updated_at_ms = ${by.now_ms} WHERE id = $id")?
+        write_audit(tx, by, .ConnectionStateChanged, id, .State { state: next, until_ms: until })?
+    }?
+}
+
+/// `position` の位置（0 が最優先）へ移し、他の接続をずらす。優先度は常に 0 からの連番になる。
+pub fn set_priority(id: str, position: u32, by: Stamp) needs { sql.Db } fails { sql.Error, RepoError } {
+    sql.tx_write { mut tx =>
+        let ids = ordered_ids(tx)?
+        if !ids.contains(id) { fail RepoError.NotFound }
+        let at = std.num.min(position.to_u64(), ids.len() - 1)
+        renumber(tx, move_to(ids, id, at))?
+        write_audit(tx, by, .PriorityChanged, id, .Priority(at.to_u32()))?
+    }?
+}
+
+/// 優先度の順。
+pub fn list_connections() -> Vec<StoredConnection> needs { sql.Db } fails { sql.Error, RepoError } {
+    let rows = select_connections(sql"").query_as<ConnectionRow>()?
+    let out: Vec<StoredConnection> = []
+    for r in rows { out.push(decode_connection(r)?) }
+    out
+}
+
+pub fn get_connection(id: str) -> StoredConnection needs { sql.Db } fails { sql.Error, RepoError } {
+    let .Some(row) = select_connections(sql"WHERE id = $id").query_opt<ConnectionRow>()? else { fail RepoError.NotFound }
+    decode_connection(row)?
+}
+
+priv fn select_connections(filter: sql.Query) -> sql.Query {
+    sql"SELECT id, provider, protocol, auth_kind, billing_kind, state, pause_until_ms, priority, mapping_text, base_url,
+            allow_private_host, keep_provider_prefix, allow_paid_fallback, max_cost_multiplier_permille,
+            credential_ref, custom_pricing_json, created_at_ms, updated_at_ms
+        FROM connections $filter ORDER BY priority, id"
+}
+
+priv fn ordered_ids(tx: sql.Tx) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<str> = []
+    for r in tx.query_as<IdRow>(sql"SELECT id FROM connections ORDER BY priority, id")? { out.push(r.id.clone()) }
+    out
+}
+
+@derive(sql.Row)
+priv struct IdRow { priv id: str }
+
+/// `id` を除いた並びの `at` 番目に `id` を入れる。
+priv fn move_to(ids: [str], id: str, at: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for other in ids {
+        if other == id { continue }
+        if out.len() == at { out.push(id.clone()) }
+        out.push(other.clone())
+    }
+    if out.len() <= at { out.push(id.clone()) }
+    out
+}
+
+priv fn renumber(tx: sql.Tx, ids: [str]) needs { sql.Db } fails { sql.Error } {
+    for i in 0..ids.len() {
+        let _ = tx.exec(sql"UPDATE connections SET priority = $i WHERE id = ${ids[i]} AND priority <> $i")?
+    }
+}
+
+/// 検証と同時に解析したマッピングを返す。
+priv fn validate_spec(s: ConnectionSpec) -> vamp.core.ModelMapping fails { RepoError } {
+    if !is_ref_id(s.id) { fail .InvalidId }
+    if !is_provider(s.provider) { fail .InvalidProvider }
+    if url_origin(s.base_url) is .None || (s.base_url.starts_with("http://") && !s.allow_private_host) { fail .InvalidUrl }
+    if s.mapping_text.len() > MAX_MAPPING_LEN { fail .OutOfRange("mapping_text") }
+    try { vamp.core.ModelMapping.parse(s.mapping_text)? } catch { error => fail .InvalidMapping(error) }
+}
+
+pub fn is_provider(name: str) -> bool { vamp.core.is_model_id(name) && !name.contains("/") }
+
+/// 認証情報を、登録したときとは別のプロバイダーや送信先に使わせない。
+priv fn check_credential(tx: sql.Tx, s: ConnectionSpec) needs { sql.Db } fails { sql.Error, RepoError } {
+    let .Some(ref_id) = s.credential_ref else {
+        // 認証なしを許すのはローカルのサーバーだけ。設定漏れを登録時に見つける。
+        if s.allow_private_host { return }
+        fail .CredentialMismatch
+    }
+    let .Some(target) = credential_target(tx, ref_id)? else { fail RepoError.NotFound }
+    let origin = (url_origin(s.base_url) ?? "").to_owned()
+    if !accepts(target, s.auth, s.provider, origin) { fail .CredentialMismatch }
+}
+
+priv fn encode_pricing(p: Option<vamp.core.ModelPricing>) -> Option<str> {
+    if p is .Some(pricing) { .Some(std.json.encode(pricing)) } else { .None }
+}
+
+priv fn decode_connection(r: ConnectionRow) -> StoredConnection fails { RepoError } {
+    let .Some(protocol) = protocol_from(r.protocol) else { fail corrupt_connection(r.id) }
+    let .Some(auth) = auth_from(r.auth_kind) else { fail corrupt_connection(r.id) }
+    let .Some(billing) = billing_from(r.billing_kind) else { fail corrupt_connection(r.id) }
+    let .Some(state) = state_from(r.state) else { fail corrupt_connection(r.id) }
+    let pricing: Option<vamp.core.ModelPricing> = .None
+    if r.custom_pricing_json is .Some(text) {
+        pricing = .Some(try { std.json.decode<vamp.core.ModelPricing>(text)? } catch { std.json.Bad { .. } => fail corrupt_connection(r.id) })
+    }
+    let spec = ConnectionSpec {
+        id: r.id.clone()
+        provider: r.provider.clone()
+        protocol
+        auth
+        billing
+        mapping_text: r.mapping_text.clone()
+        base_url: r.base_url.clone()
+        credential_ref: r.credential_ref.clone()
+        allow_private_host: r.allow_private_host
+        keep_provider_prefix: r.keep_provider_prefix
+        allow_paid_fallback: r.allow_paid_fallback
+        max_cost_multiplier_permille: r.max_cost_multiplier_permille
+        pricing
+    }
+    StoredConnection {
+        spec: move spec
+        state
+        pause_until_ms: r.pause_until_ms
+        priority: r.priority
+        created_at_ms: r.created_at_ms
+        updated_at_ms: r.updated_at_ms
+    }
+}
+
+priv fn corrupt_connection(id: str) -> RepoError { .Corrupt { table: "connections", id: id.clone() } }
+
+// ---- 上限 ----
+
+pub fn set_account_limits(id: str, limits: vamp.core.AccountLimits, by: Stamp) needs { sql.Db } fails { sql.Error, RepoError } {
+    let daily = limits.budget.daily_micros
+    let monthly = limits.budget.monthly_micros
+    if (daily ?? 0) > MAX_INT || (monthly ?? 0) > MAX_INT { fail .OutOfRange("budget") }
+    let rate = limits.rate
+    sql.tx_write { mut tx =>
+        if !connection_exists(tx, id)? { fail RepoError.NotFound }
+        let _ = tx.exec(sql"INSERT INTO account_limits(connection_id, daily_micros, monthly_micros, rpm, itpm, otpm, updated_at_ms)
+            VALUES($id, $daily, $monthly, ${rate.requests}, ${rate.input_tokens}, ${rate.output_tokens}, ${by.now_ms})
+            ON CONFLICT(connection_id) DO UPDATE SET
+                daily_micros = excluded.daily_micros, monthly_micros = excluded.monthly_micros,
+                rpm = excluded.rpm, itpm = excluded.itpm, otpm = excluded.otpm, updated_at_ms = excluded.updated_at_ms")?
+        write_audit(tx, by, .LimitsChanged, id, .Empty)?
+    }?
+}
+
+/// 設定がなければ無制限。
+pub fn get_account_limits(id: str) -> vamp.core.AccountLimits needs { sql.Db } fails { sql.Error } {
+    let row = sql"SELECT connection_id, daily_micros, monthly_micros, rpm, itpm, otpm FROM account_limits WHERE connection_id = $id".query_opt<LimitsRow>()?
+    if row is .Some(r) { limits_of(r) } else { vamp.core.AccountLimits {} }
+}
+
+priv fn limits_of(r: LimitsRow) -> vamp.core.AccountLimits {
+    vamp.core.AccountLimits {
+        budget: vamp.core.BudgetLimits { daily_micros: r.daily_micros, monthly_micros: r.monthly_micros }
+        rate: vamp.core.RateLimits { requests: r.rpm, input_tokens: r.itpm, output_tokens: r.otpm }
+    }
+}
+
+priv fn connection_exists(tx: sql.Tx, id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    tx.scalar<i64>(sql"SELECT count(*) FROM connections WHERE id = $id")? > 0
+}
+
+// ---- ルーティング設定とモデル単価 ----
+
+pub fn save_routing_settings(s: RoutingSettings, by: Stamp) needs { sql.Db } fails { sql.Error, RepoError } {
+    validate_settings(s)?
+    let mode = mode_name(s.mode)
+    let c = s.cooldown
+    let fails_allowed: u8 = c.allowed_fails
+    sql.tx_write { mut tx =>
+        let _ = tx.exec(sql"INSERT INTO routing_settings(
+                id, selection_mode, allowed_fails, window_ms, cooldown_ms, max_cooldown_ms, rate_limit_ms, quota_ms,
+                sticky_enabled, sticky_capacity, sticky_ttl_ms, updated_at_ms)
+            VALUES(1, $mode, $fails_allowed, ${c.window_ms}, ${c.cooldown_ms}, ${c.max_cooldown_ms}, ${c.rate_limit_ms}, ${c.quota_ms},
+                ${s.sticky_enabled}, ${s.sticky.capacity}, ${s.sticky.ttl_ms}, ${by.now_ms})
+            ON CONFLICT(id) DO UPDATE SET
+                selection_mode = excluded.selection_mode, allowed_fails = excluded.allowed_fails, window_ms = excluded.window_ms,
+                cooldown_ms = excluded.cooldown_ms, max_cooldown_ms = excluded.max_cooldown_ms, rate_limit_ms = excluded.rate_limit_ms,
+                quota_ms = excluded.quota_ms, sticky_enabled = excluded.sticky_enabled, sticky_capacity = excluded.sticky_capacity,
+                sticky_ttl_ms = excluded.sticky_ttl_ms, updated_at_ms = excluded.updated_at_ms")?
+        write_audit(tx, by, .RoutingChanged, "routing", .Mode(s.mode))?
+    }?
+}
+
+/// 保存していなければ既定値。
+pub fn load_routing_settings() -> RoutingSettings needs { sql.Db } fails { sql.Error, RepoError } {
+    decode_settings(select_settings().query_opt<SettingsRow>()?)?
+}
+
+priv fn select_settings() -> sql.Query {
+    sql"SELECT selection_mode, allowed_fails, window_ms, cooldown_ms, max_cooldown_ms, rate_limit_ms, quota_ms,
+            sticky_enabled, sticky_capacity, sticky_ttl_ms
+        FROM routing_settings WHERE id = 1"
+}
+
+priv fn decode_settings(row: Option<SettingsRow>) -> RoutingSettings fails { RepoError } {
+    let .Some(r) = row else { return RoutingSettings {} }
+    let .Some(mode) = mode_from(r.selection_mode) else { fail corrupt_settings() }
+    let .Some(allowed_fails) = vamp.core.AllowedFails.check(r.allowed_fails) else { fail corrupt_settings() }
+    let s = RoutingSettings {
+        mode
+        cooldown: vamp.core.CooldownPolicy {
+            allowed_fails
+            window_ms: r.window_ms
+            cooldown_ms: r.cooldown_ms
+            max_cooldown_ms: r.max_cooldown_ms
+            rate_limit_ms: r.rate_limit_ms
+            quota_ms: r.quota_ms
+        }
+        sticky_enabled: r.sticky_enabled
+        sticky: vamp.core.StickyOptions { capacity: r.sticky_capacity, ttl_ms: r.sticky_ttl_ms }
+    }
+    try { validate_settings(s)? } catch { _ => fail corrupt_settings() }
+    s
+}
+
+priv fn corrupt_settings() -> RepoError { .Corrupt { table: "routing_settings", id: "1" } }
+
+/// 0 は「無期限」とも「即時」とも読めるので、時間と件数のどれにも許さない。
+priv fn validate_settings(s: RoutingSettings) fails { RepoError } {
+    let c = s.cooldown
+    check_duration("window_ms", c.window_ms)?
+    check_duration("cooldown_ms", c.cooldown_ms)?
+    check_duration("max_cooldown_ms", c.max_cooldown_ms)?
+    check_duration("rate_limit_ms", c.rate_limit_ms)?
+    check_duration("quota_ms", c.quota_ms)?
+    check_duration("sticky_ttl_ms", s.sticky.ttl_ms)?
+    if c.max_cooldown_ms < c.cooldown_ms { fail .OutOfRange("max_cooldown_ms") }
+    if s.sticky.capacity == 0 || s.sticky.capacity > MAX_STICKY_CAPACITY { fail .OutOfRange("sticky_capacity") }
+}
+
+priv fn check_duration(field: str, ms: u64) fails { RepoError } {
+    if ms == 0 || ms > vamp.core.MAX_RESET_HORIZON_MS { fail .OutOfRange(field.clone()) }
+}
+
+/// 組み込みカタログにないモデルの単価を加えるか、既存の単価を上書きする。
+pub fn set_model_pricing(provider: str, model: str, pricing: vamp.core.ModelPricing, by: Stamp) needs { sql.Db } fails { sql.Error, RepoError } {
+    if !is_provider(provider) { fail .InvalidProvider }
+    if !vamp.core.is_model_id(model) { fail .InvalidId }
+    let json = std.json.encode(pricing)
+    sql.tx_write { mut tx =>
+        let _ = tx.exec(sql"INSERT INTO model_catalog(provider, model, pricing_json, updated_at_ms)
+            VALUES($provider, $model, $json, ${by.now_ms})
+            ON CONFLICT(provider, model) DO UPDATE SET pricing_json = excluded.pricing_json, updated_at_ms = excluded.updated_at_ms")?
+        write_audit(tx, by, .CatalogChanged, "$provider/$model", .Empty)?
+    }?
+}
+
+/// 上書きをやめ、組み込みカタログの単価に戻す。
+pub fn delete_model_pricing(provider: str, model: str, by: Stamp) needs { sql.Db } fails { sql.Error, RepoError } {
+    sql.tx_write { mut tx =>
+        if tx.exec(sql"DELETE FROM model_catalog WHERE provider = $provider AND model = $model")? == 0 { fail RepoError.NotFound }
+        write_audit(tx, by, .CatalogChanged, "$provider/$model", .Empty)?
+    }?
+}
+
+priv fn decode_catalog(rows: [CatalogRow]) -> Vec<vamp.core.CatalogEntry> fails { RepoError } {
+    let out: Vec<vamp.core.CatalogEntry> = []
+    for r in rows {
+        let pricing = try { std.json.decode<vamp.core.ModelPricing>(r.pricing_json)? } catch {
+            std.json.Bad { .. } => fail .Corrupt { table: "model_catalog", id: "${r.provider}/${r.model}" }
+        }
+        out.push(vamp.core.CatalogEntry { provider: r.provider.clone(), model: r.model.clone(), pricing })
+    }
+    out
+}
+
+// ---- アカウントの稼働状態 ----
+
+/// 消した接続の分は書かない。削除と行き違いになった保存で、バッチ全体を失敗させないため。
+priv fn save_runtime(tx: sql.Tx, states: [StoredRuntime], now_ms: u64) needs { sql.Db } fails { sql.Error } {
+    for s in states {
+        let short_used: Option<u16> = if s.short_quota is .Some(w) { .Some(w.used_permille) } else { .None }
+        let short_reset: Option<u64> = if s.short_quota is .Some(w) { .Some(to_int(w.resets_at_ms)) } else { .None }
+        let weekly_used: Option<u16> = if s.weekly_quota is .Some(w) { .Some(w.used_permille) } else { .None }
+        let weekly_reset: Option<u64> = if s.weekly_quota is .Some(w) { .Some(to_int(w.resets_at_ms)) } else { .None }
+        let _ = tx.exec(sql"INSERT INTO account_runtime_state(
+                connection_id, daily_period, daily_spent_micros, monthly_period, monthly_spent_micros,
+                short_quota_used_permille, short_quota_resets_at_ms, weekly_quota_used_permille, weekly_quota_resets_at_ms,
+                auth_error, updated_at_ms)
+            SELECT id, ${to_int(s.spent.day)}, ${to_int(s.spent.daily_micros)}, ${to_int(s.spent.month)}, ${to_int(s.spent.monthly_micros)},
+                $short_used, $short_reset, $weekly_used, $weekly_reset, ${s.auth_error}, $now_ms
+            FROM connections WHERE id = ${s.connection_id}
+            ON CONFLICT(connection_id) DO UPDATE SET
+                daily_period = excluded.daily_period, daily_spent_micros = excluded.daily_spent_micros,
+                monthly_period = excluded.monthly_period, monthly_spent_micros = excluded.monthly_spent_micros,
+                short_quota_used_permille = excluded.short_quota_used_permille, short_quota_resets_at_ms = excluded.short_quota_resets_at_ms,
+                weekly_quota_used_permille = excluded.weekly_quota_used_permille, weekly_quota_resets_at_ms = excluded.weekly_quota_resets_at_ms,
+                auth_error = excluded.auth_error, updated_at_ms = excluded.updated_at_ms")?
+    }
+}
+
+pub fn save_runtime_states(states: [StoredRuntime], now_ms: u64) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write { mut tx => save_runtime(tx, states, now_ms)? }?
+}
+
+pub fn load_runtime_states() -> Vec<StoredRuntime> needs { sql.Db } fails { sql.Error } {
+    runtime_of(select_runtime().query_as<RuntimeRow>()?)
+}
+
+priv fn select_runtime() -> sql.Query {
+    sql"SELECT connection_id, daily_period, daily_spent_micros, monthly_period, monthly_spent_micros,
+            short_quota_used_permille, short_quota_resets_at_ms, weekly_quota_used_permille, weekly_quota_resets_at_ms, auth_error
+        FROM account_runtime_state"
+}
+
+priv fn runtime_of(rows: [RuntimeRow]) -> Vec<StoredRuntime> {
+    [
+        StoredRuntime {
+            connection_id: r.connection_id.clone()
+            spent: vamp.core.BudgetSpent {
+                day: r.daily_period
+                daily_micros: r.daily_spent_micros
+                month: r.monthly_period
+                monthly_micros: r.monthly_spent_micros
+            }
+            short_quota: quota_of(r.short_quota_used_permille, r.short_quota_resets_at_ms)
+            weekly_quota: quota_of(r.weekly_quota_used_permille, r.weekly_quota_resets_at_ms)
+            auth_error: r.auth_error
+        }
+        for r in rows
+    ]
+}
+
+priv fn quota_of(used: Option<u16>, resets_at_ms: Option<u64>) -> Option<vamp.core.QuotaWindow> {
+    let .Some(used_permille) = used else { return .None }
+    let .Some(at) = resets_at_ms else { return .None }
+    .Some(vamp.core.QuotaWindow { used_permille, resets_at_ms: at })
+}
+
+/// 飽和加算で大きくなった値も保存できるようにする。
+priv fn to_int(n: u64) -> u64 { std.num.min(n, MAX_INT) }
+
+// ---- データプレーンへ渡す設定 ----
+
+/// 設定一式を 1 つのトランザクションで読む。1 件でも解釈できなければ全体を失敗させ、壊れた設定での中継を防ぐ。
+pub fn load_snapshot_data(now_ms: u64) -> SnapshotData needs { sql.Db } fails { sql.Error, RepoError } {
+    let connection_rows: Vec<ConnectionRow> = []
+    let limit_rows: Vec<LimitsRow> = []
+    let catalog_rows: Vec<CatalogRow> = []
+    let runtime_rows: Vec<RuntimeRow> = []
+    let settings_row: Option<SettingsRow> = .None
+    sql.tx { mut tx =>
+        connection_rows = tx.query_as<ConnectionRow>(select_connections(sql""))?
+        limit_rows = tx.query_as<LimitsRow>(sql"SELECT connection_id, daily_micros, monthly_micros, rpm, itpm, otpm FROM account_limits")?
+        catalog_rows = tx.query_as<CatalogRow>(sql"SELECT provider, model, pricing_json FROM model_catalog ORDER BY provider, model")?
+        runtime_rows = tx.query_as<RuntimeRow>(select_runtime())?
+        settings_row = tx.query_opt<SettingsRow>(select_settings())?
+    }?
+
+    let limits: Map<str, vamp.core.AccountLimits> = Map.new()
+    for r in limit_rows { limits.insert(r.connection_id.clone(), limits_of(r)) }
+    let connections: Vec<vamp.core.Connection> = []
+    let meta_by_id: Map<str, ConnectionMeta> = Map.new()
+    let resumes_at_ms: Option<u64> = .None
+    for r in connection_rows {
+        let c = decode_connection(r)?
+        let id = c.spec.id.clone()
+        // 期限の過ぎた一時停止は、DB の行を書き換えずに解けたものとして扱う。
+        let state = c.state
+        if c.pause_until_ms is .Some(at) {
+            if at <= now_ms { state = .Active } else { resumes_at_ms = .Some(std.num.min(at, resumes_at_ms ?? at)) }
+        }
+        meta_by_id.insert(id.clone(), ConnectionMeta {
+            id: id.clone()
+            base_url: c.spec.base_url.clone()
+            credential_ref: c.spec.credential_ref.clone()
+            allow_private_host: c.spec.allow_private_host
+        })
+        // DB を直接書き換えた行も、登録時と同じ検証を通らなければ使わない。
+        let mapping = try { validate_spec(c.spec)? } catch { _ => fail corrupt_connection(id) }
+        connections.push(vamp.core.Connection {
+            limits: limits.lookup(id) ?? vamp.core.AccountLimits {}
+            id: move id
+            provider: c.spec.provider.clone()
+            protocol: c.spec.protocol
+            auth: c.spec.auth
+            billing: c.spec.billing
+            state
+            priority: c.priority
+            mapping: move mapping
+            allow_paid_fallback: c.spec.allow_paid_fallback
+            max_cost_multiplier_permille: c.spec.max_cost_multiplier_permille
+            keep_provider_prefix: c.spec.keep_provider_prefix
+            pricing: c.spec.pricing
+        })
+    }
+    let table = try { vamp.core.RoutingTable.with_catalog(move connections, decode_catalog(catalog_rows)?)? } catch {
+        vamp.core.RoutingConfigError.DuplicateId(id) => fail corrupt_connection(id)
+        vamp.core.RoutingConfigError.InvalidProvider(id) => fail corrupt_connection(id)
+        vamp.core.RoutingConfigError.EmptyId | vamp.core.RoutingConfigError.TooManyConnections => fail corrupt_connection("")
+        _ => ?
+    }
+    // 並びは `RoutingTable` が決めるので、添字から引いて揃える。
+    let meta: Vec<ConnectionMeta> = []
+    for i in 0..table.len() {
+        let .Some(c) = table.connection(i.to_u16()) else { break }
+        if meta_by_id.remove(c.id) is .Some(m) { meta.push(m) }
+    }
+    SnapshotData {
+        table: move table
+        meta: move meta
+        settings: decode_settings(settings_row)?
+        runtime: runtime_of(runtime_rows)
+        resumes_at_ms
+    }
+}

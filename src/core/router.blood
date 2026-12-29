@@ -56,7 +56,11 @@ pub struct Connection {
 pub enum RoutingConfigError { EmptyId, DuplicateId { id: str }, InvalidProvider { id: str }, TooManyConnections }
 
 /// 優先度順に並べた接続の一覧。添字の順が優先順位になる。
-pub struct RoutingTable { priv connections: Vec<Connection> }
+pub struct RoutingTable {
+    priv connections: Vec<Connection>
+    /// 組み込みカタログより優先する単価。
+    priv catalog: Vec<CatalogEntry> = []
+}
 
 /// サブスクリプションの利用枠（5 時間窓や週次窓）。`resets_at_ms` を過ぎたら枠は回復したとみなす。
 @derive(Copy, Eq, Hash, Show)
@@ -160,6 +164,11 @@ pub enum Exclusion {
 pub enum ModelError { Invalid, Unknown, Ambiguous }
 
 pub fn RoutingTable.new(move connections: Vec<Connection>) -> RoutingTable fails { RoutingConfigError } {
+    RoutingTable.with_catalog(move connections, [])?
+}
+
+/// `catalog` は、ユーザーが追加・上書きしたモデルの単価。モデル名の正規化には使わない。
+pub fn RoutingTable.with_catalog(move connections: Vec<Connection>, move catalog: Vec<CatalogEntry>) -> RoutingTable fails { RoutingConfigError } {
     if connections.len() > MAX_CONNECTIONS { fail .TooManyConnections }
     for i in 0..connections.len() {
         if connections[i].id.is_empty() { fail .EmptyId }
@@ -172,7 +181,7 @@ pub fn RoutingTable.new(move connections: Vec<Connection>) -> RoutingTable fails
     }
     // 同じ優先度でも順序が入力に依存しないよう、ID で決着をつける。
     connections.sort_by { a, b => match a.priority.cmp(b.priority) { .Equal => a.id.cmp(b.id), order => order } }
-    RoutingTable { connections }
+    RoutingTable { connections, catalog }
 }
 
 pub fn RoutingTable.len(t: RoutingTable) -> u64 { t.connections.len() }
@@ -229,7 +238,7 @@ pub fn RoutingTable.begin(t: RoutingTable, model: str) -> RouteSession {
         if c.billing is .Paid {
             paid = .Some(PaidBaseline {
                 connection: i.to_u16()
-                pricing: c.pricing_for(model, rule)
+                pricing: t.pricing_for(c, model, rule)
                 max_multiplier_permille: c.max_cost_multiplier_permille
             })
             break
@@ -332,7 +341,7 @@ priv fn RoutingTable.assess(t: RoutingTable, runtime: [AccountRuntime], s: Route
         .Excluded(r) => return .Excluded(.ExcludedByRule(c.mapping.rule_line(r)))
         .Allowed(r) => r
     }
-    let pricing = c.pricing_for(req.model, rule)
+    let pricing = t.pricing_for(c, req.model, rule)
     if c.billing is .Paid && paid_exclusion(s.policy, index, pricing) is .Some(reason) { return .Excluded(reason) }
     if c.state is .Paused { return .Excluded(.Paused) }
     if s.has_tried(index) { return .Excluded(.AlreadyTried) }
@@ -363,10 +372,24 @@ priv fn paid_exclusion(policy: PaidPolicy, index: u16, pricing: Option<ModelPric
     }
 }
 
+/// 接続 `index` で `model` を使ったときの単価。予約と同じ単価で精算するために使う。
+pub fn RoutingTable.pricing(t: RoutingTable, index: u16, model: str) -> Option<ModelPricing> {
+    let .Some(c) = t.connection(index) else { return .None }
+    let .Allowed(rule) = c.mapping.evaluate(model) else { return .None }
+    t.pricing_for(c, model, rule)
+}
+
 /// 実際に送るモデルの単価。リマップ先がカタログになければ、元のモデルの単価では代用しない。
-priv fn Connection.pricing_for(c: Connection, model: str, rule: u64) -> Option<ModelPricing> {
+priv fn RoutingTable.pricing_for(t: RoutingTable, c: Connection, model: str, rule: u64) -> Option<ModelPricing> {
     if c.pricing.is_some() { return c.pricing }
-    if c.mapping.remap_target(rule) is .Some(target) { catalog_pricing(c.provider, target) } else { catalog_pricing("", model) }
+    let .Some(target) = c.mapping.remap_target(rule) else { return t.catalog_price("", model) }
+    t.catalog_price(c.provider, target)
+}
+
+priv fn RoutingTable.catalog_price(t: RoutingTable, provider: str, id: str) -> Option<ModelPricing> {
+    if t.catalog.is_empty() { return catalog_pricing(provider, id) }
+    let custom = pricing_in(t.catalog, provider, id)
+    if custom.is_some() { custom } else { catalog_pricing(provider, id) }
 }
 
 /// 予約する負荷。定額と無料は費用 0。予算があるのに単価が不明なら `.None`。
