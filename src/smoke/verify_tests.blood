@@ -1,0 +1,97 @@
+/// `verify` による有限モデル検査の雛形。
+///
+/// Phase 1 以降は `reserve` の代わりに `vamp.core` の純粋関数を `step` から呼ぶ。
+/// 検査範囲: 上限 3、1 回の予約量 1..=2、解放は 1 ずつ。並行実行・時刻・永続化は対象外。
+namespace vamp.smoke
+
+priv const LIMIT: u8 = 3
+
+/// 予約後の使用量を返す。上限を超えるなら `None`。
+priv fn reserve(used: u8, amount: u8, limit: u8) -> Option<u8> {
+    if amount > limit - used { .None } else { .Some(used + amount) }
+}
+
+@derive(Eq, Ord, Hash, Copy, Show)
+priv struct Budget { priv used: u8 }
+
+@derive(Eq, Ord, Hash, Copy, Show)
+priv enum BudgetAct { Reserve { amount: u8 }, Release }
+
+/// `guarded: false` は上限検査を外した変異体。
+@derive(Copy)
+priv struct BudgetModel { priv guarded: bool }
+
+impl verify.Named<BudgetAct> for BudgetModel {
+    fn action_name(_m: Self, a: BudgetAct) -> str { "$a" }
+}
+
+impl verify.Model<Budget, BudgetAct> for BudgetModel {
+    fn init(_m: Self, mut out: Vec<Budget>) { out.push(Budget { used: 0 }) }
+
+    fn actions(_m: Self, _s: Budget, mut out: Vec<BudgetAct>) {
+        out.push(.Reserve { amount: 1 })
+        out.push(.Reserve { amount: 2 })
+        out.push(.Release)
+    }
+
+    fn step(m: Self, s: Budget, a: BudgetAct) -> Option<Budget> {
+        match a {
+            // 変異体も到達状態を有限に保つため、使用量が上限を超えたら止める。
+            .Reserve { .. } if !m.guarded && s.used > LIMIT => .None
+            .Reserve { amount } if !m.guarded => .Some(Budget { used: s.used + amount })
+            .Reserve { amount } => reserve(s.used, amount, LIMIT).map({ move used => Budget { used } })
+            .Release if s.used == 0 => .None
+            .Release => .Some(Budget { used: s.used - 1 })
+        }
+    }
+
+    fn check(_m: Self, s: Budget, mut broken: Vec<verify.FailureId>) {
+        if s.used > LIMIT { broken.push(verify.FailureId.invariant("reserve", .Custom("over_limit"))) }
+    }
+}
+
+priv fn explore_budget(guarded: bool) -> verify.Proof<BudgetAct> {
+    verify.spec<BudgetModel, Budget, BudgetAct>(BudgetModel { guarded })
+        .try_explore(.{ name: "budget", deadlock: true }).verdict
+}
+
+test "the reservation model is Proved over every reachable state" {
+    let verdict = explore_budget(true)
+    verdict.assert_proved()
+    // used = 0..=3 の 4 状態。空虚な証明でないことを状態数でも確かめる。
+    assert verdict is .Proved { stats: .Graph { states, .. } } && states == 4
+}
+
+test "dropping the guard is caught by the intended invariant" {
+    verify.breaks("unguarded_reserve", explore_budget(false), op: .Some("reserve"), kind: .Some(.Custom("over_limit")))
+        .assert_caught()
+}
+
+/// PBT の性質。境界に当たりやすいよう、値域は小さく取る。
+priv fn reserve_is_exact(mut t: std.Tape) -> bool {
+    let limit = t.uint_span(0, 8).to_u8()
+    let used = t.uint_span(0, limit.to_u64()).to_u8()
+    let amount = t.uint_span(0, 9).to_u8()
+    match reserve(used, amount, limit) {
+        .Some(next) => next <= limit && next - amount == used
+        .None => used + amount > limit
+    }
+}
+
+/// `blood test --fuzz 200` の探索対象。通常の `blood test` は 8 シードしか試さない。
+/// 失敗は表示される `--replay TOKEN` で再現できる。
+test "reserve is exact (fuzz)" (seed: u64, mut t: std.Tape) { assert reserve_is_exact(mut t) }
+
+/// 通常の `blood test` でも 200 回試す。失敗すると縮小した入力を表示する。
+test "reserve is exact (200 trials)" {
+    verify.property(seed: 1, trials: 200) { mut t => reserve_is_exact(mut t) }
+}
+
+/// ヒープ確保とバッファコピーが 0 であることを実行時に強制する雛形。
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn reserve_within_budget(used: u8, amount: u8) -> Option<u8> { reserve(used, amount, LIMIT) }
+
+test "reserve allocates nothing" {
+    assert reserve_within_budget(1, 2) == .Some(3)
+    assert reserve_within_budget(2, 2) == .None
+}

@@ -1,0 +1,30 @@
+/// CLI エントリポイントのテスト。
+namespace vamp
+
+test "--version prints the version and exits 0" {
+    provide { std.sys.Stdio.Capture } {
+        assert run(["--version"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains(VERSION)
+    }
+}
+
+test "no arguments prints help and exits 0" {
+    provide { std.sys.Stdio.Capture } {
+        assert run([]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("--version")
+    }
+}
+
+test "an unknown flag is a usage error" {
+    provide { std.sys.Stdio.Capture } {
+        assert run(["--no-such-flag"]) != 0
+        assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+    }
+}
+
+test "VERSION matches package.blood" {
+    provide { std.sys.Host } {
+        let manifest = std.sys.Fs.read_text("package.blood")?
+        assert manifest.contains("    version: \"$VERSION\"\n")
+    }
+}

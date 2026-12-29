@@ -1,0 +1,35 @@
+/// `std.crypto` と `std.Redacted` のスモークテスト。鍵と平文はすべて固定のダミー値。
+namespace vamp.smoke
+
+priv const DUMMY_NONCE: [u8; 12] = [7; 12]
+
+test "AES-256-GCM round-trips and rejects a tampered tag, wrong AAD and wrong key" {
+    let key: [u8; 32] = [1; 32]
+    let plain = "dummy-credential"
+    let sealed = std.bytes.Bytes.new()
+    std.crypto.aes_gcm_seal(key, DUMMY_NONCE, "conn:1", plain, mut sealed)?
+    assert sealed.len() == plain.len() + 16
+
+    let opened = std.bytes.Bytes.new()
+    std.crypto.aes_gcm_open(key, DUMMY_NONCE, "conn:1", sealed.view_of(), mut opened)?
+    assert opened.to_str()? == plain
+
+    let out = std.bytes.Bytes.new()
+    let wrong_key: [u8; 32] = [2; 32]
+    assert (try std.crypto.aes_gcm_open(wrong_key, DUMMY_NONCE, "conn:1", sealed.view_of(), mut out)) is .Err(.BadTag)
+    assert (try std.crypto.aes_gcm_open(key, DUMMY_NONCE, "conn:2", sealed.view_of(), mut out)) is .Err(.BadTag)
+
+    let tampered = sealed.view_of().to_vec()
+    let last = tampered.len() - 1
+    tampered[last] = tampered[last] ^ 1
+    assert (try std.crypto.aes_gcm_open(key, DUMMY_NONCE, "conn:1", tampered.view_of(), mut out)) is .Err(.BadTag)
+    assert out.is_empty()
+}
+
+test "Redacted hides its value from Show and JSON" {
+    let token = std.Redacted.new("dummy-token")
+    assert !"$token".contains("dummy-token")
+    assert !std.json.encode(token).contains("dummy-token")
+    assert std.Redacted.eq_str(token, "dummy-token")
+    assert !std.Redacted.eq_str(token, "dummy-tokem")
+}

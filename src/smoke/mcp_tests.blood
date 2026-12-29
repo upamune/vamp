@@ -1,0 +1,38 @@
+/// `mcp` のスモークテスト。2 世代のプロトコルを I/O なしの `mcp.Session` へ直接渡す。
+namespace vamp.smoke
+
+priv fn mcp_session() -> mcp.Session fails { mcp.Error } {
+    let ping = mcp.Tool.new("echo", "Echo a fixed reply.", mcp.Schema.empty_object())
+    mcp.Session.new(mcp.Session.Config.new("vamp", vamp.VERSION.clone()), mcp.Catalog.new(tools: [ping])?)?
+}
+
+/// セッションが返した唯一のメッセージを JSON として返す。
+priv fn only_reply(mut s: mcp.Session) -> std.json.Value needs { std.test.Asserts } fails { std.json.Bad } {
+    let out = s.take_outbound()
+    std.test.assert_eq("reply count", out.len(), 1)
+    std.json.Value.parse_bytes(out[0].bytes.view_of())?
+}
+
+priv fn text_at(v: std.json.Value, path: [str]) -> str {
+    loop (cur: view std.json.Value = v, i: u64 = 0) {
+        if i == path.len() { break cur.as_str() ?? "" }
+        let .Some(next) = cur.get_view(path[i]) else { break "" }
+        continue(next, i + 1)
+    }
+}
+
+test "2026-07-28 tools/call works without a handshake" {
+    let s = mcp_session()?
+    let event = s.feed(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#)
+    let .Some(.CallTool(call)) = move event else { std.test.fail_msg("expected CallTool"); return }
+    assert call.name == "echo"
+    assert call.meta.protocol_version == .Some(.V2026_07_28)
+    assert s.reply_tool(call.id, mcp.Tool.Result.text("ok")) == .Queued
+    assert text_at(only_reply(mut s)?, ["result", "resultType"]) == "complete"
+}
+
+test "2025-11-25 initialize negotiates the handshake era" {
+    let s = mcp_session()?
+    assert s.feed(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"0"}}}"#) is .None
+    assert text_at(only_reply(mut s)?, ["result", "protocolVersion"]) == "2025-11-25"
+}

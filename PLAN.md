@@ -272,6 +272,16 @@ upamune/vamp/
         └── tools.blood           # 全管理・診断・サブスク連携ツールの実装
 ```
 
+### Phase 0 で確認した v0.0.26 との差異
+
+上の構成と本文の記述より、次を優先する。
+
+- **依存の宣言**　`std.crypto`・`std.Redacted`・`std.Tape`・`cli` は標準ライブラリなので `deps` に書かない。`HttpStream` で HTTPS に接続するには `http.tls` が別に要る。`bsqlite`・`tls.io`・`schedule` は推移的依存で、`grants` で権限を与える。
+- **秘密値のゼロ化**　`std.Redacted` は表示と JSON 出力を伏せるだけで、メモリを消去しない。マスターキーや復号後の鍵には `std.crypto.Secret`（linear、明示的に `wipe`）を使う。
+- **MCP の HTTP 層**　`mcp` は I/O を持たない `Session` と stdio だけを提供する。Streamable HTTP、ヘッダ検証、`-32020`、`MCP-Session-Id`、Origin 検査は自前で実装する。
+- **SQLite の既定値**　`sql.sqlite.Open` の `readers` は既定 0。並行リーダーは `readers: 4` と明示する。
+- **テストの置き場所**　`foo.blood` の隣に `foo_tests.blood` を置く。公式パッケージの疎通確認と、`verify`・PBT・`@budget`・`blood bench` の雛形は `src/smoke/` にある。
+
 ---
 
 ## 8. 段階的実装ロードマップ（`main` へ順次プッシュ）

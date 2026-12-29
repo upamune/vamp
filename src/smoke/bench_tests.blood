@@ -1,0 +1,16 @@
+/// `blood bench` の雛形。`pub fn bench_*` が計測対象になる。
+namespace vamp.smoke
+
+pub fn bench_sse_parse(mut b: std.perf.Bencher) -> u64 {
+    let wire = std.bytes.Bytes.new()
+    for _ in 0..64 { http.sse_event(mut wire, "message", "", r#"{"delta":"dummy"}"#) }
+    let total: u64 = 0
+    while b.step() {
+        let parser = http.SseParser.new()
+        let at: u64 = 0
+        while (try parser.step(wire.view_of(), mut at)) is .Ok(.Some(ev)) {
+            total = total.wrapping_add(ev.data.len())
+        }
+    }
+    total
+}

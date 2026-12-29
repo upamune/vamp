@@ -1,0 +1,43 @@
+/// `sql` + `sql.sqlite` のスモークテスト。インメモリ DB だけを使う。
+namespace vamp.smoke
+
+@derive(sql.Table, Eq, Show)
+@sql.Table(name: "notes")
+priv struct Note {
+    priv id: i64
+    priv body: str
+}
+
+priv fn note_migrations() -> Vec<sql.Migration> {
+    [sql.Migration { version: 1, name: "create_notes", up: "CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT NOT NULL)" }]
+}
+
+test "migrations apply once and parameters stay data" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        assert sql.migrate(note_migrations())? == 1
+        assert sql.migrate(note_migrations())? == 0
+
+        let hostile = "x'); DROP TABLE notes; --"
+        let _ = Note.insert(Note { id: 1, body: hostile.clone() })?
+        let found = sql"SELECT id, body FROM notes WHERE body = $hostile".query_one<Note>()?
+        assert found == Note { id: 1, body: hostile }
+    }
+}
+
+test "a failed transaction rolls back" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let _ = sql.migrate(note_migrations())?
+        let result = try {
+            sql.tx_write { mut tx: sql.Tx =>
+                let _ = tx.exec(sql"INSERT INTO notes(id, body) VALUES(1, 'first')")?
+                let _ = tx.exec(sql"INSERT INTO notes(id, body) VALUES(1, 'duplicate')")?
+            }?
+            true
+        } catch {
+            sql.Error.UniqueViolation => false
+            _ => ?
+        }
+        assert !result
+        assert Note.find(1)? is .None
+    }
+}

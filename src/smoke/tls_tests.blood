@@ -1,0 +1,85 @@
+/// `tls` のスモークテスト。証明書はテスト内で発行し、ハンドシェイクはメモリ上で完結する。
+namespace vamp.smoke
+
+priv const TLS_NOW: std.time.Timestamp = std.time.Timestamp { ns: 1800000000i64 * 1000000000 }
+priv const TLS_LATER: std.time.Timestamp = std.time.Timestamp { ns: 1800003600i64 * 1000000000 }
+priv const TLS_CA_KEY: [u8; 32] = [1; 32]
+priv const TLS_LEAF_KEY: [u8; 32] = [2; 32]
+
+/// `upstream.test` の証明書を持つサーバーへ、`dial` を期待するクライアントで `now` に接続する。
+/// クライアントが相手を認証できたら成功、できなければその理由で失敗する。
+priv fn tls_dial(dial: str, now: std.time.Timestamp) fails { tls.Error, tls.CertWriteError, tls.CertRejected, tls.BadServerName, tls.ServerConfigError } {
+    let validity = tls.CertValidity { not_before: TLS_NOW, not_after: TLS_LATER }
+    let ca = tls.cert_ca_p256(tls.CertAuthority { common_name: "vamp test root", key: TLS_CA_KEY, serial: [1; 16], validity })?
+    let leaf = tls.cert_leaf_p256("upstream.test", validity, ca.view_of(), TLS_CA_KEY, TLS_LEAF_KEY, [2; 16])?
+    let roots = tls.TrustStore.new()
+    roots.insert_der(ca.view_of())?
+    let client_config = tls.ClientConfig { server_name: tls.ServerName.parse(dial)?, roots }
+    let identity = tls.ServerIdentity { chain: [leaf], key: tls.ServerKey.p256(TLS_LEAF_KEY)?, names: ["upstream.test"] }
+    // fallback を置き、SNI が違ってもサーバーは応答する。拒否はクライアント側の検証だけで起きる。
+    let listener = tls.TlsServer.from_config(tls.ServerConfig { identities: [identity], fallback: .Some(0) })?
+    let server = listener.handshake([4; 32])
+    listener.close()
+
+    let to_client = std.bytes.Bytes.new()
+    let to_server = std.bytes.Bytes.new()
+    let client = match move (try tls.TlsHandshake.client(move client_config, [3; 32], now).step(mut to_client, mut to_server)) {
+        .Ok(.NeedMore { hs }) => hs
+        .Ok(.Established { session, .. }) => {
+            session.abort()
+            let _ = server.abort()
+            fail tls.Error.Truncated { at: .ServerHello }
+        }
+        .Err(e) => {
+            let _ = server.abort()
+            fail e
+        }
+    }
+    match move (try server.step(mut to_server, mut to_client)) {
+        .Ok(.NeedMore { hs }) => { let _ = hs.abort() }
+        .Ok(.Established { session, .. }) => session.abort()
+        .Err(e) => {
+            let _ = client.abort()
+            fail e
+        }
+    }
+    match move client.step(mut to_client, mut to_server)? {
+        .Established { session, .. } => session.abort()
+        .NeedMore { hs } => fail tls.Error.Truncated { at: hs.abort() }
+    }
+}
+
+test "a TLS 1.3 client authenticates a server signed by a trusted root" {
+    tls_dial("upstream.test", TLS_NOW)?
+}
+
+test "a host name mismatch aborts the handshake" {
+    assert (try { tls_dial("other.test", TLS_NOW)?; false } catch {
+        tls.Error.Cert { fault: .NameMismatch, .. } => true
+        _ => ?
+    })
+}
+
+test "an expired certificate aborts the handshake" {
+    let expired = std.time.Timestamp { ns: TLS_LATER.ns + 1000000000 }
+    assert (try { tls_dial("upstream.test", expired)?; false } catch {
+        tls.Error.Cert { fault: .Expired, .. } => true
+        _ => ?
+    })
+}
+
+/// `http.tls.Live` は本番の上流接続で使う `http.Tls` 実装。不正なホスト名は I/O の前に拒否される。
+test "http.tls.Live rejects an invalid server name before any I/O" {
+    provide { std.sys.Host, http.tls.Live } {
+        let config = http.TlsConnectConfig { server_name: "not a host", alpn_h2: false }
+        let refused = try {
+            let http.TlsOpened { stream, .. } = http.Tls.connect(0, config)?
+            http.Tls.close(move stream)
+            false
+        } catch {
+            http.ClientError.Request { kind: .Tls { detail, .. }, .. } => detail == "invalid TLS server name"
+            _ => ?
+        }
+        assert refused
+    }
+}

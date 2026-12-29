@@ -1,0 +1,39 @@
+/// `http` のスモークテスト。`http.Client.Stub` を使い、ソケットは開かない。
+namespace vamp.smoke
+
+/// `wire` を `step` バイトずつ渡し、届いたイベントの `data` を順に返す。
+priv fn sse_data(wire: std.bytes.Bytes, step: u64) -> Vec<str> fails { http.BadReply } {
+    let parser = http.SseParser.new()
+    let out: Vec<str> = []
+    loop (pos: u64 = 0) {
+        if pos >= wire.len() { break }
+        let end = std.num.min(pos + step, wire.len())
+        let _ = parser.feed(wire, pos, end, { ev: http.SseEvent =>
+            out.push(ev.data.clone())
+            true
+        })?
+        continue(end)
+    }
+    out
+}
+
+test "a stubbed upstream answers without the network" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/messages", 429, r#"{"error":"rate_limited"}"#)
+        let resp = http.Client.execute(http.ClientRequest.post("https://upstream.test/v1/messages"))?
+        assert resp.status == 429
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "SSE frames survive every split width" (seed: u64, mut t: std.Tape) {
+    // 改行は複数の `data:` 行に分かれ、受信側で元に戻る。空の data は配送されないので x を前置する。
+    let want: Vec<str> = t.vec<str>(4) { mut t =>
+        let pieces: Vec<str> = t.vec<str>(8) { mut t => ["a", "\n", ":", " ", "é"][t.pick(5)].clone() }
+        "x${std.text.join(pieces, "")}"
+    }
+    let wire = std.bytes.Bytes.new()
+    for s in want { http.sse_event(mut wire, "", "", s) }
+    let step = t.uint_span(1, wire.len() + 1)
+    assert sse_data(wire, step)? == want
+}
