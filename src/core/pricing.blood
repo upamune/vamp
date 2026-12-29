@@ -1,0 +1,282 @@
+/// 組み込みモデルカタログとマイクロ USD の費用計算。すべて整数で計算する。
+///
+/// 単価は 100 万トークンあたりのマイクロ USD（$4.00/MTok = 4_000_000）。
+/// 2026-12-30 時点の各社公式価格表（標準ティア）による:
+/// https://platform.claude.com/docs/en/about-claude/pricing
+/// https://developers.openai.com/api/docs/pricing
+/// https://aistudio.google.com/docs/pricing
+///
+/// Batch・Priority・Fast mode・地域指定の割増、ツール利用料、Gemini のキャッシュ保管料は含まない。
+namespace vamp.core
+
+/// 単価の分母（100 万トークン）。
+priv const TOKENS_PER_UNIT: u64 = 1_000_000
+
+/// 費用倍率の分母。1000 が等倍。
+pub const MULTIPLIER_ONE: u32 = 1000
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Rates {
+    pub input: u64
+    pub output: u64
+    pub cache_read: u64
+    pub cache_write: u64
+    /// 長期キャッシュ（Anthropic の 1 時間、OpenAI の 12 時間）への書き込み。
+    pub cache_write_long: u64
+}
+
+/// 入力合計が `over_tokens` を超えたリクエスト全体に適用する単価。
+@derive(Copy, Eq, Hash, Show)
+pub struct LongContext { pub over_tokens: u64, pub rates: Rates }
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ModelPricing { pub base: Rates, pub long: Option<LongContext> = .None }
+
+/// `input` はキャッシュの読み書きを含まない入力トークン数。4 種の入力は重複しない。
+@derive(Copy, Eq, Show)
+pub struct TokenUsage {
+    pub input: u64 = 0
+    pub output: u64 = 0
+    pub cache_read: u64 = 0
+    pub cache_write: u64 = 0
+    pub cache_write_long: u64 = 0
+}
+
+pub struct CatalogEntry {
+    pub provider: str
+    pub model: str
+    /// 日付付き ID などの別名。なければ空。
+    pub alias: str = ""
+    pub pricing: ModelPricing
+}
+
+/// 引数の単位は 100 万トークンあたり 1/1000 USD。順に入力・出力・キャッシュ読み・書き・長期書き。
+priv fn rates(input: u64, output: u64, cache_read: u64, cache_write: u64, cache_write_long: u64) -> Rates {
+    Rates {
+        input: input * 1000
+        output: output * 1000
+        cache_read: cache_read * 1000
+        cache_write: cache_write * 1000
+        cache_write_long: cache_write_long * 1000
+    }
+}
+
+/// Anthropic はキャッシュ書き込みが入力の 1.25 倍、1 時間キャッシュが 2 倍。
+priv fn claude(input: u64, output: u64, cache_read: u64) -> ModelPricing {
+    ModelPricing { base: rates(input, output, cache_read, input * 5 / 4, input * 2) }
+}
+
+/// 書き込み料金のあるモデル。272,000 トークン超は入力系が 2 倍、出力が 1.5 倍。
+priv fn gpt(input: u64, output: u64, cache_read: u64) -> ModelPricing {
+    gpt_tiered(rates(input, output, cache_read, input * 5 / 4, input * 5 / 2))
+}
+
+/// 書き込み料金のない世代。書き込みは通常の入力として数える。
+priv fn gpt_plain(input: u64, output: u64, cache_read: u64) -> Rates {
+    rates(input, output, cache_read, input, input)
+}
+
+priv fn gpt_tiered(base: Rates) -> ModelPricing {
+    let long = Rates {
+        input: base.input * 2
+        output: base.output * 3 / 2
+        cache_read: base.cache_read * 2
+        cache_write: base.cache_write * 2
+        cache_write_long: base.cache_write_long * 2
+    }
+    ModelPricing { base, long: .Some(LongContext { over_tokens: 272_000, rates: long }) }
+}
+
+/// Gemini 4 は 2027-01-12 からキャッシュ書き込みが 1.25 倍になる。先に適用して過小評価を避ける。
+priv fn gemini4(input: u64, output: u64, cache_read: u64) -> ModelPricing {
+    ModelPricing { base: rates(input, output, cache_read, input * 5 / 4, input * 5 / 4) }
+}
+
+priv fn gemini(input: u64, output: u64, cache_read: u64) -> ModelPricing {
+    ModelPricing { base: rates(input, output, cache_read, input, input) }
+}
+
+/// モデル名と別名はカタログ全体で一意（`pricing_tests.blood` で検査する）。
+pub const CATALOG: [CatalogEntry; 54] = [
+    CatalogEntry { provider: "anthropic", model: "claude-fable-5-2", pricing: claude(8000, 40000, 200) },
+    CatalogEntry { provider: "anthropic", model: "claude-mythos-5-2", pricing: claude(8000, 40000, 200) },
+    CatalogEntry { provider: "anthropic", model: "claude-fable-5-1", pricing: claude(10000, 50000, 250) },
+    CatalogEntry { provider: "anthropic", model: "claude-mythos-5-1", pricing: claude(10000, 50000, 250) },
+    CatalogEntry { provider: "anthropic", model: "claude-fable-5", pricing: claude(10000, 50000, 1000) },
+    CatalogEntry { provider: "anthropic", model: "claude-opus-5-6", pricing: claude(4000, 20000, 200) },
+    CatalogEntry { provider: "anthropic", model: "claude-opus-5-5", pricing: claude(4000, 20000, 200) },
+    CatalogEntry { provider: "anthropic", model: "claude-opus-5", pricing: claude(5000, 25000, 500) },
+    CatalogEntry { provider: "anthropic", model: "claude-opus-4-8", pricing: claude(5000, 25000, 500) },
+    CatalogEntry { provider: "anthropic", model: "claude-opus-4-7", pricing: claude(5000, 25000, 500) },
+    CatalogEntry { provider: "anthropic", model: "claude-opus-4-6", pricing: claude(5000, 25000, 500) },
+    CatalogEntry { provider: "anthropic", model: "claude-opus-4-5", alias: "claude-opus-4-5-20251101", pricing: claude(5000, 25000, 500) },
+    CatalogEntry { provider: "anthropic", model: "claude-sonnet-5-6", pricing: claude(2000, 10000, 100) },
+    CatalogEntry { provider: "anthropic", model: "claude-sonnet-5-5", pricing: claude(2000, 10000, 100) },
+    CatalogEntry { provider: "anthropic", model: "claude-sonnet-5", pricing: claude(2000, 10000, 200) },
+    CatalogEntry { provider: "anthropic", model: "claude-sonnet-4-6", pricing: claude(3000, 15000, 300) },
+    CatalogEntry {
+        provider: "anthropic"
+        model: "claude-haiku-5-5"
+        pricing: ModelPricing {
+            base: rates(100, 500, 10, 125, 200)
+            long: .Some(LongContext { over_tokens: 100_000, rates: rates(500, 2500, 50, 625, 1000) })
+        }
+    },
+    CatalogEntry { provider: "anthropic", model: "claude-haiku-4-5", alias: "claude-haiku-4-5-20251001", pricing: claude(1000, 5000, 100) },
+    CatalogEntry { provider: "openai", model: "gpt-6.3-astra", pricing: gpt(8000, 40000, 400) },
+    CatalogEntry { provider: "openai", model: "gpt-6.2-astra", pricing: gpt(8000, 40000, 400) },
+    CatalogEntry { provider: "openai", model: "gpt-6-astra", pricing: gpt(10000, 50000, 1000) },
+    CatalogEntry { provider: "openai", model: "gpt-6.2-sol", pricing: gpt(2000, 10000, 100) },
+    CatalogEntry { provider: "openai", model: "gpt-6.1-sol", pricing: gpt(2000, 10000, 100) },
+    CatalogEntry { provider: "openai", model: "gpt-6-sol", pricing: gpt(2000, 10000, 200) },
+    CatalogEntry { provider: "openai", model: "gpt-6.1-terra", pricing: gpt(1000, 5000, 50) },
+    CatalogEntry { provider: "openai", model: "gpt-6-luna", pricing: gpt(100, 500, 10) },
+    CatalogEntry { provider: "openai", model: "gpt-5.6-sol", pricing: gpt(5000, 30000, 500) },
+    CatalogEntry { provider: "openai", model: "gpt-5.6-terra", pricing: gpt(2000, 12000, 200) },
+    CatalogEntry { provider: "openai", model: "gpt-5.6-luna", pricing: gpt(200, 1200, 20) },
+    CatalogEntry { provider: "openai", model: "gpt-5.5", pricing: gpt_tiered(gpt_plain(5000, 30000, 500)) },
+    CatalogEntry { provider: "openai", model: "gpt-5.5-pro", pricing: gpt_tiered(gpt_plain(30000, 180000, 30000)) },
+    CatalogEntry { provider: "openai", model: "gpt-5.4", pricing: gpt_tiered(gpt_plain(2500, 15000, 250)) },
+    CatalogEntry { provider: "openai", model: "gpt-5.4-pro", pricing: gpt_tiered(gpt_plain(30000, 180000, 30000)) },
+    CatalogEntry { provider: "openai", model: "gpt-5.4-mini", pricing: ModelPricing { base: gpt_plain(750, 4500, 75) } },
+    CatalogEntry { provider: "openai", model: "gpt-5.4-nano", pricing: ModelPricing { base: gpt_plain(200, 1250, 20) } },
+    CatalogEntry { provider: "openai", model: "gpt-5.2", pricing: ModelPricing { base: gpt_plain(1750, 14000, 175) } },
+    CatalogEntry { provider: "openai", model: "gpt-5.2-pro", pricing: ModelPricing { base: gpt_plain(21000, 168000, 21000) } },
+    CatalogEntry { provider: "openai", model: "gpt-5.1", pricing: ModelPricing { base: gpt_plain(1250, 10000, 125) } },
+    CatalogEntry { provider: "openai", model: "gpt-4.1", pricing: ModelPricing { base: gpt_plain(2000, 8000, 500) } },
+    CatalogEntry { provider: "openai", model: "gpt-4.1-mini", pricing: ModelPricing { base: gpt_plain(400, 1600, 100) } },
+    CatalogEntry { provider: "openai", model: "gpt-4o", pricing: ModelPricing { base: gpt_plain(2500, 10000, 1250) } },
+    CatalogEntry { provider: "openai", model: "gpt-4o-mini", pricing: ModelPricing { base: gpt_plain(150, 600, 75) } },
+    CatalogEntry { provider: "google", model: "gemini-4-carbon", pricing: gemini4(4000, 20000, 200) },
+    CatalogEntry { provider: "google", model: "gemini-4-neon", pricing: gemini4(3000, 15000, 150) },
+    CatalogEntry { provider: "google", model: "gemini-4-hydrogen", pricing: gemini4(1500, 7500, 75) },
+    CatalogEntry { provider: "google", model: "gemini-helium", pricing: gemini(1500, 7500, 75) },
+    // 3.8 / 3.6 Flash は 2027-01-01 からの価格。2026 年内は半額なので過大評価になる。
+    CatalogEntry { provider: "google", model: "gemini-3.8-flash", pricing: gemini(1500, 7500, 150) },
+    CatalogEntry { provider: "google", model: "gemini-3.6-flash", pricing: gemini(1500, 7500, 150) },
+    CatalogEntry { provider: "google", model: "gemini-3.5-flash-lite", pricing: gemini(300, 2500, 30) },
+    CatalogEntry {
+        provider: "google"
+        model: "gemini-3.1-pro-preview"
+        pricing: ModelPricing {
+            base: rates(2000, 12000, 200, 2000, 2000)
+            long: .Some(LongContext { over_tokens: 200_000, rates: rates(4000, 18000, 400, 4000, 4000) })
+        }
+    },
+    CatalogEntry {
+        provider: "google"
+        model: "gemini-3.1-pro-preview-customtools"
+        pricing: ModelPricing {
+            base: rates(2000, 12000, 200, 2000, 2000)
+            long: .Some(LongContext { over_tokens: 200_000, rates: rates(4000, 18000, 400, 4000, 4000) })
+        }
+    },
+    CatalogEntry { provider: "google", model: "gemini-3.1-flash-lite", pricing: gemini(250, 1500, 25) },
+    CatalogEntry { provider: "google", model: "gemini-3-flash-preview", pricing: gemini(500, 3000, 50) },
+    CatalogEntry { provider: "google", model: "gemini-2.5-flash-lite", pricing: gemini(100, 400, 10) },
+]
+
+/// `name` はモデル名か別名。`provider` が空なら全プロバイダーから探す。見つからなければ `.None`。
+priv fn catalog_index(provider: str, name: str) -> Option<u64> {
+    if name.is_empty() { return .None }
+    for i in 0..CATALOG.len() {
+        if (provider.is_empty() || CATALOG[i].provider == provider)
+            && (CATALOG[i].model == name || CATALOG[i].alias == name) { return .Some(i) }
+    }
+    .None
+}
+
+/// カタログにあるモデルを正規の `provider/model` に直す。`id` はプレフィックスと別名のどちらを使ってもよい。
+///
+/// 別名も正規化するので、`-anthropic/claude-haiku-4-5` を日付付き ID で迂回できない。
+pub fn catalog_canonical(id: str) -> Option<str> {
+    let .Some(i) = catalog_lookup("", id) else { return .None }
+    .Some("${CATALOG[i].provider}/${CATALOG[i].model}")
+}
+
+/// `id` に `/` があればその前をプロバイダー名とし、なければ `provider` を使う。
+pub fn catalog_pricing(provider: str, id: str) -> Option<ModelPricing> {
+    let .Some(i) = catalog_lookup(provider, id) else { return .None }
+    .Some(CATALOG[i].pricing)
+}
+
+priv fn catalog_lookup(provider: str, id: str) -> Option<u64> {
+    let start = name_start(id)
+    if start == 0 { return catalog_index(provider, id) }
+    let prefix: view str = id[0..start - 1]
+    let name: view str = id[start..]
+    if prefix.is_empty() { .None } else { catalog_index(prefix, name) }
+}
+
+/// 1 リクエストの費用。マイクロ USD 未満は切り上げる。`u64` に収まらなければ `Overflow`。
+pub fn ModelPricing.cost_micros(p: ModelPricing, usage: TokenUsage) -> u64 fails { std.Overflow } {
+    let prompt = usage.input.checked_add(usage.cache_read)?
+        .checked_add(usage.cache_write)?
+        .checked_add(usage.cache_write_long)?
+    let r = p.rates_for(prompt)
+    let total = usage.input.checked_mul(r.input)?
+        .checked_add(usage.output.checked_mul(r.output)?)?
+        .checked_add(usage.cache_read.checked_mul(r.cache_read)?)?
+        .checked_add(usage.cache_write.checked_mul(r.cache_write)?)?
+        .checked_add(usage.cache_write_long.checked_mul(r.cache_write_long)?)?
+    let whole = total / TOKENS_PER_UNIT
+    if total % TOKENS_PER_UNIT == 0 { whole } else { whole + 1 }
+}
+
+/// 予約に使う費用の上限。入力 `input` 以下・出力 `max_output` 以下なら、キャッシュの内訳によらず実費はこれを超えない。
+pub fn ModelPricing.max_cost_micros(p: ModelPricing, input: u64, max_output: u64) -> u64 fails { std.Overflow } {
+    // 実際の入力が短ければ通常単価になるので、長文単価の方が安い設定でも両方の高い方を使う。
+    let long = p.rates_for(input)
+    let worst = Rates {
+        input: std.num.max(dearest_input(p.base), dearest_input(long))
+        output: std.num.max(p.base.output, long.output)
+        ..p.base
+    }
+    ModelPricing { base: worst }.cost_micros(TokenUsage { input, output: max_output })?
+}
+
+priv fn dearest_input(r: Rates) -> u64 {
+    std.num.max(std.num.max(r.input, r.cache_read), std.num.max(r.cache_write, r.cache_write_long))
+}
+
+priv fn ModelPricing.rates_for(p: ModelPricing, prompt_tokens: u64) -> Rates {
+    if p.long is .Some(long) && prompt_tokens > long.over_tokens { long.rates } else { p.base }
+}
+
+/// どのようなトークン内訳でも、`candidate` の費用が `baseline` の `max_permille / 1000` 倍以下か。
+///
+/// 同じ入力長で同時に適用されうる単価の組をすべて、項目ごとに 128 ビットで比べる。
+/// 費用は単価について線形なので、項目ごとに成り立てば合計でも成り立つ（1 マイクロ USD 未満の端数を除く）。
+pub fn within_cost_multiplier(baseline: ModelPricing, candidate: ModelPricing, max_permille: u32) -> bool {
+    let b_over = long_threshold(baseline)
+    let c_over = long_threshold(candidate)
+    // 入力長を境界で区切ると、各区間の単価は先頭（境界 + 1）の単価と等しい。
+    rates_within(baseline.base, candidate.base, max_permille)
+        && threshold_within(baseline, candidate, b_over, max_permille)
+        && threshold_within(baseline, candidate, c_over, max_permille)
+}
+
+priv fn threshold_within(baseline: ModelPricing, candidate: ModelPricing, over: Option<u64>, max_permille: u32) -> bool {
+    let .Some(n) = over else { return true }
+    // 境界が最大値なら、それを超える入力は存在しない。
+    if n == std.u64.MAX { return true }
+    rates_within(baseline.rates_for(n + 1), candidate.rates_for(n + 1), max_permille)
+}
+
+priv fn long_threshold(p: ModelPricing) -> Option<u64> {
+    if p.long is .Some(long) { .Some(long.over_tokens) } else { .None }
+}
+
+priv fn rates_within(b: Rates, c: Rates, max_permille: u32) -> bool {
+    rate_within(b.input, c.input, max_permille)
+        && rate_within(b.output, c.output, max_permille)
+        && rate_within(b.cache_read, c.cache_read, max_permille)
+        && rate_within(b.cache_write, c.cache_write, max_permille)
+        && rate_within(b.cache_write_long, c.cache_write_long, max_permille)
+}
+
+priv fn rate_within(baseline: u64, candidate: u64, max_permille: u32) -> bool {
+    let limit = baseline.mul_wide(max_permille.to_u64())
+    let actual = candidate.mul_wide(MULTIPLIER_ONE.to_u64())
+    actual.hi < limit.hi || actual.hi == limit.hi && actual.lo <= limit.lo
+}

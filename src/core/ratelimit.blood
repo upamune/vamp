@@ -1,0 +1,224 @@
+/// アカウント単位の日次・月次予算と、RPM / ITPM / OTPM の事前予約・精算。
+///
+/// 状態はアカウントに 1 つだけ持ち、全モデルで共有する。`try_reserve` は上限確認と予約を 1 回の呼び出しで行う。
+/// 並行に使うときは、状態を 1 つのロックで守る。
+///
+/// 予算の期間は UTC の暦日と暦月。予約時の期間に費用を計上するので、期間をまたいだ精算は次の期間に影響しない。
+namespace vamp.core
+
+priv const MS_PER_DAY: u64 = 86_400_000
+priv const MS_PER_MINUTE: u64 = 60_000
+
+/// マイクロ USD。`.None` は無制限、`0` は全拒否。
+@derive(Copy, Eq, Hash, Show)
+pub struct BudgetLimits { pub daily_micros: Option<u64> = .None, pub monthly_micros: Option<u64> = .None }
+
+/// 1 分あたりの上限。`.None` は無制限、`0` は全拒否。
+@derive(Copy, Eq, Hash, Show)
+pub struct RateLimits {
+    pub requests: Option<u32> = .None
+    pub input_tokens: Option<u32> = .None
+    pub output_tokens: Option<u32> = .None
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct AccountLimits { pub budget: BudgetLimits = BudgetLimits {}, pub rate: RateLimits = RateLimits {} }
+
+/// 1 リクエストの負荷。予約には上限の見積もり、精算には実績を渡す。
+@derive(Copy, Eq, Hash, Show)
+pub struct Load { pub cost_micros: u64 = 0, pub input_tokens: u64 = 0, pub output_tokens: u64 = 0 }
+
+@derive(Copy, Eq, Hash, Show)
+pub enum LimitKind { DailyBudget, MonthlyBudget, Requests, InputTokens, OutputTokens }
+
+/// `retry_at_ms` は同じ負荷が通りうる最も早い時刻。待っても通らない負荷なら `.None`。
+@derive(Copy, Eq, Hash, Show)
+pub struct LimitExceeded { pub kind: LimitKind, pub retry_at_ms: Option<u64> }
+
+/// `period` は日または月の通し番号。
+@derive(Copy, Eq, Hash, Show)
+priv struct PeriodUsage { priv period: u64 = 0, priv spent: u64 = 0, priv reserved: u64 = 0 }
+
+/// 使用済み量が一定速度で減るトークンバケット。
+///
+/// 残量ではなく使用済み量を持つので、初期値が上限の設定に依存せず、超過分もそのまま表せる。
+/// `used` の単位は 1/60000 トークン。1 ミリ秒ごとに 1 分あたりの上限値だけ減る。
+@derive(Copy, Eq, Hash, Show)
+priv struct Bucket { priv used: u64 = 0, priv at_ms: u64 = 0 }
+
+@derive(Copy, Eq, Hash, Show)
+pub struct AccountUsage {
+    priv day: PeriodUsage = PeriodUsage {}
+    priv month: PeriodUsage = PeriodUsage {}
+    priv requests: Bucket = Bucket {}
+    priv input: Bucket = Bucket {}
+    priv output: Bucket = Bucket {}
+}
+
+/// 予約の控え。`Copy` ではないので、同じ予約を二度精算するとコンパイルエラーになる。
+@derive(Eq, Hash, Show)
+pub struct Reservation { priv day: u64, priv month: u64, priv load: Load }
+
+/// 永続化した使用済み額から復元する。再起動前の予約は引き継がない。
+pub fn AccountUsage.restored(daily_spent: u64, monthly_spent: u64, now_ms: u64) -> AccountUsage {
+    AccountUsage {
+        day: PeriodUsage { period: day_index(now_ms), spent: daily_spent }
+        month: PeriodUsage { period: month_index(now_ms), spent: monthly_spent }
+    }
+}
+
+/// 今この負荷を予約できない理由。予約できるなら `.None`。状態は変えない。
+pub fn AccountUsage.blocked_by(u: AccountUsage, limits: AccountLimits, load: Load, now_ms: u64) -> Option<LimitExceeded> {
+    first_exceeded(advance(u, limits, now_ms), limits, load)
+}
+
+/// すべての上限を確認し、全部通るときだけまとめて予約する。
+pub fn AccountUsage.try_reserve(mut u: AccountUsage, limits: AccountLimits, load: Load, now_ms: u64) -> Reservation fails { LimitExceeded } {
+    let next = advance(u, limits, now_ms)
+    if first_exceeded(next, limits, load) is .Some(exceeded) { fail exceeded }
+    next.day.reserved = next.day.reserved.saturating_add(load.cost_micros)
+    next.month.reserved = next.month.reserved.saturating_add(load.cost_micros)
+    next.requests.add(1)
+    next.input.add(load.input_tokens)
+    next.output.add(load.output_tokens)
+    u = next
+    Reservation { day: next.day.period, month: next.month.period, load }
+}
+
+/// 実績で精算する。使わなかった分を返し、超過分は上限を超えても計上する。
+pub fn AccountUsage.settle(mut u: AccountUsage, limits: AccountLimits, move r: Reservation, actual: Load, now_ms: u64) {
+    u = advance(u, limits, now_ms)
+    u.day.settle(r.day, r.load.cost_micros, actual.cost_micros)
+    u.month.settle(r.month, r.load.cost_micros, actual.cost_micros)
+    u.input.adjust(r.load.input_tokens, actual.input_tokens)
+    u.output.adjust(r.load.output_tokens, actual.output_tokens)
+}
+
+/// 上流へ送らなかった予約を取り消す。リクエスト数も戻す。
+pub fn AccountUsage.cancel(mut u: AccountUsage, limits: AccountLimits, move r: Reservation, now_ms: u64) {
+    u.settle(limits, move r, Load {}, now_ms)
+    u.requests.adjust(1, 0)
+}
+
+/// 設定済みの上限のうち最も高い使用率（千分率）。上限がなければ 0。予約中の分も含む。
+pub fn AccountUsage.usage_permille(u: AccountUsage, limits: AccountLimits, now_ms: u64) -> u64 {
+    let now = advance(u, limits, now_ms)
+    let worst = permille(now.day.used(), limits.budget.daily_micros)
+    worst = std.num.max(worst, permille(now.month.used(), limits.budget.monthly_micros))
+    worst = std.num.max(worst, permille(now.requests.used, capacity(limits.rate.requests)))
+    worst = std.num.max(worst, permille(now.input.used, capacity(limits.rate.input_tokens)))
+    std.num.max(worst, permille(now.output.used, capacity(limits.rate.output_tokens)))
+}
+
+/// 期間の更新と、経過時間に応じたバケットの減少を反映する。時計が戻っても期間は戻さない。
+priv fn advance(u: AccountUsage, limits: AccountLimits, now_ms: u64) -> AccountUsage {
+    AccountUsage {
+        day: u.day.rolled(day_index(now_ms))
+        month: u.month.rolled(month_index(now_ms))
+        requests: u.requests.drained(limits.rate.requests, now_ms)
+        input: u.input.drained(limits.rate.input_tokens, now_ms)
+        output: u.output.drained(limits.rate.output_tokens, now_ms)
+    }
+}
+
+/// `u` は現在時刻まで進めた状態。待ち時間の長い予算から順に調べる。
+priv fn first_exceeded(u: AccountUsage, limits: AccountLimits, load: Load) -> Option<LimitExceeded> {
+    if !u.month.allows(limits.budget.monthly_micros, load.cost_micros) {
+        return .Some(LimitExceeded { kind: .MonthlyBudget, retry_at_ms: .Some(month_start_ms(u.month.period + 1)) })
+    }
+    if !u.day.allows(limits.budget.daily_micros, load.cost_micros) {
+        return .Some(LimitExceeded { kind: .DailyBudget, retry_at_ms: .Some((u.day.period + 1).saturating_mul(MS_PER_DAY)) })
+    }
+    if !u.requests.allows(limits.rate.requests, 1) {
+        return .Some(LimitExceeded { kind: .Requests, retry_at_ms: u.requests.ready_at(limits.rate.requests, 1) })
+    }
+    if !u.input.allows(limits.rate.input_tokens, load.input_tokens) {
+        return .Some(LimitExceeded { kind: .InputTokens, retry_at_ms: u.input.ready_at(limits.rate.input_tokens, load.input_tokens) })
+    }
+    if !u.output.allows(limits.rate.output_tokens, load.output_tokens) {
+        return .Some(LimitExceeded { kind: .OutputTokens, retry_at_ms: u.output.ready_at(limits.rate.output_tokens, load.output_tokens) })
+    }
+    .None
+}
+
+priv fn PeriodUsage.used(p: PeriodUsage) -> u64 { p.spent.saturating_add(p.reserved) }
+
+/// 使い切った後は、費用 0 の見積もりも含めて次の期間まで拒否する。
+priv fn PeriodUsage.allows(p: PeriodUsage, limit: Option<u64>, amount: u64) -> bool {
+    let .Some(max) = limit else { return true }
+    let used = p.used()
+    used < max && amount <= max - used
+}
+
+priv fn PeriodUsage.rolled(p: PeriodUsage, period: u64) -> PeriodUsage {
+    if period > p.period { PeriodUsage { period } } else { p }
+}
+
+/// 期間が変わっていれば、予約は更新時に破棄済みなので何もしない。
+priv fn PeriodUsage.settle(mut p: PeriodUsage, period: u64, reserved: u64, actual: u64) {
+    if p.period != period { return }
+    p.reserved = p.reserved.saturating_sub(reserved)
+    p.spent = p.spent.saturating_add(actual)
+}
+
+priv fn scaled(tokens: u64) -> u64 { tokens.saturating_mul(MS_PER_MINUTE) }
+
+priv fn capacity(limit: Option<u32>) -> Option<u64> {
+    if limit is .Some(n) { .Some(scaled(n.to_u64())) } else { .None }
+}
+
+/// 上限のないバケットは数えない。後から上限を設けたときは空の状態から始まる。
+priv fn Bucket.drained(b: Bucket, limit: Option<u32>, now_ms: u64) -> Bucket {
+    let at_ms = std.num.max(b.at_ms, now_ms)
+    let .Some(rate) = limit else { return Bucket { at_ms } }
+    Bucket { used: b.used.saturating_sub((at_ms - b.at_ms).saturating_mul(rate.to_u64())), at_ms }
+}
+
+priv fn Bucket.allows(b: Bucket, limit: Option<u32>, tokens: u64) -> bool {
+    let .Some(cap) = capacity(limit) else { return true }
+    b.used < cap && scaled(tokens) <= cap - b.used
+}
+
+/// 上限そのものを超える負荷は、いくら待っても通らない。
+priv fn Bucket.ready_at(b: Bucket, limit: Option<u32>, tokens: u64) -> Option<u64> {
+    let .Some(rate) = limit else { return .Some(b.at_ms) }
+    let cap = scaled(rate.to_u64())
+    // `allows` は `used < cap` も求めるので、負荷 0 でも最小単位ぶんの空きを待つ。
+    let need = std.num.max(scaled(tokens), 1)
+    if need > cap { return .None }
+    let excess = b.used.saturating_sub(cap - need)
+    let per_ms = rate.to_u64()
+    let wait = excess / per_ms + (if excess % per_ms == 0 { 0 } else { 1 })
+    .Some(b.at_ms.saturating_add(wait))
+}
+
+priv fn Bucket.add(mut b: Bucket, tokens: u64) { b.used = b.used.saturating_add(scaled(tokens)) }
+
+priv fn Bucket.adjust(mut b: Bucket, reserved: u64, actual: u64) {
+    if actual >= reserved {
+        b.add(actual - reserved)
+    } else {
+        b.used = b.used.saturating_sub(scaled(reserved - actual))
+    }
+}
+
+/// `used / limit` の千分率。上限 0 は使い切りとみなす。オーバーフローを避けるため、先に両辺を縮める。
+priv fn permille(used: u64, limit: Option<u64>) -> u64 {
+    let .Some(max) = limit else { return 0 }
+    if used >= max { return 1000 }
+    if used <= std.u64.MAX / 1000 { used * 1000 / max } else { std.num.min(used / (max / 1000), 999) }
+}
+
+priv fn day_index(now_ms: u64) -> u64 { now_ms / MS_PER_DAY }
+
+/// 西暦 0 年 1 月からの通算月。
+priv fn month_index(now_ms: u64) -> u64 {
+    let date = std.time.civil_from_days(day_index(now_ms).to_i64())
+    date.year.to_u64() * 12 + date.month.to_u64() - 1
+}
+
+priv fn month_start_ms(month: u64) -> u64 {
+    let name = std.time.Month((month % 12 + 1).to_u8())
+    let days = std.time.days_from_civil(std.time.Date { year: (month / 12).to_i32(), month: name, day: 1 })
+    std.num.max(days, 0).to_u64().saturating_mul(MS_PER_DAY)
+}

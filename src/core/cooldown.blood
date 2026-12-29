@@ -1,0 +1,176 @@
+/// `(connection × model)` ごとのクールダウン状態機械（LiteLLM Router 方式）。
+///
+/// 時刻はすべて呼び出し側が渡すミリ秒。時計が戻っても減算はトラップしない。
+namespace vamp.core
+
+/// 失敗履歴の長さ。`allowed_fails` の上限でもある。
+priv const FAIL_LOG_LEN: u64 = 8
+
+/// 上流が申告した解除時刻を信用する上限（32 日）。月次クォータの更新までを収める。
+pub const MAX_RESET_HORIZON_MS: u64 = 2_764_800_000
+
+/// クールダウンに入る失敗回数。0 回（常に停止）と、履歴に収まらない回数は表現できない。
+pub type AllowedFails = u8 where self >= 1 && self <= 8
+
+@derive(Copy)
+pub struct CooldownPolicy {
+    pub allowed_fails: AllowedFails = AllowedFails(3)
+    pub window_ms: u64 = 60_000
+    /// 一時障害の停止時間。成功を挟まず繰り返すたびに 2 倍になる。
+    pub cooldown_ms: u64 = 60_000
+    pub max_cooldown_ms: u64 = 3_600_000
+    /// 解除時刻が不明な 429 の停止時間。
+    pub rate_limit_ms: u64 = 60_000
+    /// 解除時刻が不明なクォータ切れと、認証エラーの停止時間。
+    pub quota_ms: u64 = 3_600_000
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Failure {
+    /// 429。`reset_at_ms` は `Retry-After` やリセット時刻ヘッダから求めた絶対時刻。
+    RateLimited { reset_at_ms: Option<u64> }
+    /// 402、またはクォータ切れを示す 429。
+    QuotaExhausted { reset_at_ms: Option<u64> }
+    /// 5xx、タイムアウト、接続断、SSE 途中の `overloaded_error`。
+    Transient
+    /// 401 / 403。
+    Unauthorized
+    /// クライアント側の誤り。どの接続でも失敗するので、停止もフォールバックもしない。
+    BadRequest
+}
+
+/// 2xx なら `.None`。
+///
+/// 一覧にないステータス（3xx や 404 など）は、従量課金への切替や再送を招かないよう `BadRequest` に寄せる。
+pub fn classify_status(status: u16, quota_exhausted: bool, reset_at_ms: Option<u64>) -> Option<Failure> {
+    if status >= 200 && status <= 299 { return .None }
+    .Some(match status {
+        402 => .QuotaExhausted(reset_at_ms)
+        429 if quota_exhausted => .QuotaExhausted(reset_at_ms)
+        429 => .RateLimited(reset_at_ms)
+        401 | 403 => .Unauthorized
+        408 => .Transient
+        _ if status >= 500 && status <= 599 => .Transient
+        _ => .BadRequest
+    })
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Availability {
+    Available
+    /// 停止時間は過ぎたが、まだ成功していない。リクエストは通す。
+    HalfOpen
+    Cooling { until_ms: u64 }
+    /// 認証エラーで停止中。再ログインが要る。
+    AuthError { until_ms: u64 }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct CooldownState {
+    /// 一時障害の時刻。古い順に `fail_len` 件で、残りは 0。
+    priv fail_at_ms: [u64; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    priv fail_len: u8 = 0
+    /// 成功を挟まずに一時障害で停止した回数。
+    priv streak: u8 = 0
+    /// 停止の解除時刻。0 なら正常。
+    priv until_ms: u64 = 0
+    priv auth_error: bool = false
+}
+
+pub fn CooldownState.availability(s: CooldownState, now_ms: u64) -> Availability {
+    if s.until_ms == 0 { return .Available }
+    if now_ms >= s.until_ms { return .HalfOpen }
+    if s.auth_error { .AuthError(s.until_ms) } else { .Cooling(s.until_ms) }
+}
+
+/// 再ログインが必要か。停止時間が過ぎても、成功するまで `true` のまま。
+pub fn CooldownState.has_auth_error(s: CooldownState) -> bool { s.auth_error }
+
+/// 成功を記録する。Half-Open なら正常に戻す。
+///
+/// 停止中に届く成功は、停止前に始まったリクエストの結果なので無視する。
+/// 正常時の成功は失敗履歴を消さない。成功を挟む断続的な障害も窓内の回数で検知するため。
+pub fn CooldownState.record_success(mut s: CooldownState, now_ms: u64) {
+    if s.availability(now_ms) is .HalfOpen { s = CooldownState {} }
+}
+
+/// 確定した失敗を記録する。
+///
+/// OAuth の 401 は、リフレッシュ後の再試行も失敗してから渡す（`RouteSession.record_failure` が判断する）。
+pub fn CooldownState.record_failure(mut s: CooldownState, policy: CooldownPolicy, failure: Failure, now_ms: u64) {
+    match failure {
+        .BadRequest => {}
+        .RateLimited(reset) => s.stop_until(reset_or(reset, policy.rate_limit_ms, now_ms))
+        .QuotaExhausted(reset) => s.stop_until(reset_or(reset, policy.quota_ms, now_ms))
+        .Unauthorized => {
+            s.stop_until(now_ms.saturating_add(positive(policy.quota_ms)))
+            s.auth_error = true
+        }
+        .Transient => s.record_transient(policy, now_ms)
+    }
+}
+
+/// 停止中の追加の失敗で解除を早めない。
+priv fn CooldownState.stop_until(mut s: CooldownState, until_ms: u64) {
+    s.until_ms = std.num.max(s.until_ms, until_ms)
+    s.clear_failures()
+}
+
+priv fn CooldownState.clear_failures(mut s: CooldownState) {
+    s.fail_at_ms = [0, 0, 0, 0, 0, 0, 0, 0]
+    s.fail_len = 0
+}
+
+priv fn CooldownState.record_transient(mut s: CooldownState, policy: CooldownPolicy, now_ms: u64) {
+    match s.availability(now_ms) {
+        // 並行していたリクエストがまとめて失敗しても、停止時間を何段も延ばさない。
+        .Cooling(_) | .AuthError(_) => {}
+        // 復帰直後の失敗は、回数を待たずに再び停止する。
+        .HalfOpen => s.trip(policy, now_ms)
+        .Available => {
+            s.push_failure(policy.window_ms, now_ms)
+            if s.fail_len >= policy.allowed_fails { s.trip(policy, now_ms) }
+        }
+    }
+}
+
+/// 窓から外れた記録を捨ててから追加する。履歴が満ちる前に必ず停止するので、溢れることはない。
+priv fn CooldownState.push_failure(mut s: CooldownState, window_ms: u64, now_ms: u64) {
+    let old = s
+    s.clear_failures()
+    for i in 0..old.fail_len.to_u64() {
+        if now_ms.saturating_sub(old.fail_at_ms[i]) < window_ms { s.append_failure(old.fail_at_ms[i]) }
+    }
+    s.append_failure(now_ms)
+}
+
+priv fn CooldownState.append_failure(mut s: CooldownState, at_ms: u64) {
+    let i = s.fail_len.to_u64()
+    if i < FAIL_LOG_LEN {
+        s.fail_at_ms[i] = at_ms
+        s.fail_len += 1
+    }
+}
+
+priv fn CooldownState.trip(mut s: CooldownState, policy: CooldownPolicy, now_ms: u64) {
+    let pause = positive(policy.cooldown_ms)
+    for _ in 0..s.streak {
+        if pause >= policy.max_cooldown_ms { break }
+        pause = pause.saturating_mul(2)
+    }
+    pause = std.num.min(pause, positive(policy.max_cooldown_ms))
+    s.streak = s.streak.saturating_add(1)
+    s.stop_until(now_ms.saturating_add(pause))
+}
+
+/// 過去の解除時刻は欠落とみなす。`Retry-After: 0` で停止せずに同じ接続を叩き続けないため。
+priv fn reset_or(reset_at_ms: Option<u64>, fallback_ms: u64, now_ms: u64) -> u64 {
+    if reset_at_ms is .Some(at) && at > now_ms {
+        std.num.min(at, now_ms.saturating_add(MAX_RESET_HORIZON_MS))
+    } else {
+        now_ms.saturating_add(positive(fallback_ms))
+    }
+}
+
+/// 停止時間 0 の設定でも、必ず 1 ミリ秒は停止する。
+priv fn positive(ms: u64) -> u64 { std.num.max(ms, 1) }

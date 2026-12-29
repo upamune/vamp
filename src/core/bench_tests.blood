@@ -1,0 +1,108 @@
+/// 純粋コアのベンチマーク。`pub fn bench_*` が計測対象になる。
+///
+/// 1 反復は、12 接続・各 6 行のマッピングを持つ構成への 1 回の呼び出し。
+namespace vamp.core
+
+priv fn bench_mapping() -> ModelMapping {
+    ModelMapping.parse("*/*\n-openai/*\n-google/*\nopenai/gpt-6.2-sol\n*-mini\nmoonshotai/kimi-k3 -> kimi-k3-turbo") catch {
+        MappingError { .. } => ModelMapping { rules: [] },
+    }
+}
+
+priv fn bench_table() -> RoutingTable {
+    let list: Vec<Connection> = []
+    for i in 0u32..12 {
+        let limits = AccountLimits {
+            budget: BudgetLimits { daily_micros: .Some(1_000_000_000), monthly_micros: .Some(10_000_000_000) }
+            rate: RateLimits { requests: .Some(1_000_000), input_tokens: .Some(1_000_000_000), output_tokens: .Some(1_000_000_000) }
+        }
+        list.push(Connection {
+            id: "account-$i", provider: "anthropic", protocol: .AnthropicMessages, priority: i, mapping: bench_mapping(), limits
+            billing: if i < 4 { .Subscription } else { .Paid }
+        })
+    }
+    // 優先度順に並べてあるので、検証と並べ替えを通さずに組み立てる。
+    RoutingTable { connections: list }
+}
+
+/// 先頭の 2 接続が停止中。主経路が定額なので、従量課金の 8 接続は除外される。
+priv fn bench_runtime() -> Vec<AccountRuntime> {
+    let runtime = Vec.filled<AccountRuntime>(12, AccountRuntime { short_quota: .Some(QuotaWindow { used_permille: 400, resets_at_ms: 2_000_000 }) })
+    for i in 0u64..2 { runtime[i].cooldown = CooldownState { until_ms: 5_000_000 } }
+    runtime
+}
+
+priv fn bench_route(mut b: std.perf.Bencher, mode: SelectionMode) -> u64 {
+    let table = bench_table()
+    let runtime = bench_runtime()
+    let req = RouteRequest { model: "anthropic/claude-opus-5-6", mode, sticky: .Some(0), input_tokens: 20_000, max_output_tokens: 4000 }
+    let acc: u64 = 0
+    while b.step() {
+        let s = table.begin(req.model)
+        if (try table.next_dispatch(runtime, mut s, req, 1_000_000)) is .Ok(d) { acc = acc.wrapping_add(d.connection.to_u64() + 1) }
+    }
+    acc.black_box()
+}
+
+pub fn bench_route_order(mut b: std.perf.Bencher) -> u64 { bench_route(mut b, .Order) }
+
+pub fn bench_route_smart(mut b: std.perf.Bencher) -> u64 { bench_route(mut b, .Smart) }
+
+pub fn bench_route_least_used(mut b: std.perf.Bencher) -> u64 { bench_route(mut b, .LeastUsed) }
+
+/// 課金許可の確定だけ。
+pub fn bench_paid_policy(mut b: std.perf.Bencher) -> u64 {
+    let table = bench_table()
+    let acc: u64 = 0
+    while b.step() { if table.begin("anthropic/claude-opus-5-6").paid_policy() is .Denied { acc = acc.wrapping_add(1) } }
+    acc.black_box()
+}
+
+pub fn bench_mapping_evaluate(mut b: std.perf.Bencher) -> u64 {
+    let m = bench_mapping()
+    let model = "anthropic/claude-opus-5-6"
+    let acc: u64 = 0
+    while b.step() {
+        if m.evaluate(model) is .Allowed(rule) { acc = acc.wrapping_add(rule + 1) }
+    }
+    acc.black_box()
+}
+
+pub fn bench_mapping_parse(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    while b.step() { acc = acc.wrapping_add(bench_mapping().rules.len()) }
+    acc.black_box()
+}
+
+/// 一時障害 3 回で停止し、解除時刻の後の成功で復帰するまで。
+pub fn bench_cooldown_cycle(mut b: std.perf.Bencher) -> u64 {
+    let s = CooldownState {}
+    let policy = CooldownPolicy {}
+    let now: u64 = 0
+    while b.step() {
+        for _ in 0..3 { s.record_failure(policy, .Transient, now) }
+        now += 60_000
+        s.record_success(now)
+    }
+    s.until_ms.wrapping_add(now).black_box()
+}
+
+pub fn bench_budget_reserve_settle(mut b: std.perf.Bencher) -> u64 {
+    let limits = AccountLimits {
+        budget: BudgetLimits { daily_micros: .Some(std.u64.MAX / 2), monthly_micros: .Some(std.u64.MAX / 2) }
+        rate: RateLimits { requests: .Some(std.u32.MAX), input_tokens: .Some(std.u32.MAX), output_tokens: .Some(std.u32.MAX) }
+    }
+    let u = AccountUsage {}
+    let guess = Load { cost_micros: 100, input_tokens: 2000, output_tokens: 1000 }
+    let actual = Load { cost_micros: 40, input_tokens: 2000, output_tokens: 300 }
+    let now: u64 = 1_769_731_200_000
+    let acc: u64 = 0
+    while b.step() {
+        now += 1
+        if (try u.try_reserve(limits, guess, now)) is .Ok(r) {
+            u.settle(limits, r.clone(), actual, now)
+            acc = acc.wrapping_add(1)
+        }
+    }
+    acc.black_box()
+}

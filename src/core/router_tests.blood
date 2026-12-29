@@ -1,0 +1,745 @@
+/// 経路選択のテスト。
+///
+/// 有限モデルは本体の `RoutingTable.begin` / `next_dispatch`、`RouteSession.record_failure` / `stream_started` を直接呼ぶ。
+/// 「どの接続なら使ってよいか」は構成ごとにビット列で手書きし、本体の課金判定とは独立に確かめる。
+///
+/// 検査範囲:
+/// - 下の `scenarios` の構成。定額（切替の許可あり・なし）、クレジット、無料、従量課金の主経路、
+///   一時停止・無効化された主経路、費用倍率、Sticky（定額・従量・範囲外）、3 つの選択モード、接続 6 件での試行上限。
+/// - 開始前: 各接続を個別にクールダウン・予算切れにする全組み合わせ（主経路が既にクールダウン中の場合を含む）。
+/// - 開始後: 429・5xx・401 / 403（API キーと OAuth）・400、SSE 送信開始後の失敗、
+///   リクエスト中に他の接続が 1 回だけ停止・復帰・予算切れになる変化。それらのすべての順序。
+/// - 主な構成は 94993 状態、148436 遷移。接続 6 件の構成は 235376 状態、256828 遷移。
+///
+/// 対象外: 時刻の経過（`cooldown_tests` が扱う）、複数リクエストの並行、設定の差し替え、
+/// マッピング文法（`mapping_tests` が扱う）、`smart` と `least-used` の順位そのもの（下の PBT が扱う）。
+namespace vamp.core
+
+priv const NOW: u64 = 1_000_000
+priv const MODEL: str = "anthropic/claude-opus-5-6"
+
+priv fn allow_all() -> ModelMapping { ModelMapping { rules: [MappingRule { line: 1, pattern: "*/*", action: .Allow }] } }
+
+/// ID は `c<priority>`。
+priv fn conn(priority: u32, billing: BillingKind) -> Connection {
+    Connection { id: "c$priority", provider: "anthropic", protocol: .AnthropicMessages, billing, priority, mapping: allow_all() }
+}
+
+priv fn priced(move c: Connection, micros: u64) -> Connection {
+    c.pricing = .Some(ModelPricing { base: flat_rates(micros) })
+    c
+}
+
+priv fn paid_ok(move c: Connection) -> Connection {
+    c.allow_paid_fallback = true
+    c
+}
+
+priv fn in_state(move c: Connection, state: ConnectionState) -> Connection {
+    c.state = state
+    c
+}
+
+priv fn mapped(move c: Connection, text: str) -> Connection fails { MappingError } {
+    c.mapping = ModelMapping.parse(text)?
+    c
+}
+
+priv fn healthy(n: u64) -> Vec<AccountRuntime> { Vec.filled<AccountRuntime>(n, AccountRuntime {}) }
+
+priv fn cooling() -> CooldownState { CooldownState { until_ms: NOW + 1000 } }
+
+priv fn ask(mode: SelectionMode) -> RouteRequest { RouteRequest { model: MODEL, mode } }
+
+/// 試す順に接続 ID を並べる。
+priv fn order_of(t: RoutingTable, runtime: [AccountRuntime], req: RouteRequest) -> str {
+    std.text.join([step.connection.clone() for step in t.explain_route(runtime, req, NOW).routes], " ")
+}
+
+priv fn why(t: RoutingTable, runtime: [AccountRuntime], req: RouteRequest, id: str) -> Option<Exclusion> {
+    for e in t.explain_route(runtime, req, NOW).excluded { if e.connection == id { return .Some(e.reason) } }
+    .None
+}
+
+test "order follows priority and ties break by id" {
+    let t = RoutingTable.new([conn(2, .Subscription), conn(0, .Subscription), Connection { id: "b", ..conn(1, .Free) }, Connection { id: "a", ..conn(1, .Free) }])?
+    assert order_of(t, healthy(4), ask(.Order)) == "c0 a b c2"
+}
+
+test "invalid configurations are refused" {
+    assert (try RoutingTable.new([conn(0, .Paid), conn(0, .Paid)])).err() == .Some(.DuplicateId("c0"))
+    assert (try RoutingTable.new([Connection { id: "", ..conn(0, .Paid) }])).err() == .Some(.EmptyId)
+    assert (try RoutingTable.new([Connection { provider: "a/b", ..conn(0, .Paid) }])).err() == .Some(.InvalidProvider("c0"))
+}
+
+test "a flat primary keeps paid routes out even when it is unavailable" {
+    for billing in [BillingKind.Subscription, .Credits, .Free] {
+        let t = RoutingTable.new([conn(0, billing), conn(1, .Paid)])?
+        let runtime = healthy(2)
+        runtime[0].cooldown = cooling()
+        assert order_of(t, runtime, ask(.Order)) == ""
+        assert why(t, runtime, ask(.Order), "c1") == .Some(.PaidFallbackDenied)
+        // Sticky でも従量課金には入れない。
+        assert order_of(t, runtime, RouteRequest { sticky: .Some(1), ..ask(.Order) }) == ""
+        let open = RoutingTable.new([paid_ok(conn(0, billing)), conn(1, .Paid)])?
+        assert order_of(open, runtime, ask(.Order)) == "c1"
+    }
+}
+
+test "pausing the primary keeps its protection and disabling it does not" {
+    let paused = RoutingTable.new([in_state(conn(0, .Subscription), .Paused), conn(1, .Paid)])?
+    assert order_of(paused, healthy(2), ask(.Order)) == ""
+    let disabled = RoutingTable.new([in_state(conn(0, .Subscription), .Disabled), conn(1, .Paid)])?
+    assert order_of(disabled, healthy(2), ask(.Order)) == "c1"
+}
+
+test "only the primary's permission counts" {
+    let t = RoutingTable.new([conn(0, .Subscription), paid_ok(conn(1, .Subscription)), conn(2, .Paid)])?
+    assert order_of(t, healthy(3), ask(.Order)) == "c0 c1"
+}
+
+test "a subscription that does not serve the model is not its primary" {
+    let t = RoutingTable.new([mapped(conn(0, .Subscription), "openai/*")?, conn(1, .Paid)])?
+    assert order_of(t, healthy(2), ask(.Order)) == "c1"
+    assert why(t, healthy(2), ask(.Order), "c0") == .Some(.NotMapped)
+}
+
+test "paid fallbacks stay within the first paid route's multiplier" {
+    let t = RoutingTable.new([priced(conn(0, .Paid), 1000), priced(conn(1, .Paid), 1001), priced(conn(2, .Paid), 1000)])?
+    assert order_of(t, healthy(3), ask(.Order)) == "c0 c2"
+    assert why(t, healthy(3), ask(.Order), "c1") == .Some(.CostMultiplier)
+    let wide = RoutingTable.new([Connection { max_cost_multiplier_permille: 2000, ..priced(conn(0, .Paid), 1000) }, priced(conn(1, .Paid), 2000), priced(conn(2, .Paid), 2001)])?
+    assert order_of(wide, healthy(3), ask(.Order)) == "c0 c1"
+    // 主経路が定額でも、従量課金どうしの倍率は守る。
+    let flat = RoutingTable.new([paid_ok(conn(0, .Subscription)), priced(conn(1, .Paid), 1000), priced(conn(2, .Paid), 9000)])?
+    let runtime = healthy(3)
+    runtime[1].cooldown = cooling()
+    assert order_of(flat, runtime, ask(.Order)) == "c0"
+}
+
+test "an unknown price is refused where a price is needed" {
+    let t = RoutingTable.new([conn(0, .Paid), mapped(conn(1, .Paid), "$MODEL -> private-model")?])?
+    assert order_of(t, healthy(2), ask(.Order)) == "c0"
+    assert why(t, healthy(2), ask(.Order), "c1") == .Some(.PriceUnknown)
+    let budgeted = Connection { limits: budget_of(.Some(1_000_000), .None), ..mapped(conn(0, .Credits), "$MODEL -> private-model")? }
+    assert why(RoutingTable.new([move budgeted])?, healthy(1), ask(.Order), "c0") == .Some(.PriceUnknown)
+}
+
+test "smart uses the quota that resets first and skips exhausted ones" {
+    let t = RoutingTable.new([conn(0, .Subscription), conn(1, .Subscription), conn(2, .Subscription), conn(3, .Subscription)])?
+    let runtime = healthy(4)
+    runtime[0].short_quota = .Some(QuotaWindow { used_permille: 100, resets_at_ms: NOW + 500 })
+    runtime[1].short_quota = .Some(QuotaWindow { used_permille: 900, resets_at_ms: NOW + 900 })
+    runtime[1].weekly_quota = .Some(QuotaWindow { used_permille: 100, resets_at_ms: NOW + 100 })
+    runtime[2].short_quota = .Some(QuotaWindow { used_permille: 1000, resets_at_ms: NOW + 10 })
+    assert order_of(t, runtime, ask(.Smart)) == "c1 c0 c3"
+    assert why(t, runtime, ask(.Smart), "c2") == .Some(.QuotaExhausted(NOW + 10))
+    // リセット時刻を過ぎた枠は回復している。
+    runtime[2].short_quota = .Some(QuotaWindow { used_permille: 1000, resets_at_ms: NOW })
+    assert order_of(t, runtime, ask(.Smart)) == "c1 c0 c2 c3"
+}
+
+test "least-used compares quota and account limits" {
+    let limited = Connection { limits: rate_of(.Some(10), .None, .None), ..conn(0, .Subscription) }
+    let t = RoutingTable.new([move limited, conn(1, .Subscription), conn(2, .Subscription)])?
+    let runtime = healthy(3)
+    for _ in 0..3 { let _ = runtime[0].usage.try_reserve(t.connections[0].limits, Load {}, NOW)? }
+    runtime[1].short_quota = .Some(QuotaWindow { used_permille: 299, resets_at_ms: NOW + 1 })
+    runtime[2].weekly_quota = .Some(QuotaWindow { used_permille: 301, resets_at_ms: NOW + 1 })
+    assert order_of(t, runtime, ask(.LeastUsed)) == "c1 c0 c2"
+}
+
+test "smart and least-used spend flat plans before allowed paid routes" {
+    let t = RoutingTable.new([paid_ok(conn(0, .Subscription)), conn(1, .Paid), conn(2, .Subscription)])?
+    let runtime = healthy(3)
+    for i in [0u64, 2] { runtime[i].short_quota = .Some(QuotaWindow { used_permille: 990, resets_at_ms: NOW + 9 }) }
+    assert order_of(t, runtime, ask(.LeastUsed)) == "c0 c2 c1"
+    assert order_of(t, runtime, ask(.Smart)) == "c0 c2 c1"
+    assert order_of(t, runtime, ask(.Order)) == "c0 c1 c2"
+}
+
+test "sticky wins while eligible and falls back otherwise" {
+    let t = RoutingTable.new([conn(0, .Subscription), conn(1, .Subscription)])?
+    let req = RouteRequest { sticky: t.index_of("c1"), ..ask(.Order) }
+    let runtime = healthy(2)
+    assert order_of(t, runtime, req) == "c1 c0"
+    assert t.explain_route(runtime, req, NOW).routes[0].reason == .Sticky
+    runtime[1].cooldown = cooling()
+    assert order_of(t, runtime, req) == "c0"
+    assert order_of(t, healthy(2), RouteRequest { sticky: .Some(99), ..ask(.Order) }) == "c0 c1"
+}
+
+test "budgets use the estimated cost of the request" {
+    let c = Connection { limits: budget_of(.Some(8000), .None), ..conn(0, .Paid) }
+    let t = RoutingTable.new([move c])?
+    let runtime = healthy(1)
+    let s = t.begin(MODEL)
+    // $20/MTok の出力 400 トークンで 8000 マイクロ USD。
+    let d = t.next_dispatch(runtime, mut s, RouteRequest { max_output_tokens: 400, ..ask(.Order) }, NOW)?
+    assert d == Dispatch { connection: 0, reason: .Primary, load: Load { cost_micros: 8000, output_tokens: 400 }, fallback_count: 0 }
+    assert why(t, runtime, RouteRequest { max_output_tokens: 401, ..ask(.Order) }, "c0") is .Some(.LimitReached(_))
+}
+
+test "OAuth refreshes once per connection and API keys never do" {
+    let policy = CooldownPolicy {}
+    let t = RoutingTable.new([conn(0, .Subscription), conn(1, .Subscription)])?
+    let runtime = healthy(2)
+    let s = t.begin(MODEL)
+    for want in [0u16, 1] {
+        assert t.next_dispatch(runtime, mut s, ask(.Order), NOW)?.connection == want
+        let i = want.to_u64()
+        assert s.record_failure(.OAuth, mut runtime[i].cooldown, policy, .Unauthorized, NOW) == .RefreshAuth
+        assert runtime[i].cooldown == CooldownState {}
+        assert s.record_failure(.OAuth, mut runtime[i].cooldown, policy, .Unauthorized, NOW) == .TryNext
+        assert runtime[i].cooldown.has_auth_error()
+    }
+    let k = t.begin(MODEL)
+    let fresh = CooldownState {}
+    assert k.record_failure(.ApiKey, mut fresh, policy, .Unauthorized, NOW) == .TryNext && fresh.has_auth_error()
+}
+
+test "nothing is retried once streaming has started" {
+    let t = RoutingTable.new([conn(0, .Subscription), conn(1, .Subscription)])?
+    for f in [Failure.RateLimited(.None), .QuotaExhausted(.None), .Transient, .Unauthorized, .BadRequest] {
+        let runtime = healthy(2)
+        let s = t.begin(MODEL)
+        let _ = t.next_dispatch(runtime, mut s, ask(.Order), NOW)?
+        s.stream_started()
+        assert s.record_failure(.OAuth, mut runtime[0].cooldown, CooldownPolicy {}, f, NOW) == .Finish
+        // 400 以外は、再試行しなくても障害として記録する。
+        assert (runtime[0].cooldown == CooldownState {}) == (f is .BadRequest)
+        assert (try t.next_dispatch(runtime, mut s, ask(.Order), NOW)).err() == .Some(.NotRetryable)
+    }
+}
+
+test "stops name their reason" {
+    let none = RoutingTable.new([mapped(conn(0, .Paid), "openai/*")?])?
+    let s = none.begin(MODEL)
+    assert (try none.next_dispatch(healthy(1), mut s, ask(.Order), NOW)).err() == .Some(.NoRoute)
+    let t = RoutingTable.new([conn(0, .Paid)])?
+    let q = t.begin(MODEL)
+    // 稼働状態が渡されなかった接続は使わない。
+    assert (try t.next_dispatch([], mut q, ask(.Order), NOW)).err() == .Some(.NoneEligible)
+    assert why(t, [], ask(.Order), "c0") == .Some(.RuntimeMissing)
+}
+
+test "upstream ids drop the prefix unless remapped or kept" {
+    let t = RoutingTable.new([
+        conn(0, .Paid), Connection { keep_provider_prefix: true, ..conn(1, .Paid) },
+        mapped(conn(2, .Paid), "$MODEL -> custom/opus")?, mapped(conn(3, .Paid), "-*")?,
+    ])?
+    assert t.upstream_model(0, MODEL) is .Some(a) && a == "claude-opus-5-6"
+    assert t.upstream_model(1, MODEL) is .Some(b) && b == MODEL
+    assert t.upstream_model(2, MODEL) is .Some(c) && c == "custom/opus"
+    assert t.upstream_model(3, MODEL).is_none() && t.upstream_model(9, MODEL).is_none()
+}
+
+test "model names resolve through the catalog and then the mappings" {
+    let t = RoutingTable.new([
+        mapped(Connection { provider: "ollama", ..conn(0, .Free) }, "llama3:8b\nmoonshotai/kimi-k3 -> turbo\nshared")?,
+        mapped(Connection { provider: "vllm", ..conn(1, .Free) }, "shared")?,
+    ])?
+    assert t.resolve_model("claude-opus-4-6")? == "anthropic/claude-opus-4-6"
+    assert t.resolve_model("anthropic/claude-haiku-4-5-20251001")? == "anthropic/claude-haiku-4-5"
+    assert t.resolve_model("kimi-k3")? == "moonshotai/kimi-k3"
+    assert t.resolve_model("llama3:8b")? == "ollama/llama3:8b"
+    assert t.resolve_model("any/thing")? == "any/thing"
+    assert (try t.resolve_model("shared")).err() == .Some(.Ambiguous)
+    assert (try t.resolve_model("nope")).err() == .Some(.Unknown)
+    assert (try t.resolve_model("../etc")).err() == .Some(.Invalid)
+}
+
+test "explain reports the primary, the fallbacks and every exclusion" {
+    let t = RoutingTable.new([
+        conn(0, .Subscription), mapped(conn(1, .Credits), "$MODEL -> opus-x")?, mapped(conn(2, .Free), "*\n-anthropic/*")?,
+        conn(3, .Paid), conn(4, .Free), conn(5, .Free), conn(6, .Free),
+    ])?
+    let runtime = healthy(7)
+    runtime[4].cooldown = cooling()
+    let e = t.explain_route(runtime, ask(.Order), NOW)
+    assert e.primary == .Some("c0") && e.policy == .Denied
+    assert e.routes[1] == RouteStep { connection: "c1", upstream_model: "opus-x", protocol: .AnthropicMessages, billing: .Credits, reason: .Alternative }
+    assert order_of(t, runtime, ask(.Order)) == "c0 c1 c5 c6"
+    assert e.excluded == [
+        ExcludedRoute { connection: "c2", reason: .ExcludedByRule(2) },
+        ExcludedRoute { connection: "c3", reason: .PaidFallbackDenied },
+        ExcludedRoute { connection: "c4", reason: .CoolingDown(NOW + 1000) },
+    ]
+}
+
+test "the routing graph covers catalog models and exact rows that have a route" {
+    let t = RoutingTable.new([mapped(conn(0, .Subscription), "anthropic/claude-opus-*\nlocal/llm -> up")?, mapped(conn(1, .Paid), "openai/gpt-4o")?])?
+    let graph = t.build_routing_graph()
+    let models = [e.model.clone() for e in graph]
+    assert models.contains(MODEL) && models.contains("local/llm") && models.contains("openai/gpt-4o")
+    assert !models.contains("google/gemini-helium")
+    for e in graph { assert e.primary.is_some() && e.routes.len() == 1 }
+}
+
+// ---- 有限モデル ----
+
+/// `usable` は、稼働状態がどう変わっても使ってよい接続のビット列。下位ビットが優先度 0。
+priv struct Scenario { priv table: RoutingTable, priv usable: u8, priv mode: SelectionMode, priv sticky: Option<u16> }
+
+priv fn scenarios() -> Vec<Scenario> fails { RoutingConfigError } {
+    let out: Vec<Scenario> = []
+    // 定額が主経路で、許可なし。従量課金は決して使えない。
+    for sticky in [Option<u16>.None, .Some(0), .Some(1), .Some(2), .Some(9)] {
+        out.push(Scenario { table: RoutingTable.new([conn(0, .Subscription), conn(1, .Paid), conn(2, .Credits)])?, usable: 0b101, mode: .Order, sticky })
+    }
+    // 定額が主経路で、許可あり。c2 は従量課金の先頭 c1 より高いので使えない。
+    for sticky in [Option<u16>.None, .Some(1), .Some(2)] {
+        out.push(Scenario {
+            table: RoutingTable.new([paid_ok(conn(0, .Subscription)), priced(conn(1, .Paid), 1000), priced(conn(2, .Paid), 3000)])?
+            usable: 0b011, mode: .Order, sticky
+        })
+    }
+    // クレジットが主経路。2 番目の接続の許可は効かない。
+    out.push(Scenario { table: RoutingTable.new([conn(0, .Credits), paid_ok(conn(1, .Subscription)), conn(2, .Paid)])?, usable: 0b011, mode: .Smart, sticky: .None })
+    // 無料が主経路。
+    out.push(Scenario { table: RoutingTable.new([conn(0, .Free), conn(1, .Paid), conn(2, .Paid)])?, usable: 0b001, mode: .LeastUsed, sticky: .Some(1) })
+    // 従量課金が主経路。同額の c2 と定額の c1 は使えるが、2 倍の c3 は使えない。
+    out.push(Scenario {
+        table: RoutingTable.new([priced(conn(0, .Paid), 1000), conn(1, .Subscription), priced(conn(2, .Paid), 1000), priced(conn(3, .Paid), 2000)])?
+        usable: 0b0111, mode: .Order, sticky: .None
+    })
+    // 主経路が一時停止中。保護は残る。
+    out.push(Scenario { table: RoutingTable.new([in_state(conn(0, .Subscription), .Paused), conn(1, .Paid), conn(2, .Free)])?, usable: 0b100, mode: .Order, sticky: .None })
+    // 無効化した接続は主経路にならない。
+    out.push(Scenario { table: RoutingTable.new([in_state(conn(0, .Subscription), .Disabled), conn(1, .Paid)])?, usable: 0b10, mode: .Order, sticky: .None })
+    // OAuth の接続を含む。
+    out.push(Scenario {
+        table: RoutingTable.new([Connection { auth: .OAuth, ..conn(0, .Subscription) }, Connection { auth: .OAuth, ..conn(1, .Subscription) }, conn(2, .Paid)])?
+        usable: 0b011, mode: .Smart, sticky: .Some(1)
+    })
+    out
+}
+
+/// 試行上限を超える件数の接続。状態数を抑えるため、別の探索に分ける。
+priv fn long_scenarios() -> Vec<Scenario> fails { RoutingConfigError } {
+    let table = RoutingTable.new([conn(0, .Subscription), conn(1, .Free), conn(2, .Free), conn(3, .Free), conn(4, .Free), conn(5, .Paid)])?
+    [Scenario { table, usable: 0b011111, mode: .Order, sticky: .None }]
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum RouteBreach {
+    PaidLeak, RetriedAfterStream, RetriedClientError, Repeated, TooManyAttempts, UsedUnavailable, StickyIgnored, PriorityInverted, MissedRoute, WrongStop,
+    CooledTooEarly
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum RouteAct {
+    /// 開始前と、リクエスト中に 1 回だけ起こる、他のリクエストによる状態変化。
+    Cool { i: u8 }, Recover { i: u8 }, Exhaust { i: u8 }
+    Begin, Dispatch
+    RateLimit, ServerError, Unauthorized, ClientError, StreamStart
+}
+
+@derive(Eq, Hash, Show)
+priv struct RouteWorld {
+    priv scenario: u8
+    priv cooldowns: Vec<CooldownState>
+    /// 予算切れの接続のビット列。
+    priv exhausted: u8
+    priv session: Option<RouteSession>
+    priv in_flight: Option<u16>
+    /// リクエスト中の状態変化が済んだか。
+    priv disturbed: bool
+    // 以下は仕様側の記録。
+    priv tried: u8
+    priv attempts: u8
+    priv streaming: bool
+    priv rejected: bool
+    priv refreshed: bool
+    priv broken: Option<RouteBreach>
+}
+
+@derive(Copy, Eq)
+priv enum RouteFault {
+    None
+    /// 使える接続だけを見て主経路を決める。
+    PolicyFromAvailable
+    /// 失敗のたびに、使える接続から主経路を決め直す。
+    PolicyPerRetry
+    RetryAfterStream
+    RetryClientError
+    ForgetAttempts
+    DropMultiplier
+    SkipRefresh
+    IgnoreCooldown
+}
+
+priv struct RouteModel { priv scenarios: Vec<Scenario>, priv fault: RouteFault }
+
+impl verify.Named<RouteAct> for RouteModel { fn action_name(_m: Self, a: RouteAct) -> str { "$a" } }
+
+priv fn bit(set: u8, i: u64) -> bool { set / (1u8 << i.to_u8()) % 2 == 1 }
+
+priv fn with_bit(set: u8, i: u64) -> u8 { if bit(set, i) { set } else { set + (1u8 << i.to_u8()) } }
+
+priv fn is_up(w: RouteWorld, i: u64) -> bool {
+    !bit(w.exhausted, i) && w.cooldowns[i].availability(NOW) is .Available | .HalfOpen
+}
+
+/// 仕様上、いま選んでよい接続か。
+priv fn may_use(w: RouteWorld, usable: u8, i: u64) -> bool {
+    i < w.cooldowns.len() && bit(usable, i) && !bit(w.tried, i) && is_up(w, i)
+}
+
+/// 予算切れは、本体の上限判定を通すために実際の使用量で表す。
+priv fn runtime_of(w: RouteWorld, ignore_cooldown: bool) -> Vec<AccountRuntime> {
+    let out: Vec<AccountRuntime> = []
+    for i in 0..w.cooldowns.len() {
+        let usage = if bit(w.exhausted, i) { AccountUsage.restored(100, 0, NOW) } else { AccountUsage {} }
+        out.push(AccountRuntime { cooldown: if ignore_cooldown { CooldownState {} } else { w.cooldowns[i] }, usage })
+    }
+    out
+}
+
+/// 使えない接続を無効化した表から主経路を決める、誤った実装。
+priv fn begin_from_available(t: RoutingTable, w: RouteWorld) -> RouteSession {
+    let filtered = RoutingTable { connections: t.connections.clone() }
+    for i in 0..w.cooldowns.len() { if !is_up(w, i) || bit(w.tried, i) { filtered.connections[i].state = .Disabled } }
+    filtered.begin(MODEL)
+}
+
+priv fn RouteModel.dispatch(m: RouteModel, mut w: RouteWorld) {
+    let sc = m.scenarios[w.scenario.to_u64()]
+    let .Some(s) = w.session else { return }
+    let runtime = runtime_of(w, m.fault is .IgnoreCooldown)
+    let req = RouteRequest { sticky: sc.sticky, max_output_tokens: 1, ..ask(sc.mode) }
+    let result = try sc.table.next_dispatch(runtime, mut s, req, NOW)
+    w.session = .Some(s)
+    let open = false
+    for i in 0..w.cooldowns.len() { if may_use(w, sc.usable, i) { open = true } }
+    let d = match result {
+        .Ok(d) => d
+        .Err(stop) => {
+            let right = match stop {
+                .NotRetryable => w.streaming || w.rejected
+                .AttemptsExhausted => w.attempts == 4
+                .NoneEligible => !open
+                .NoRoute => false
+            }
+            if !right { w.broken = .Some(if open { .MissedRoute } else { .WrongStop }) }
+            // 停止した後は何も起こらない。
+            w.session = .None
+            return
+        }
+    }
+    let i = d.connection.to_u64()
+    w.broken = if !bit(sc.usable, i) { .Some(.PaidLeak) }
+        else if w.streaming { .Some(.RetriedAfterStream) }
+        else if w.rejected { .Some(.RetriedClientError) }
+        else if bit(w.tried, i) { .Some(.Repeated) }
+        else if w.attempts >= 4 { .Some(.TooManyAttempts) }
+        else if !is_up(w, i) { .Some(.UsedUnavailable) }
+        else { misordered(w, sc, i) }
+    w.tried = with_bit(w.tried, i)
+    w.attempts += 1
+    w.refreshed = false
+    w.in_flight = .Some(d.connection)
+}
+
+/// Sticky が使えるなら Sticky、`order` ならそれ以外で最も優先度の高い接続でなければならない。
+priv fn misordered(w: RouteWorld, sc: Scenario, i: u64) -> Option<RouteBreach> {
+    if sc.sticky is .Some(k) && may_use(w, sc.usable, k.to_u64()) {
+        return if i == k.to_u64() { .None } else { .Some(.StickyIgnored) }
+    }
+    if !(sc.mode is .Order) { return .None }
+    for j in 0..i { if may_use(w, sc.usable, j) { return .Some(.PriorityInverted) } }
+    .None
+}
+
+priv fn RouteModel.fail_in_flight(m: RouteModel, mut w: RouteWorld, f: Failure) {
+    let sc = m.scenarios[w.scenario.to_u64()]
+    let .Some(s) = w.session else { return }
+    let .Some(at) = w.in_flight else { return }
+    let i = at.to_u64()
+    let auth = sc.table.connections[i].auth
+    if m.fault is .SkipRefresh { s.refreshed = true }
+    let before = w.cooldowns[i]
+    let next = s.record_failure(auth, mut w.cooldowns[i], CooldownPolicy {}, f, NOW)
+    let may_refresh = f is .Unauthorized && auth is .OAuth && !w.refreshed && !w.streaming
+    if may_refresh != (next is .RefreshAuth) || may_refresh && w.cooldowns[i] != before { w.broken = .Some(.CooledTooEarly) }
+    if next is .RefreshAuth {
+        w.refreshed = true
+        w.session = .Some(s)
+        return
+    }
+    w.in_flight = .None
+    if f is .BadRequest { w.rejected = true }
+    if m.fault is .RetryAfterStream && w.streaming || m.fault is .RetryClientError && w.rejected { s.phase = .Selecting }
+    if m.fault is .ForgetAttempts { s.tried_len = 0 }
+    if m.fault is .PolicyPerRetry {
+        let again = begin_from_available(sc.table, w)
+        s = RouteSession { primary: again.primary, flat_primary: again.flat_primary, policy: again.policy, ..s }
+    }
+    w.session = .Some(s)
+}
+
+impl verify.Model<RouteWorld, RouteAct> for RouteModel {
+    fn init(m: Self, mut out: Vec<RouteWorld>) {
+        for i in 0..m.scenarios.len() {
+            out.push(RouteWorld {
+                scenario: i.to_u8(), cooldowns: Vec.filled<CooldownState>(m.scenarios[i].table.len(), CooldownState {}), exhausted: 0
+                session: .None, in_flight: .None, disturbed: false
+                tried: 0, attempts: 0, streaming: false, rejected: false, refreshed: false, broken: .None
+            })
+        }
+    }
+
+    fn actions(m: Self, w: RouteWorld, mut out: Vec<RouteAct>) {
+        let started = w.session.is_some()
+        // `Dispatch` が停止した後の終端。
+        if !started && w.attempts > 0 { return }
+        // 接続の多い構成では、開始前の組み合わせだけを調べる。
+        if !w.disturbed && !(started && w.cooldowns.len() > 4) {
+            for i in 0..w.cooldowns.len().to_u8() {
+                out.push(.Cool(i))
+                out.push(.Exhaust(i))
+                if started { out.push(.Recover(i)) }
+            }
+        }
+        if !started {
+            out.push(.Begin)
+        } else if w.in_flight.is_some() {
+            for a in [RouteAct.RateLimit, .ServerError, .Unauthorized, .ClientError] { out.push(a) }
+            if !w.streaming { out.push(.StreamStart) }
+        } else {
+            out.push(.Dispatch)
+        }
+    }
+
+    fn step(m: Self, w: RouteWorld, a: RouteAct) -> Option<RouteWorld> {
+        if w.broken.is_some() { return .None }
+        let next = w.clone()
+        let sc = m.scenarios[w.scenario.to_u64()]
+        match a {
+            .Cool(i) => {
+                if !(w.cooldowns[i.to_u64()].availability(NOW) is .Available) { return .None }
+                next.cooldowns[i.to_u64()] = cooling()
+                next.disturbed = w.session.is_some()
+            }
+            .Recover(i) => {
+                if !(w.cooldowns[i.to_u64()].availability(NOW) is .Cooling(_)) { return .None }
+                next.cooldowns[i.to_u64()] = CooldownState { until_ms: NOW }
+                next.disturbed = true
+            }
+            .Exhaust(i) => {
+                if bit(w.exhausted, i.to_u64()) { return .None }
+                next.exhausted = with_bit(w.exhausted, i.to_u64())
+                next.disturbed = w.session.is_some()
+            }
+            .Begin => {
+                let s = if m.fault is .PolicyFromAvailable { begin_from_available(sc.table, w) } else { sc.table.begin(MODEL) }
+                if m.fault is .DropMultiplier && s.policy is .Allowed(.Some(b)) {
+                    s.policy = .Allowed(.Some(PaidBaseline { max_multiplier_permille: std.u32.MAX, ..b }))
+                }
+                next.session = .Some(s)
+            }
+            .Dispatch => m.dispatch(mut next)
+            .RateLimit => m.fail_in_flight(mut next, .RateLimited(.None))
+            .ServerError => m.fail_in_flight(mut next, .Transient)
+            .Unauthorized => m.fail_in_flight(mut next, .Unauthorized)
+            .ClientError => m.fail_in_flight(mut next, .BadRequest)
+            .StreamStart => {
+                let .Some(s) = w.session else { return .None }
+                s.stream_started()
+                next.session = .Some(s)
+                next.streaming = true
+            }
+        }
+        .Some(next)
+    }
+
+    fn check(_m: Self, w: RouteWorld, mut broken: Vec<verify.FailureId>) {
+        if w.broken is .Some(b) { broken.push(verify.FailureId.invariant("routing", .Custom("$b"))) }
+    }
+}
+
+/// すべての接続に予算を付け、`exhausted` で使い切れるようにする。
+priv fn with_budgets(move scenarios: Vec<Scenario>) -> Vec<Scenario> {
+    for sc in mut scenarios { for c in mut sc.table.connections { c.limits = budget_of(.Some(100), .None) } }
+    scenarios
+}
+
+priv fn explore_routes(move list: Vec<Scenario>, fault: RouteFault) -> verify.Proof<RouteAct> {
+    verify.spec<RouteModel, RouteWorld, RouteAct>(RouteModel { scenarios: with_budgets(move list), fault }).try_explore(.{ name: "routing" }).verdict
+}
+
+@timeout(ms: 600_000)
+test "flat-rate protection and fallback are Proved" {
+    let verdict = explore_routes(scenarios()?, .None)
+    verdict.assert_proved()
+    assert verdict is .Proved { stats: .Graph { states, edges, .. } } && states == 94993 && edges == 148436
+}
+
+@timeout(ms: 600_000)
+test "the attempt limit is Proved with six connections" {
+    let verdict = explore_routes(long_scenarios()?, .None)
+    verdict.assert_proved()
+    assert verdict is .Proved { stats: .Graph { states, edges, .. } } && states == 235376 && edges == 256828
+}
+
+@timeout(ms: 600_000)
+test "every removed routing guard is caught" {
+    let cases: Vec<(str, RouteFault, RouteBreach)> = [
+        ("policy_from_available", .PolicyFromAvailable, .PaidLeak),
+        ("policy_per_retry", .PolicyPerRetry, .PaidLeak),
+        ("retry_after_stream", .RetryAfterStream, .RetriedAfterStream),
+        ("retry_client_error", .RetryClientError, .RetriedClientError),
+        ("forget_attempts", .ForgetAttempts, .Repeated),
+        ("drop_multiplier", .DropMultiplier, .PaidLeak),
+        ("skip_refresh", .SkipRefresh, .CooledTooEarly),
+        ("ignore_cooldown", .IgnoreCooldown, .UsedUnavailable),
+    ]
+    for c in cases {
+        let (name, fault, breach) = c
+        verify.breaks(name, explore_routes(scenarios()?, fault), op: .Some("routing"), kind: .Some(.Custom("$breach"))).assert_caught()
+    }
+}
+
+// ---- PBT ----
+
+priv fn draw_connection(mut t: std.Tape, i: u64) -> Connection {
+    let c = conn(t.uint_span(0, 3).to_u32(), match t.pick(4) { 0 => .Subscription, 1 => .Credits, 2 => .Free, _ => .Paid })
+    c.id = "k$i"
+    c.state = match t.pick(6) { 0 => .Paused, 1 => .Disabled, _ => .Active }
+    c.allow_paid_fallback = t.bool()
+    c.max_cost_multiplier_permille = t.uint_span(0, 3).to_u32() * 1000
+    if t.pick(5) == 0 { c.mapping = ModelMapping { rules: [] } }
+    if t.bool() { c.pricing = .Some(ModelPricing { base: flat_rates(t.uint_span(1, 4) * 1_000_000) }) }
+    if t.bool() { c.limits = budget_of(.Some(t.uint_span(0, 40)), .None) }
+    c
+}
+
+priv fn draw_quota(mut t: std.Tape) -> Option<QuotaWindow> {
+    if t.bool() { return .None }
+    .Some(QuotaWindow { used_permille: t.uint_span(0, 4).to_u16() * 250, resets_at_ms: NOW + t.uint_span(0, 5) })
+}
+
+priv fn draw_runtime(mut t: std.Tape) -> AccountRuntime {
+    AccountRuntime {
+        cooldown: match t.pick(4) { 0 => cooling(), 1 => CooldownState { until_ms: NOW }, _ => CooldownState {} }
+        usage: AccountUsage.restored(t.uint_span(0, 40), 0, NOW)
+        short_quota: draw_quota(mut t)
+        weekly_quota: draw_quota(mut t)
+    }
+}
+
+/// 選択モードごとの並びの基準。小さいほど先。仕様から直接書く。
+priv fn sort_key(t: RoutingTable, r: AccountRuntime, mode: SelectionMode, i: u64, flat: bool) -> (u64, u64) {
+    let c = t.connections[i]
+    let last: u64 = if flat && c.billing is .Paid { 1 } else { 0 }
+    let reset = std.u64.MAX
+    let used: u64 = 0
+    for q in [r.short_quota, r.weekly_quota] {
+        if q is .Some(w) && w.resets_at_ms > NOW {
+            reset = std.num.min(reset, w.resets_at_ms)
+            used = std.num.max(used, w.used_permille.to_u64())
+        }
+    }
+    if c.limits.budget.daily_micros is .Some(max) && max > 0 { used = std.num.max(used, std.num.min(r.usage.day.spent * 1000 / max, 1000)) }
+    match mode { .Order => (0, 0), .Smart => (last, reset), .LeastUsed => (last, used) }
+}
+
+priv fn precedes(a: (u64, u64), b: (u64, u64)) -> bool { a.0 < b.0 || a.0 == b.0 && a.1 <= b.1 }
+
+/// ランダムな構成と稼働状態で、経路の一覧が仕様を満たすか。
+priv fn routes_are_sound(mut t: std.Tape) -> bool {
+    let list: Vec<Connection> = []
+    for i in 0..t.uint_span(1, 7) { list.push(draw_connection(mut t, i)) }
+    let .Ok(table) = try RoutingTable.new(move list) else { return false }
+    let runtime: Vec<AccountRuntime> = []
+    for _ in 0..table.len() { runtime.push(draw_runtime(mut t)) }
+    let mode: SelectionMode = match t.pick(3) { 0 => .Order, 1 => .Smart, _ => .LeastUsed }
+    let sticky: Option<u16> = if t.bool() { .Some(t.pick(8).to_u16()) } else { .None }
+    let req = RouteRequest { mode, sticky, max_output_tokens: t.uint_span(0, 5), ..ask(mode) }
+    let e = table.explain_route(runtime, req, NOW)
+
+    // 主経路は、設定だけから決まる。
+    let head: Option<u64> = .None
+    for i in 0..table.len() {
+        let c = table.connections[i]
+        if head.is_none() && !(c.state is .Disabled) && !c.mapping.rules.is_empty() { head = .Some(i) }
+    }
+    let .Some(h) = head else { return e.routes.is_empty() && e.primary.is_none() && e.excluded.len() == table.len() }
+    let primary = table.connections[h]
+    let flat = !(primary.billing is .Paid)
+    if e.primary != .Some(primary.id.clone()) { return false }
+
+    // すべての接続が、経路か除外のどちらか一方に 1 回だけ現れる。
+    if e.routes.len() + e.excluded.len() != table.len() || e.routes.len() > MAX_ATTEMPTS { return false }
+    let seen: Set<str> = Set.new()
+    for r in e.routes { if !seen.insert(r.connection.clone()) { return false } }
+    for x in e.excluded { if !seen.insert(x.connection.clone()) { return false } }
+
+    let previous: Option<(u64, u64)> = .None
+    let previous_index: u64 = 0
+    for r in e.routes {
+        let .Some(at) = table.index_of(r.connection) else { return false }
+        let i = at.to_u64()
+        let c = table.connections[i]
+        if r.billing is .Paid && flat && !primary.allow_paid_fallback { return false }
+        if !(c.state is .Active) || runtime[i].cooldown.availability(NOW) is .Cooling(_) { return false }
+        if r.reason is .Sticky {
+            if sticky != .Some(at) || previous.is_some() { return false }
+            continue
+        }
+        let key = sort_key(table, runtime[i], mode, i, flat)
+        if previous is .Some(p) {
+            if !precedes(p, key) || precedes(key, p) && i < previous_index { return false }
+        }
+        previous = .Some(key)
+        previous_index = i
+    }
+    // 除外理由が試行上限なら、実際に 4 件試している。
+    for x in e.excluded { if x.reason is .AttemptLimit && e.routes.len() != MAX_ATTEMPTS { return false } }
+    true
+}
+
+test "routes respect the primary, the mode and the priority (fuzz)" (seed: u64, mut t: std.Tape) { assert routes_are_sound(mut t) }
+
+test "routes respect the primary, the mode and the priority (200 trials)" {
+    verify.property(seed: 51, trials: 200) { mut t => routes_are_sound(mut t) }
+}
+
+/// 稼働状態と Sticky は、課金許可にも、従量課金を使えるかにも影響しない。
+priv fn policy_ignores_health(mut t: std.Tape) -> bool {
+    let list: Vec<Connection> = []
+    for i in 0..t.uint_span(1, 5) { list.push(draw_connection(mut t, i)) }
+    let .Ok(table) = try RoutingTable.new(move list) else { return false }
+    let denied = table.explain_route(healthy(table.len()), ask(.Order), NOW)
+    let runtime: Vec<AccountRuntime> = []
+    for _ in 0..table.len() { runtime.push(draw_runtime(mut t)) }
+    let other = table.explain_route(runtime, RouteRequest { sticky: .Some(t.pick(5).to_u16()), ..ask(.Smart) }, NOW)
+    if denied.policy != other.policy || denied.primary != other.primary { return false }
+    for x in denied.excluded {
+        if x.reason is .PaidFallbackDenied | .CostMultiplier && !other.excluded.contains(x) { return false }
+    }
+    true
+}
+
+test "health and stickiness never change the paid policy (fuzz)" (seed: u64, mut t: std.Tape) { assert policy_ignores_health(mut t) }
+
+test "health and stickiness never change the paid policy (200 trials)" {
+    verify.property(seed: 52, trials: 200) { mut t => policy_ignores_health(mut t) }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn route_once(t: RoutingTable, runtime: [AccountRuntime], req: RouteRequest) -> u16 {
+    let s = t.begin(req.model)
+    let .Ok(d) = try t.next_dispatch(runtime, mut s, req, NOW) else { return std.u16.MAX }
+    d.connection
+}
+
+test "routing and the paid decision allocate nothing" {
+    let t = RoutingTable.new([conn(0, .Subscription), conn(1, .Paid), conn(2, .Credits)])?
+    let runtime = healthy(3)
+    runtime[0].cooldown = cooling()
+    for mode in [SelectionMode.Order, .Smart, .LeastUsed] {
+        let req = RouteRequest { sticky: .Some(1), input_tokens: 1000, max_output_tokens: 1000, ..ask(mode) }
+        assert route_once(t, runtime, req) == 2
+    }
+}

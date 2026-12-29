@@ -1,0 +1,367 @@
+/// クールダウン状態機械のテスト。
+///
+/// 有限モデルは本体の `CooldownState.record_failure` / `record_success` / `availability` を直接呼び、
+/// 相対時間だけで書いた独立の仕様（`CoolSpec`）と各遷移の後で比べる。
+///
+/// 検査範囲:
+/// - 時刻 1..=24（1 目盛り 1 ミリ秒）と、その間のすべての事象の順序。同じ時刻の事象の数に上限はない。
+/// - `allowed_fails` 3、窓 4、停止 2（連続時は 4 まで延長）、429 の既定 2、クォータと認証の既定 3。
+/// - 解除時刻は、なし・過去・現在・1 後・5 後。
+/// - 4204 状態、62682 遷移。
+///
+/// 対象外: 時計の逆行、`u64` 上限付近の時刻、32 日を超える解除時刻、既定値そのもの（いずれも下の単体テストと PBT で扱う）、
+/// 並行実行（呼び出し側のロックで直列化する前提）。
+namespace vamp.core
+
+priv const SEC: u64 = 1000
+
+priv fn failed(times: Vec<u64>) -> CooldownState {
+    let s = CooldownState {}
+    for at in times { s.record_failure(CooldownPolicy {}, .Transient, at) }
+    s
+}
+
+test "429 and 402 stop at once until the reported reset" {
+    for f in [Failure.RateLimited(.Some(90 * SEC)), Failure.QuotaExhausted(.Some(90 * SEC))] {
+        let s = CooldownState {}
+        s.record_failure(CooldownPolicy {}, f, 10 * SEC)
+        assert s.availability(10 * SEC) == .Cooling(90 * SEC)
+        assert s.availability(90 * SEC - 1) == .Cooling(90 * SEC)
+        assert s.availability(90 * SEC) == .HalfOpen
+    }
+}
+
+test "a missing or stale reset falls back to 60 s and 3600 s" {
+    for reset in [Option<u64>.None, .Some(0), .Some(10 * SEC)] {
+        let s = CooldownState {}
+        s.record_failure(CooldownPolicy {}, .RateLimited(reset), 10 * SEC)
+        assert s.availability(10 * SEC) == .Cooling(70 * SEC)
+        let q = CooldownState {}
+        q.record_failure(CooldownPolicy {}, .QuotaExhausted(reset), 10 * SEC)
+        assert q.availability(10 * SEC) == .Cooling(3610 * SEC)
+    }
+}
+
+test "an absurd reset is capped" {
+    let s = CooldownState {}
+    s.record_failure(CooldownPolicy {}, .RateLimited(.Some(std.u64.MAX)), 5)
+    assert s.availability(5) == .Cooling(5 + MAX_RESET_HORIZON_MS)
+}
+
+test "transient failures stop on the third within a sliding 60 s window" {
+    assert failed([0, 1]).availability(1) == .Available
+    assert failed([0, 1, 2]).availability(2) == .Cooling(60 * SEC + 2)
+    assert failed([0, 30 * SEC, 60 * SEC]).availability(60 * SEC) == .Available
+    assert failed([1, 30 * SEC, 60 * SEC]).availability(60 * SEC) == .Cooling(120 * SEC)
+}
+
+test "repeated cooldowns double up to the cap and reset on success" {
+    let s = failed([0, 0, 0])
+    let now: u64 = 0
+    for pause in [60u64, 120, 240, 480, 960, 1920, 3600, 3600] {
+        assert s.availability(now) == .Cooling(now + pause * SEC)
+        now += pause * SEC
+        assert s.availability(now) == .HalfOpen
+        s.record_failure(CooldownPolicy {}, .Transient, now)
+    }
+    now += 3600 * SEC
+    s.record_success(now)
+    assert s == CooldownState {}
+}
+
+test "auth errors stop at once and stay marked until a success" {
+    let s = CooldownState {}
+    s.record_failure(CooldownPolicy {}, .Unauthorized, 0)
+    assert s.availability(0) == .AuthError(3600 * SEC) && s.has_auth_error()
+    s.record_success(1)
+    assert s.has_auth_error()
+    assert s.availability(3600 * SEC) == .HalfOpen && s.has_auth_error()
+    s.record_success(3600 * SEC)
+    assert s == CooldownState {}
+}
+
+test "zero durations still stop and never trap" {
+    let p = CooldownPolicy { allowed_fails: AllowedFails(1), window_ms: 0, cooldown_ms: 0, max_cooldown_ms: 0, rate_limit_ms: 0, quota_ms: 0 }
+    for f in [Failure.Transient, .Unauthorized, .RateLimited(.None), .QuotaExhausted(.None)] {
+        let s = CooldownState {}
+        s.record_failure(p, f, 7)
+        assert !(s.availability(7) is .Available | .HalfOpen) && s.availability(8) == .HalfOpen
+    }
+}
+
+test "statuses are classified" {
+    assert classify_status(200, false, .None) == .None
+    assert classify_status(429, false, .Some(9)) == .Some(.RateLimited(.Some(9)))
+    assert classify_status(429, true, .None) == .Some(.QuotaExhausted(.None))
+    assert classify_status(402, false, .None) == .Some(.QuotaExhausted(.None))
+    for status in [401u16, 403] { assert classify_status(status, false, .None) == .Some(.Unauthorized) }
+    for status in [408u16, 500, 502, 503, 504, 529] { assert classify_status(status, false, .None) == .Some(.Transient) }
+    for status in [0u16, 302, 400, 404, 413, 422] { assert classify_status(status, false, .None) == .Some(.BadRequest) }
+}
+
+// ---- 有限モデル ----
+
+priv const COOL_HORIZON: u64 = 24
+priv const COOL_WINDOW: u64 = 4
+priv const COOL_ALLOWED: u8 = 3
+
+priv fn cool_policy() -> CooldownPolicy {
+    CooldownPolicy {
+        allowed_fails: AllowedFails(3)
+        window_ms: COOL_WINDOW
+        cooldown_ms: 2
+        max_cooldown_ms: 4
+        rate_limit_ms: 2
+        quota_ms: 3
+    }
+}
+
+/// 仕様。時刻を持たず、「何目盛り前に何回失敗したか」と「あと何目盛り止まるか」だけを数える。
+@derive(Copy, Eq, Hash, Show)
+priv struct CoolSpec {
+    priv recent: [u8; 4] = [0, 0, 0, 0]
+    priv left: u8 = 0
+    priv stopped: bool = false
+    /// 連続停止の段数。停止時間が上限に達した後は区別しない。
+    priv level: u8 = 0
+    priv auth: bool = false
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct CoolWorld { priv now: u64, priv real: CooldownState, priv spec: CoolSpec, priv broken: Option<CoolBreach> }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum CoolBreach { NotImmediate, WindowCount, WrongDuration, BadRequestChangedState, AuthMark, Recovery, Normalization }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum CoolReset { Missing, Past, Now, Soon, Late }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum CoolAct { Tick, Success, Transient, RateLimited { reset: CoolReset }, Quota { reset: CoolReset }, Unauthorized, BadRequest }
+
+/// 本体の呼び出し方からガードを 1 つ外した変異体。
+@derive(Copy, Eq)
+priv enum CoolFault { None, CountRateLimit, FirstFailureTrips, EndlessWindow, IgnoreReset, StopOnBadRequest, DropAuthMark, KeepAfterSuccess, NeverRecover }
+
+@derive(Copy)
+priv struct CoolModel { priv fault: CoolFault }
+
+impl verify.Named<CoolAct> for CoolModel { fn action_name(_m: Self, a: CoolAct) -> str { "$a" } }
+
+priv fn reset_time(r: CoolReset, now: u64) -> Option<u64> {
+    match r { .Missing => .None, .Past => .Some(now - 1), .Now => .Some(now), .Soon => .Some(now + 1), .Late => .Some(now + 5) }
+}
+
+priv fn reset_ticks(r: CoolReset, fallback: u8) -> u8 {
+    match r { .Missing | .Past | .Now => fallback, .Soon => 1, .Late => 5 }
+}
+
+priv fn CoolSpec.halt(mut g: CoolSpec, ticks: u8) {
+    g.left = std.num.max(g.left, ticks)
+    g.stopped = true
+    g.recent = [0, 0, 0, 0]
+}
+
+priv fn CoolSpec.trip_next(mut g: CoolSpec) {
+    g.halt(if g.level == 0 { 2 } else { 4 })
+    g.level = std.num.min(g.level + 1, 1)
+}
+
+priv fn CoolSpec.apply(mut g: CoolSpec, a: CoolAct) {
+    match a {
+        .Tick => {
+            g.recent = [0, g.recent[0], g.recent[1], g.recent[2]]
+            if g.left > 0 { g.left -= 1 }
+        }
+        .Success => if g.stopped && g.left == 0 { g = CoolSpec {} }
+        .Transient => {
+            if g.left > 0 { return }
+            if g.stopped {
+                g.trip_next()
+                return
+            }
+            g.recent[0] += 1
+            if g.recent[0] + g.recent[1] + g.recent[2] + g.recent[3] >= COOL_ALLOWED { g.trip_next() }
+        }
+        .RateLimited(r) => g.halt(reset_ticks(r, 2))
+        .Quota(r) => g.halt(reset_ticks(r, 3))
+        .Unauthorized => {
+            g.halt(3)
+            g.auth = true
+        }
+        .BadRequest => {}
+    }
+}
+
+priv fn CoolSpec.expects(g: CoolSpec, now: u64) -> Availability {
+    if !g.stopped { return .Available }
+    if g.left == 0 { return .HalfOpen }
+    let until = now + g.left.to_u64()
+    if g.auth { .AuthError(until) } else { .Cooling(until) }
+}
+
+priv fn real_failure(fault: CoolFault, a: CoolAct, now: u64) -> Option<Failure> {
+    match a {
+        .Tick | .Success => .None
+        .Transient => .Some(.Transient)
+        .RateLimited(_) if fault is .CountRateLimit => .Some(.Transient)
+        .RateLimited(r) => .Some(.RateLimited(if fault is .IgnoreReset { .None } else { reset_time(r, now) }))
+        .Quota(r) => .Some(.QuotaExhausted(reset_time(r, now)))
+        .Unauthorized if fault is .DropAuthMark => .Some(.QuotaExhausted(.None))
+        .Unauthorized => .Some(.Unauthorized)
+        .BadRequest if fault is .StopOnBadRequest => .Some(.RateLimited(.None))
+        .BadRequest => .Some(.BadRequest)
+    }
+}
+
+/// 事象ごとに、破れた要件の名前を返す。
+priv fn cool_breach(a: CoolAct, before: CoolWorld, after: CoolWorld) -> Option<CoolBreach> {
+    let got = after.real.availability(after.now)
+    let want = after.spec.expects(after.now)
+    let usable = got is .Available | .HalfOpen
+    if a is .BadRequest && after.real != before.real { return .Some(.BadRequestChangedState) }
+    if a is .RateLimited(_) | .Quota(_) | .Unauthorized && usable { return .Some(.NotImmediate) }
+    if after.real.has_auth_error() != after.spec.auth { return .Some(.AuthMark) }
+    if a is .Success && want is .Available && after.real != before.real && after.real != (CooldownState {}) { return .Some(.Normalization) }
+    if got == want { return .None }
+    .Some(match a {
+        .Tick => .Recovery
+        .Success => .Normalization
+        .Transient if usable != (want is .Available | .HalfOpen) => .WindowCount
+        _ => .WrongDuration
+    })
+}
+
+impl verify.Model<CoolWorld, CoolAct> for CoolModel {
+    fn init(_m: Self, mut out: Vec<CoolWorld>) {
+        out.push(CoolWorld { now: 1, real: CooldownState {}, spec: CoolSpec {}, broken: .None })
+    }
+
+    fn actions(_m: Self, s: CoolWorld, mut out: Vec<CoolAct>) {
+        if s.now < COOL_HORIZON { out.push(.Tick) }
+        out.push(.Success)
+        out.push(.Transient)
+        for r in [CoolReset.Missing, .Past, .Now, .Soon, .Late] {
+            out.push(.RateLimited(r))
+            out.push(.Quota(r))
+        }
+        out.push(.Unauthorized)
+        out.push(.BadRequest)
+    }
+
+    fn step(m: Self, s: CoolWorld, a: CoolAct) -> Option<CoolWorld> {
+        // 違反した状態の先は調べない。
+        if s.broken.is_some() { return .None }
+        let next = s
+        next.spec.apply(a)
+        let policy = match m.fault {
+            .FirstFailureTrips => CooldownPolicy { allowed_fails: AllowedFails(1), ..cool_policy() }
+            .EndlessWindow => CooldownPolicy { window_ms: std.u64.MAX, ..cool_policy() }
+            _ => cool_policy()
+        }
+        if a is .Tick {
+            next.now += 1
+            // 解除時刻を先送りし続ける変異。
+            if m.fault is .NeverRecover && s.real.until_ms > 0 { next.real.until_ms = next.now + 1 }
+        }
+        if a is .Success && !(m.fault is .KeepAfterSuccess) { next.real.record_success(s.now) }
+        if real_failure(m.fault, a, s.now) is .Some(f) { next.real.record_failure(policy, f, s.now) }
+        next.broken = cool_breach(a, s, next)
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: CoolWorld, mut broken: Vec<verify.FailureId>) {
+        if s.broken is .Some(b) { broken.push(verify.FailureId.invariant("cooldown", .Custom("$b"))) }
+    }
+}
+
+priv fn explore_cooldown(fault: CoolFault) -> verify.Proof<CoolAct> {
+    verify.spec<CoolModel, CoolWorld, CoolAct>(CoolModel { fault }).try_explore(.{ name: "cooldown" }).verdict
+}
+
+@timeout(ms: 600_000)
+test "the cooldown machine is Proved against its specification" {
+    let verdict = explore_cooldown(.None)
+    verdict.assert_proved()
+    assert verdict is .Proved { stats: .Graph { states, edges, .. } } && states == 4204 && edges == 62682
+}
+
+@timeout(ms: 600_000)
+test "every removed cooldown guard is caught" {
+    let cases: Vec<(str, CoolFault, CoolBreach)> = [
+        ("count_429_as_transient", .CountRateLimit, .NotImmediate),
+        ("first_failure_trips", .FirstFailureTrips, .WindowCount),
+        ("endless_window", .EndlessWindow, .WindowCount),
+        ("ignore_reset", .IgnoreReset, .WrongDuration),
+        ("stop_on_bad_request", .StopOnBadRequest, .BadRequestChangedState),
+        ("drop_auth_mark", .DropAuthMark, .AuthMark),
+        ("keep_after_success", .KeepAfterSuccess, .Normalization),
+        ("never_recover", .NeverRecover, .Recovery),
+    ]
+    for c in cases {
+        let (name, fault, breach) = c
+        verify.breaks(name, explore_cooldown(fault), op: .Some("cooldown"), kind: .Some(.Custom("$breach"))).assert_caught()
+    }
+}
+
+// ---- PBT ----
+
+priv fn draw_failure(mut t: std.Tape, now: u64) -> Failure {
+    let reset: Option<u64> = match t.pick(4) {
+        0 => .None
+        1 => .Some(t.draw<u64>())
+        2 => .Some(now)
+        _ => .Some(now.saturating_add(t.uint_span(0, 100_000)))
+    }
+    match t.pick(5) { 0 => .RateLimited(reset), 1 => .QuotaExhausted(reset), 2 => .Unauthorized, 3 => .BadRequest, _ => .Transient }
+}
+
+/// 任意の設定・時刻（逆行や `u64` の上限を含む）でトラップせず、停止時間が上限に収まる。
+priv fn cooldown_is_bounded(mut t: std.Tape) -> bool {
+    let p = CooldownPolicy {
+        allowed_fails: AllowedFails(t.uint_span(1, 8).to_u8())
+        window_ms: t.draw<u64>()
+        cooldown_ms: t.draw<u64>()
+        max_cooldown_ms: t.uint_span(0, 1_000_000)
+        rate_limit_ms: t.uint_span(0, 1_000_000)
+        quota_ms: t.uint_span(0, 1_000_000)
+    }
+    let s = CooldownState {}
+    let now = if t.bool() { t.draw<u64>() } else { t.uint_span(0, 1000) }
+    for _ in 0..t.uint_span(1, 24) {
+        now = if t.pick(4) == 0 { now.saturating_sub(t.uint_span(0, 1000)) } else { now.saturating_add(t.uint_span(0, 200_000)) }
+        let before = s
+        let f = draw_failure(mut t, now)
+        s.record_failure(p, f, now)
+        if s.fail_len >= p.allowed_fails { return false }
+        // 失敗が既存の解除時刻を早めることはない。
+        if s.until_ms < before.until_ms { return false }
+        if s.until_ms != before.until_ms && s.until_ms - std.num.min(now, s.until_ms) > MAX_RESET_HORIZON_MS { return false }
+        if f is .BadRequest && s != before { return false }
+        if t.pick(3) == 0 {
+            now = std.num.max(now, s.until_ms)
+            s.record_success(now)
+            if !(s.availability(now) is .Available) { return false }
+        }
+    }
+    true
+}
+
+test "cooldowns stay bounded under any clock (fuzz)" (seed: u64, mut t: std.Tape) { assert cooldown_is_bounded(mut t) }
+
+test "cooldowns stay bounded under any clock (200 trials)" {
+    verify.property(seed: 31, trials: 200) { mut t => cooldown_is_bounded(mut t) }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn cool_once(mut s: CooldownState, f: Failure, now: u64) -> Availability {
+    s.record_failure(CooldownPolicy {}, f, now)
+    s.record_success(now)
+    s.availability(now)
+}
+
+test "cooldown updates allocate nothing" {
+    let s = CooldownState {}
+    assert cool_once(mut s, .Transient, 5) == .Available
+    assert cool_once(mut s, .RateLimited(.None), 5) == .Cooling(60_005)
+}

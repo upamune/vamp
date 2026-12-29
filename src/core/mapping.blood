@@ -1,0 +1,206 @@
+/// Amp 互換のモデルマッピング DSL。
+///
+/// 1 行 1 ルールで、最後に一致した行が勝つ。どの行にも一致しないモデルは許可しない。
+///
+/// ```text
+/// */*                                  # 全モデルを許可
+/// -anthropic/*                         # 除外
+/// moonshotai/kimi-k3 -> kimi-k3-turbo  # 完全一致の許可行だけがリマップできる
+/// ```
+///
+/// `*` は `/` を含む任意の文字列に一致する。`/` のないパターンはモデル名（最初の `/` より後）と比べる。
+/// 大文字と小文字は区別する。完全一致のパターンがカタログのモデルなら、別名や省略形も正規の ID に直してから照合する。
+namespace vamp.core
+
+/// モデル ID とパターンの最大バイト数。照合時間の上限にもなる。
+pub const MAX_MODEL_ID_LEN: u64 = 256
+
+pub const MAX_MAPPING_RULES: u64 = 1024
+
+@derive(Copy, Eq, Show)
+pub enum MappingErrorKind {
+    TooManyRules
+    EmptyPattern
+    InvalidPattern
+    /// ワイルドカード行に `->` がある。
+    RemapOnWildcard
+    /// 除外行に `->` がある。
+    RemapOnExclusion
+    InvalidUpstream
+}
+
+/// `line` は 1 始まり。
+@derive(Copy, Eq, Show)
+pub struct MappingError { pub line: u64, pub kind: MappingErrorKind }
+
+@derive(Eq, Show)
+pub enum RuleAction { Allow, Exclude, Remap { upstream: str } }
+
+@derive(Eq, Show)
+pub struct MappingRule { pub line: u64, pub pattern: str, pub action: RuleAction }
+
+@derive(Eq, Show)
+pub struct ModelMapping { priv rules: Vec<MappingRule> }
+
+/// 評価結果。`rule` は `ModelMapping.rule_line` と `ModelMapping.remap_target` に渡せる添字。
+@derive(Copy, Eq, Show)
+pub enum MappingVerdict { Unmatched, Excluded { rule: u64 }, Allowed { rule: u64 } }
+
+pub fn ModelMapping.parse(text: str) -> ModelMapping fails { MappingError } {
+    let rules: Vec<MappingRule> = []
+    let line: u64 = 0
+    for raw in text.lines() {
+        line += 1
+        let body: view str = raw[0..comment_start(raw)]
+        let rule = body.trim()
+        if rule.is_empty() { continue }
+        if rules.len() >= MAX_MAPPING_RULES { fail MappingError { line, kind: .TooManyRules } }
+        rules.push(parse_rule(rule, line)?)
+    }
+    ModelMapping { rules }
+}
+
+/// 行頭か空白の直後にある `#` の位置。なければ行末。
+///
+/// `a/b#c` を `a/b` と読み替えないよう、語中の `#` はコメントとみなさず、後段で不正な文字として拒否する。
+priv fn comment_start(line: str) -> u64 {
+    let bytes: [u8] = line
+    for i in 0..bytes.len() {
+        if bytes[i] == '#' && (i == 0 || bytes[i - 1] == ' ' || bytes[i - 1] == '\t') { return i }
+    }
+    bytes.len()
+}
+
+priv fn parse_rule(rule: str, line: u64) -> MappingRule fails { MappingError } {
+    let arrow = (try rule.find("->")).ok()
+    let left: view str = rule[0..(arrow ?? rule.len())]
+    let excluded = left.starts_with("-")
+    let pattern = if excluded { left[1..].trim() } else { left.trim() }
+    if pattern.is_empty() { fail MappingError { line, kind: .EmptyPattern } }
+    if !is_id_shaped(pattern, true) { fail MappingError { line, kind: .InvalidPattern } }
+    if catalog_canonical(pattern) is .Some(id) { pattern = id.clone() }
+    let .Some(at) = arrow else {
+        return MappingRule { line, pattern, action: if excluded { .Exclude } else { .Allow } }
+    }
+    if excluded { fail MappingError { line, kind: .RemapOnExclusion } }
+    if pattern.contains("*") { fail MappingError { line, kind: .RemapOnWildcard } }
+    let upstream = rule[at + 2..].trim()
+    if !is_model_id(upstream) { fail MappingError { line, kind: .InvalidUpstream } }
+    MappingRule { line, pattern, action: .Remap(upstream) }
+}
+
+/// 上流 URL のパスにも入るため、英数字と一部の記号だけを許し、空・`.`・`..` のセグメントを拒否する。
+pub fn is_model_id(id: str) -> bool { is_id_shaped(id, false) }
+
+priv fn is_id_shaped(id: [u8], wildcard: bool) -> bool {
+    if id.len() == 0 || id.len() > MAX_MODEL_ID_LEN || id[0] == '-' { return false }
+    let segment: u64 = 0
+    let dots_only = true
+    for c in id {
+        if c == '/' {
+            if dots_only { return false }
+            segment = 0
+            dots_only = true
+            continue
+        }
+        if !(is_id_byte(c) || wildcard && c == '*') { return false }
+        segment += 1
+        if c != '.' || segment > 2 { dots_only = false }
+    }
+    !dots_only
+}
+
+priv fn is_id_byte(c: u8) -> bool {
+    c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
+        || c == '-' || c == '_' || c == '.' || c == ':' || c == '@' || c == '+' || c == '[' || c == ']'
+}
+
+/// 最後に一致した行の判定を返す。ヒープ確保なし。`model` は `RoutingTable.resolve_model` で正規化しておく。
+///
+/// 不正な形のモデル ID はどの行にも一致しない。
+pub fn ModelMapping.evaluate(m: ModelMapping, model: str) -> MappingVerdict {
+    if !is_model_id(model) { return .Unmatched }
+    let full: [u8] = model
+    let name: [u8] = full[name_start(full)..]
+    let i = m.rules.len()
+    while i > 0 {
+        i -= 1
+        let pattern: [u8] = m.rules[i].pattern
+        let subject = if has_slash(pattern) { full } else { name }
+        if glob_match(pattern, subject) {
+            return if m.rules[i].action is .Exclude { .Excluded(i) } else { .Allowed(i) }
+        }
+    }
+    .Unmatched
+}
+
+/// 判定に使った行の行番号。
+pub fn ModelMapping.rule_line(m: ModelMapping, rule: u64) -> u64 {
+    if m.rules.get_view(rule) is .Some(r) { r.line } else { 0 }
+}
+
+/// リマップ行なら変換先。それ以外は `.None`。
+pub fn ModelMapping.remap_target(m: ModelMapping, rule: u64) -> Option<view str> {
+    let .Some(r) = m.rules.get_view(rule) else { return .None }
+    match r.action {
+        .Remap(upstream) => .Some(upstream)
+        .Allow | .Exclude => .None
+    }
+}
+
+/// プレフィックスなしの `name` を許可する完全一致行から `provider/model` を探す。
+///
+/// 行自体にプレフィックスがなければ、接続のプロバイダー名 `provider` を補う。
+pub fn ModelMapping.qualify(m: ModelMapping, name: str, provider: str) -> Option<str> {
+    for r in m.rules {
+        if r.action is .Exclude || r.pattern.contains("*") { continue }
+        if r.pattern == name { return .Some("$provider/$name") }
+        let bytes: [u8] = r.pattern
+        let tail: view str = r.pattern[name_start(bytes)..]
+        if tail == name { return .Some(r.pattern.clone()) }
+    }
+    .None
+}
+
+/// 許可している完全一致のモデルを `provider/model` 形式で `out` に加える。すでにあるものは加えない。
+priv fn push_exact_models(m: ModelMapping, provider: str, mut out: Vec<str>) {
+    for r in m.rules {
+        if r.action is .Exclude || r.pattern.contains("*") { continue }
+        let id = if r.pattern.contains("/") { r.pattern.clone() } else { "$provider/${r.pattern}" }
+        if !out.contains(id) { out.push(move id) }
+    }
+}
+
+/// 最初の `/` の次の位置。`/` がなければ 0。
+priv fn name_start(id: [u8]) -> u64 {
+    for i in 0..id.len() { if id[i] == '/' { return i + 1 } }
+    0
+}
+
+priv fn has_slash(id: [u8]) -> bool { name_start(id) > 0 }
+
+/// 後戻り先を直近の `*` だけに限るので、最悪でも両者の長さの積で終わる。
+priv fn glob_match(pattern: [u8], subject: [u8]) -> bool {
+    let p: u64 = 0
+    let s: u64 = 0
+    let star: Option<u64> = .None
+    let resume: u64 = 0
+    while s < subject.len() {
+        if p < pattern.len() && pattern[p] == '*' {
+            star = .Some(p)
+            resume = s
+            p += 1
+        } else if p < pattern.len() && pattern[p] == subject[s] {
+            p += 1
+            s += 1
+        } else if star is .Some(at) {
+            p = at + 1
+            resume += 1
+            s = resume
+        } else {
+            return false
+        }
+    }
+    while p < pattern.len() && pattern[p] == '*' { p += 1 }
+    p == pattern.len()
+}

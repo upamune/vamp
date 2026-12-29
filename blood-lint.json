@@ -1,0 +1,4 @@
+{
+  "allow": ["unwired_export"],
+  "affine": ["vamp.core.Reservation"]
+}

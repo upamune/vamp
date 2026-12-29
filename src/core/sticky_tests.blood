@@ -1,0 +1,55 @@
+/// 会話と接続の対応表のテスト。
+namespace vamp.core
+
+priv fn sticky_of(capacity: u64, ttl_ms: u64) -> StickySessions {
+    StickySessions.new(StickyOptions { capacity, ttl_ms }, std.crypto.SipKey.from_bytes([7u8; 16]))
+}
+
+test "a thread keeps its connection per model until it expires" {
+    let s = sticky_of(8, 100)
+    s.bind("t1", "a/x", "c1", 0)
+    s.bind("t1", "a/y", "c2", 0)
+    assert s.lookup("t1", "a/x", 99) is .Some(a) && a == "c1"
+    assert s.lookup("t1", "a/y", 99) is .Some(b) && b == "c2"
+    assert s.lookup("t1", "a/x", 100).is_none() && s.lookup("t2", "a/x", 0).is_none()
+    s.bind("t1", "a/x", "c3", 50)
+    assert s.lookup("t1", "a/x", 149) is .Some(c) && c == "c3"
+}
+
+test "oversized and empty thread ids are not stored" {
+    let s = sticky_of(8, 100)
+    s.bind("", "a/x", "c1", 0)
+    s.bind("x".repeat(MAX_THREAD_ID_LEN + 1), "a/x", "c1", 0)
+    s.bind("t", "not valid", "c1", 0)
+    assert s.len() == 0
+    let none = sticky_of(0, 100)
+    none.bind("t", "a/x", "c1", 0)
+    assert none.len() == 0
+}
+
+/// 件数は上限を超えず、直前に固定した会話は必ず引ける。期限切れがなければ、消えるのは最も古い会話。
+priv fn sticky_is_bounded(mut t: std.Tape) -> bool {
+    let cap = t.uint_span(1, 4)
+    let s = sticky_of(cap, std.u64.MAX)
+    let recent: Vec<u64> = []
+    for now in 0..t.uint_span(1, 20) {
+        let id = t.pick(8)
+        s.bind("t$id", "a/x", "c$id", now)
+        recent.retain { x => x != id }
+        recent.push(id)
+        if s.len() > cap || s.len() != std.num.min(recent.len(), cap) { return false }
+        for k in 0..recent.len() {
+            let alive = recent.len() - k <= cap
+            let id_k = recent[k]
+            let found = s.lookup("t$id_k", "a/x", now)
+            if found.is_some() != alive || found is .Some(c) && c != "c$id_k" { return false }
+        }
+    }
+    true
+}
+
+test "the table stays bounded and evicts the oldest (fuzz)" (seed: u64, mut t: std.Tape) { assert sticky_is_bounded(mut t) }
+
+test "the table stays bounded and evicts the oldest (200 trials)" {
+    verify.property(seed: 61, trials: 200) { mut t => sticky_is_bounded(mut t) }
+}

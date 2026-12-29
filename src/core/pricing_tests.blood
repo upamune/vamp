@@ -1,0 +1,177 @@
+/// 単価カタログと費用計算のテスト。
+namespace vamp.core
+
+priv fn price_of(id: str) -> ModelPricing { catalog_pricing("", id) ?? ModelPricing { base: flat_rates(0) } }
+
+priv fn flat_rates(n: u64) -> Rates { Rates { input: n, output: n, cache_read: n, cache_write: n, cache_write_long: n } }
+
+test "catalog names and aliases are well formed and unique" {
+    let seen: Set<str> = Set.new()
+    for i in 0..CATALOG.len() {
+        assert is_model_id(CATALOG[i].model) && is_model_id(CATALOG[i].provider)
+        assert seen.insert(CATALOG[i].model.clone())
+        if !CATALOG[i].alias.is_empty() { assert is_model_id(CATALOG[i].alias) && seen.insert(CATALOG[i].alias.clone()) }
+        let r = CATALOG[i].pricing.base
+        assert r.input > 0 && r.output > r.input && r.cache_read <= r.input && r.cache_write >= r.input
+    }
+}
+
+test "names and aliases become canonical ids" {
+    assert catalog_canonical("claude-opus-4-6") == .Some("anthropic/claude-opus-4-6")
+    assert catalog_canonical("claude-haiku-4-5-20251001") == .Some("anthropic/claude-haiku-4-5")
+    assert catalog_canonical("anthropic/claude-haiku-4-5-20251001") == .Some("anthropic/claude-haiku-4-5")
+    assert catalog_canonical("openai/claude-opus-4-6") == .None
+    assert catalog_canonical("unknown") == .None && catalog_canonical("") == .None && catalog_canonical("anthropic/") == .None
+}
+
+test "costs match the published price lists" {
+    // $4 入力、$20 出力、$0.20 読み、$5 / $8 書き。
+    let opus = price_of("anthropic/claude-opus-5-6")
+    assert opus.cost_micros(TokenUsage { input: 1_000_000, output: 1_000_000 })? == 24_000_000
+    assert opus.cost_micros(TokenUsage { cache_read: 1_000_000, cache_write: 1_000_000, cache_write_long: 1_000_000 })? == 13_200_000
+    // 272,000 トークン超は入力 $16、出力 $60。キャッシュ読みも入力長に数える。
+    let astra = price_of("openai/gpt-6.3-astra")
+    assert astra.cost_micros(TokenUsage { input: 272_000, output: 1000 })? == 2_216_000
+    assert astra.cost_micros(TokenUsage { input: 272_001, output: 1000 })? == 4_412_016
+    assert astra.cost_micros(TokenUsage { input: 1, cache_read: 272_000 })? == 217_616
+    let haiku = price_of("claude-haiku-5-5")
+    assert haiku.cost_micros(TokenUsage { input: 100_000 })? == 10_000
+    assert haiku.cost_micros(TokenUsage { input: 200_000 })? == 100_000
+}
+
+test "fractions round up and overflow is reported" {
+    let p = price_of("claude-haiku-5-5")
+    assert p.cost_micros(TokenUsage {})? == 0
+    assert p.cost_micros(TokenUsage { input: 1 })? == 1
+    assert p.cost_micros(TokenUsage { input: 11 })? == 2
+    assert (try p.cost_micros(TokenUsage { input: std.u64.MAX })) is .Err(_)
+    assert (try p.cost_micros(TokenUsage { input: std.u64.MAX, cache_read: 1 })) is .Err(_)
+    assert (try p.max_cost_micros(1, std.u64.MAX)) is .Err(_)
+}
+
+/// 長文単価の方が安い設定では、見積もりより短い入力が高い通常単価になる。
+test "the estimate covers a shorter prompt in a dearer tier" {
+    let p = ModelPricing { base: flat_rates(3_000_000), long: .Some(LongContext { over_tokens: 10, rates: flat_rates(1_000_000) }) }
+    assert p.cost_micros(TokenUsage { input: 10, output: 5 })? == 45
+    assert p.max_cost_micros(11, 5)? == 48
+    let input_only = ModelPricing { base: Rates { output: 0, ..flat_rates(3_000_000) }, ..p }
+    assert input_only.max_cost_micros(11, 0)? == 33
+}
+
+test "the multiplier compares exactly at its boundary" {
+    let base = ModelPricing { base: flat_rates(1000) }
+    assert within_cost_multiplier(base, ModelPricing { base: flat_rates(1500) }, 1500)
+    assert !within_cost_multiplier(base, ModelPricing { base: flat_rates(1501) }, 1500)
+    assert !within_cost_multiplier(base, ModelPricing { base: Rates { cache_write_long: 1501, ..flat_rates(1) } }, 1500)
+    // 64 ビットの積では溢れる単価でも正しく比べる。
+    let huge = ModelPricing { base: flat_rates(std.u64.MAX) }
+    assert within_cost_multiplier(huge, huge, 1000) && !within_cost_multiplier(huge, huge, 999)
+    assert !within_cost_multiplier(ModelPricing { base: flat_rates(0) }, base, std.u32.MAX)
+}
+
+test "the multiplier covers every pair of context tiers" {
+    let flat = ModelPricing { base: flat_rates(100) }
+    let steps = ModelPricing { base: flat_rates(100), long: .Some(LongContext { over_tokens: 10, rates: flat_rates(200) }) }
+    let later = ModelPricing { base: flat_rates(100), long: .Some(LongContext { over_tokens: 20, rates: flat_rates(200) }) }
+    assert !within_cost_multiplier(flat, steps, 1000) && within_cost_multiplier(flat, steps, 2000)
+    assert within_cost_multiplier(steps, flat, 1000)
+    // 11..=20 トークンでは `steps` だけが長文単価になる。
+    assert !within_cost_multiplier(later, steps, 1000) && within_cost_multiplier(steps, later, 1000)
+}
+
+/// 境界の近くを通るように、単価・しきい値・トークン数を小さく取る。
+priv fn draw_rates(mut t: std.Tape) -> Rates {
+    Rates {
+        input: t.uint_span(0, 6) * 1_000_000
+        output: t.uint_span(0, 6) * 1_000_000
+        cache_read: t.uint_span(0, 6) * 1_000_000
+        cache_write: t.uint_span(0, 6) * 1_000_000
+        cache_write_long: t.uint_span(0, 6) * 1_000_000
+    }
+}
+
+priv fn draw_pricing(mut t: std.Tape) -> ModelPricing {
+    let base = draw_rates(mut t)
+    if t.bool() { return ModelPricing { base } }
+    ModelPricing { base, long: .Some(LongContext { over_tokens: t.uint_span(0, 8), rates: draw_rates(mut t) }) }
+}
+
+priv fn draw_usage(mut t: std.Tape) -> TokenUsage {
+    TokenUsage {
+        input: t.uint_span(0, 5)
+        output: t.uint_span(0, 5)
+        cache_read: t.uint_span(0, 5)
+        cache_write: t.uint_span(0, 5)
+        cache_write_long: t.uint_span(0, 5)
+    }
+}
+
+/// 単価が 1 マイクロ USD / トークンの整数倍なので、端数なしで比べられる。
+priv fn multiplier_bounds_cost(mut t: std.Tape) -> bool {
+    let a = draw_pricing(mut t)
+    let b = draw_pricing(mut t)
+    let limit = t.uint_span(0, 3000).to_u32()
+    if !within_cost_multiplier(a, b, limit) { return true }
+    let usage = draw_usage(mut t)
+    let .Ok(ca) = try a.cost_micros(usage) else { return false }
+    let .Ok(cb) = try b.cost_micros(usage) else { return false }
+    cb * 1000 <= ca * limit.to_u64()
+}
+
+/// 拒否には必ず、実際に上限を超えるトークン内訳がある。
+priv fn multiplier_refusal_has_a_witness(mut t: std.Tape) -> bool {
+    let a = draw_pricing(mut t)
+    let b = draw_pricing(mut t)
+    let limit = t.uint_span(0, 3000).to_u32()
+    if within_cost_multiplier(a, b, limit) { return true }
+    for prompt in 0..=9 {
+        // 入力 0 では入力系の単価を観測できないが、出力だけは観測できる。
+        for u in [
+            TokenUsage { input: prompt, output: 1000 }, TokenUsage { input: prompt }, TokenUsage { cache_read: prompt },
+            TokenUsage { cache_write: prompt }, TokenUsage { cache_write_long: prompt },
+        ] {
+            let .Ok(ca) = try a.cost_micros(u) else { return false }
+            let .Ok(cb) = try b.cost_micros(u) else { return false }
+            let bare = TokenUsage { output: 0, ..u }
+            let ia = a.cost_micros(bare) ?? 0
+            let ib = b.cost_micros(bare) ?? 0
+            if (cb - ib) * 1000 > (ca - ia) * limit.to_u64() || ib * 1000 > ia * limit.to_u64() { return true }
+        }
+    }
+    false
+}
+
+/// 見積もりは、入力の内訳や短縮、出力の短縮によらず実費を下回らない。
+priv fn estimate_bounds_cost(mut t: std.Tape) -> bool {
+    let p = draw_pricing(mut t)
+    let u = draw_usage(mut t)
+    let prompt = u.input + u.cache_read + u.cache_write + u.cache_write_long
+    let .Ok(worst) = try p.max_cost_micros(prompt + t.uint_span(0, 5), u.output + t.uint_span(0, 5)) else { return false }
+    let .Ok(actual) = try p.cost_micros(u) else { return false }
+    actual <= worst
+}
+
+priv fn pricing_holds(mut t: std.Tape) -> bool {
+    multiplier_bounds_cost(mut t) && multiplier_refusal_has_a_witness(mut t) && estimate_bounds_cost(mut t)
+}
+
+test "the multiplier and the estimate bound every cost (fuzz)" (seed: u64, mut t: std.Tape) { assert pricing_holds(mut t) }
+
+test "the multiplier and the estimate bound every cost (200 trials)" {
+    verify.property(seed: 21, trials: 200) { mut t => pricing_holds(mut t) }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn price_and_compare(a: str, b: str, usage: TokenUsage) -> Option<(u64, bool)> {
+    let .Some(p) = catalog_pricing("", a) else { return .None }
+    let .Some(q) = catalog_pricing("", b) else { return .None }
+    let .Ok(cost) = try p.cost_micros(usage) else { return .None }
+    .Some((cost, within_cost_multiplier(p, q, 1000)))
+}
+
+test "pricing decisions allocate nothing" {
+    let usage = TokenUsage { input: 1000, output: 10 }
+    assert price_and_compare("anthropic/claude-opus-5-6", "google/gemini-3.1-pro-preview-customtools", usage) == .Some((4200, false))
+    assert price_and_compare("openai/gpt-6.3-astra", "openai/gpt-6.2-sol", usage) == .Some((8400, true))
+    assert price_and_compare("nope", "openai/gpt-6.2-sol", usage) == .None
+}

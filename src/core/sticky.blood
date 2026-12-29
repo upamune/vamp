@@ -1,0 +1,60 @@
+/// 会話（`x-amp-thread-id` / `x-session-id`）と接続の対応表。
+///
+/// Prompt Cache はモデルごとに分かれるので、会話とモデルの組で接続を固定する。
+/// 会話 ID は外部入力なので、`std.SecureMap` を使い、件数と長さに上限を設ける。
+namespace vamp.core
+
+pub const MAX_THREAD_ID_LEN: u64 = 256
+
+@derive(Copy, Eq, Show)
+pub struct StickyOptions { pub capacity: u64 = 4096, pub ttl_ms: u64 = 3_600_000 }
+
+priv struct StickyEntry { priv connection: str, priv used_at_ms: u64 }
+
+pub struct StickySessions { priv options: StickyOptions, priv entries: std.SecureMap<str, StickyEntry> }
+
+/// `key` はプロセスごとに乱数で作る。
+pub fn StickySessions.new(options: StickyOptions, key: std.crypto.SipKey) -> StickySessions {
+    StickySessions { options, entries: std.SecureMap.with_key<str, StickyEntry>(key) }
+}
+
+pub fn StickySessions.len(s: StickySessions) -> u64 { s.entries.len() }
+
+/// 固定先の接続 ID。期限切れなら `.None`。
+pub fn StickySessions.lookup(s: StickySessions, thread: str, model: str, now_ms: u64) -> Option<view str> {
+    let .Some(key) = sticky_key(thread, model) else { return .None }
+    let .Some(entry) = s.entries.get_view(key) else { return .None }
+    if is_expired(entry, s.options.ttl_ms, now_ms) { .None } else { .Some(entry.connection) }
+}
+
+/// 成功した接続に固定する。別の接続へフォールバックしたときは上書きして引き継ぐ。
+pub fn StickySessions.bind(mut s: StickySessions, thread: str, model: str, connection: str, now_ms: u64) {
+    let .Some(key) = sticky_key(thread, model) else { return }
+    if s.options.capacity == 0 { return }
+    if !s.entries.contains(key) && s.entries.len() >= s.options.capacity { s.evict(now_ms) }
+    s.entries.insert(move key, StickyEntry { connection: connection.clone(), used_at_ms: now_ms })
+}
+
+/// 期限切れをすべて捨てる。それでも満杯なら、最も長く使われていない 1 件を捨てる。
+priv fn StickySessions.evict(mut s: StickySessions, now_ms: u64) {
+    let ttl = s.options.ttl_ms
+    s.entries.retain { _, e => !is_expired(e, ttl, now_ms) }
+    if s.entries.len() < s.options.capacity { return }
+    let oldest: u64 = 0
+    let ages = s.entries.values_view()
+    for i in 0..ages.len() {
+        if ages[i].used_at_ms < ages[oldest].used_at_ms { oldest = i }
+    }
+    let victim = s.entries.keys_view()[oldest].clone()
+    let _ = s.entries.remove(victim)
+}
+
+priv fn is_expired(e: StickyEntry, ttl_ms: u64, now_ms: u64) -> bool {
+    now_ms.saturating_sub(e.used_at_ms) >= ttl_ms
+}
+
+/// モデル ID は改行を含まないので、区切りは一意に決まる。
+priv fn sticky_key(thread: str, model: str) -> Option<str> {
+    if thread.is_empty() || thread.len() > MAX_THREAD_ID_LEN || !is_model_id(model) { return .None }
+    .Some("$model\n$thread")
+}

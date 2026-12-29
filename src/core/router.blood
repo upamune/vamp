@@ -1,0 +1,486 @@
+/// 接続の選択。Amp の優先度、Magpie の `smart` / `least-used`、Sticky、定額保護を組み合わせる。
+///
+/// 1 リクエストの流れ:
+/// 1. `RoutingTable.begin` が、設定だけから主経路と課金許可を確定する。稼働状態は引数に取らない。
+/// 2. `RoutingTable.next_dispatch` が、確定済みの課金許可と稼働状態から次の接続を選ぶ。
+/// 3. 失敗したら `RouteSession.record_failure` が次の動作を返す。SSE の送信を始めたら `stream_started` を呼ぶ。
+///
+/// `RouteSession` は `begin` を呼んだ `RoutingTable` とだけ組み合わせる。設定を更新しても、進行中のリクエストは古い表を使い続ける。
+namespace vamp.core
+
+/// 1 リクエストで試す接続の最大数（初回を含む）。
+pub const MAX_ATTEMPTS: u64 = 4
+
+/// 表の添字を `u16` で持つための上限。
+priv const MAX_CONNECTIONS: u64 = 65_535
+
+@derive(Copy, Eq, Hash, Show)
+pub enum WireProtocol { OpenAiChat, OpenAiResponses, AnthropicMessages, GoogleGenAi }
+
+@derive(Copy, Eq, Hash, Show)
+pub enum BillingKind { Subscription, Credits, Free, Paid }
+
+@derive(Copy, Eq, Hash, Show)
+pub enum AuthKind { ApiKey, OAuth }
+
+/// `Paused` は一時停止なので主経路の判定に残す。主経路を止めただけで従量課金が解禁されないようにするため。
+@derive(Copy, Eq, Hash, Show)
+pub enum ConnectionState { Active, Paused, Disabled }
+
+@derive(Copy, Eq, Hash, Show)
+pub enum SelectionMode { Order, Smart, LeastUsed }
+
+pub struct Connection {
+    pub id: str
+    /// モデル ID の `/` より前に対応する名前。
+    pub provider: str
+    pub protocol: WireProtocol
+    pub auth: AuthKind = .ApiKey
+    pub billing: BillingKind
+    pub state: ConnectionState = .Active
+    /// 小さいほど優先する。
+    pub priority: u32
+    pub mapping: ModelMapping
+    pub limits: AccountLimits = AccountLimits {}
+    /// この接続が定額・無料・クレジットの主経路のとき、従量課金へのフォールバックを許すか。
+    pub allow_paid_fallback: bool = false
+    /// この接続が従量課金の基準になるとき、他の従量課金に許す費用の倍率（千分率）。
+    pub max_cost_multiplier_permille: u32 = MULTIPLIER_ONE
+    /// OpenRouter のように、上流が `provider/model` 形式のモデル ID を求めるか。
+    pub keep_provider_prefix: bool = false
+    /// 組み込みカタログの代わりに使う単価。
+    pub pricing: Option<ModelPricing> = .None
+}
+
+@derive(Eq, Show)
+pub enum RoutingConfigError { EmptyId, DuplicateId { id: str }, InvalidProvider { id: str }, TooManyConnections }
+
+/// 優先度順に並べた接続の一覧。添字の順が優先順位になる。
+pub struct RoutingTable { priv connections: Vec<Connection> }
+
+/// サブスクリプションの利用枠（5 時間窓や週次窓）。`resets_at_ms` を過ぎたら枠は回復したとみなす。
+@derive(Copy, Eq, Hash, Show)
+pub struct QuotaWindow { pub used_permille: u16, pub resets_at_ms: u64 }
+
+/// ある接続の稼働状態。`cooldown` は対象モデルのもの、`usage` はアカウント全体のもの。
+@derive(Copy, Eq, Hash, Show)
+pub struct AccountRuntime {
+    pub cooldown: CooldownState = CooldownState {}
+    pub usage: AccountUsage = AccountUsage {}
+    pub short_quota: Option<QuotaWindow> = .None
+    pub weekly_quota: Option<QuotaWindow> = .None
+}
+
+/// `model` は `RoutingTable.resolve_model` で正規化した ID。
+pub struct RouteRequest {
+    pub model: str
+    pub mode: SelectionMode = .Order
+    /// 会話の固定先（`RoutingTable.index_of` の値）。
+    pub sticky: Option<u16> = .None
+    /// 入力トークン数の上限見積もり。
+    pub input_tokens: u64 = 0
+    pub max_output_tokens: u64 = 0
+}
+
+/// 従量課金の比較基準。設定順で先頭の従量課金接続。
+@derive(Copy, Eq, Hash, Show)
+pub struct PaidBaseline { pub connection: u16, pub pricing: Option<ModelPricing>, pub max_multiplier_permille: u32 }
+
+/// リクエスト全体で変わらない課金許可。
+@derive(Copy, Eq, Hash, Show)
+pub enum PaidPolicy { Denied, Allowed { baseline: Option<PaidBaseline> } }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum RoutePhase { Selecting, Streaming, Finished }
+
+@derive(Copy, Eq, Hash, Show)
+pub struct RouteSession {
+    priv primary: Option<u16>
+    /// 主経路が従量課金以外か。
+    priv flat_primary: bool
+    priv policy: PaidPolicy
+    priv tried: [u16; 4] = [0, 0, 0, 0]
+    priv tried_len: u8 = 0
+    /// 最後に選んだ接続で OAuth のリフレッシュを済ませたか。
+    priv refreshed: bool = false
+    priv phase: RoutePhase = .Selecting
+}
+
+@derive(Copy, Eq, Show)
+pub enum RouteReason { Sticky, Primary, Alternative }
+
+/// `load` は `AccountUsage.try_reserve` にそのまま渡す見積もり。
+@derive(Copy, Eq, Show)
+pub struct Dispatch { pub connection: u16, pub reason: RouteReason, pub load: Load, pub fallback_count: u8 }
+
+@derive(Copy, Eq, Show)
+pub enum RouteStop {
+    /// 設定上、このモデルを扱う接続がない。
+    NoRoute
+    /// 扱う接続はあるが、どれも今は使えない。
+    NoneEligible
+    AttemptsExhausted
+    /// SSE の送信を始めたか、再試行しない失敗で終わっている。
+    NotRetryable
+}
+
+/// 失敗後の動作。
+@derive(Copy, Eq, Show)
+pub enum NextStep {
+    /// OAuth トークンを更新し、同じ接続でもう一度だけ送る。
+    RefreshAuth
+    /// `next_dispatch` で次の接続を選ぶ。
+    TryNext
+    /// クライアントへ失敗を返して終わる。
+    Finish
+}
+
+@derive(Copy, Eq, Show)
+pub enum Exclusion {
+    Disabled
+    Paused
+    NotMapped
+    ExcludedByRule { line: u64 }
+    /// 主経路が定額・無料・クレジットで、従量課金への切替が許可されていない。
+    PaidFallbackDenied
+    CostMultiplier
+    /// 単価が不明で、費用の比較か予算の確認ができない。
+    PriceUnknown
+    AlreadyTried
+    AttemptLimit
+    /// 稼働状態の配列にこの接続がない。
+    RuntimeMissing
+    CoolingDown { until_ms: u64 }
+    AuthError { until_ms: u64 }
+    QuotaExhausted { resets_at_ms: u64 }
+    LimitReached { limit: LimitExceeded }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ModelError { Invalid, Unknown, Ambiguous }
+
+pub fn RoutingTable.new(move connections: Vec<Connection>) -> RoutingTable fails { RoutingConfigError } {
+    if connections.len() > MAX_CONNECTIONS { fail .TooManyConnections }
+    for i in 0..connections.len() {
+        if connections[i].id.is_empty() { fail .EmptyId }
+        if !is_model_id(connections[i].provider) || connections[i].provider.contains("/") {
+            fail .InvalidProvider(connections[i].id.clone())
+        }
+        for j in 0..i {
+            if connections[i].id == connections[j].id { fail .DuplicateId(connections[i].id.clone()) }
+        }
+    }
+    // 同じ優先度でも順序が入力に依存しないよう、ID で決着をつける。
+    connections.sort_by { a, b => match a.priority.cmp(b.priority) { .Equal => a.id.cmp(b.id), order => order } }
+    RoutingTable { connections }
+}
+
+pub fn RoutingTable.len(t: RoutingTable) -> u64 { t.connections.len() }
+
+pub fn RoutingTable.connection(t: RoutingTable, index: u16) -> Option<view Connection> {
+    t.connections.get_view(index.to_u64())
+}
+
+pub fn RoutingTable.index_of(t: RoutingTable, id: str) -> Option<u16> {
+    for i in 0..t.connections.len() { if t.connections[i].id == id { return .Some(i.to_u16()) } }
+    .None
+}
+
+/// クライアントが送ったモデル名を `provider/model` に正規化する。
+///
+/// 組み込みカタログ、登録済みマッピングの順に探す。マッピングから複数の候補が出たら、推測せずに `Ambiguous` で失敗する。
+pub fn RoutingTable.resolve_model(t: RoutingTable, name: str) -> str fails { ModelError } {
+    if !is_model_id(name) { fail .Invalid }
+    if catalog_canonical(name) is .Some(id) { return id.clone() }
+    if name.contains("/") { return name.clone() }
+    let found = ""
+    for c in t.connections {
+        if c.state is .Disabled { continue }
+        if c.mapping.qualify(name, c.provider) is .Some(id) {
+            if !found.is_empty() && found != id { fail .Ambiguous }
+            found = id.clone()
+        }
+    }
+    if found.is_empty() { fail .Unknown }
+    found
+}
+
+/// 接続へ送る上流のモデル ID。この接続が `model` を扱わなければ `.None`。
+pub fn RoutingTable.upstream_model(t: RoutingTable, index: u16, model: str) -> Option<view str> from { t, model } {
+    let .Some(c) = t.connection(index) else { return .None }
+    let .Allowed(rule) = c.mapping.evaluate(model) else { return .None }
+    if c.mapping.remap_target(rule) is .Some(target) { return .Some(target) }
+    if c.keep_provider_prefix { return .Some(model) }
+    let name: view str = model[name_start(model)..]
+    .Some(name)
+}
+
+/// 主経路と課金許可を確定する。
+///
+/// 稼働状態を引数に取らないので、クールダウン・予算・Sticky が課金許可に影響することはない。
+pub fn RoutingTable.begin(t: RoutingTable, model: str) -> RouteSession {
+    let primary: Option<u16> = .None
+    let paid: Option<PaidBaseline> = .None
+    for i in 0..t.connections.len() {
+        let c = t.connections[i]
+        if c.state is .Disabled { continue }
+        let .Allowed(rule) = c.mapping.evaluate(model) else { continue }
+        if primary.is_none() { primary = .Some(i.to_u16()) }
+        if c.billing is .Paid {
+            paid = .Some(PaidBaseline {
+                connection: i.to_u16()
+                pricing: c.pricing_for(model, rule)
+                max_multiplier_permille: c.max_cost_multiplier_permille
+            })
+            break
+        }
+    }
+    let .Some(p) = primary else { return RouteSession { primary, flat_primary: false, policy: .Denied } }
+    let head = t.connections[p.to_u64()]
+    let flat_primary = !(head.billing is .Paid)
+    let policy: PaidPolicy = if flat_primary && !head.allow_paid_fallback { .Denied } else { .Allowed(paid) }
+    RouteSession { primary, flat_primary, policy }
+}
+
+pub fn RouteSession.paid_policy(s: RouteSession) -> PaidPolicy { s.policy }
+
+pub fn RouteSession.primary(s: RouteSession) -> Option<u16> { s.primary }
+
+/// 次に使う接続を選び、試行履歴に加える。履歴が 4 件に達したか、再試行できない状態なら選ばない。
+///
+/// `runtime` の並びは表の添字と一致させる。予約は行わないので、呼び出し側が `load` で `try_reserve` し、
+/// 失敗したらもう一度呼ぶ。
+pub fn RoutingTable.next_dispatch(t: RoutingTable, runtime: [AccountRuntime], mut s: RouteSession, req: RouteRequest, now_ms: u64) -> Dispatch fails { RouteStop } {
+    if !(s.phase is .Selecting) { fail .NotRetryable }
+    let .Some(primary) = s.primary else { fail .NoRoute }
+    if s.tried_len.to_u64() >= MAX_ATTEMPTS { fail .AttemptsExhausted }
+    let .Some(pick) = t.select(runtime, s, req, now_ms) else { fail .NoneEligible }
+    let fallback_count = s.tried_len
+    s.tried[fallback_count.to_u64()] = pick.connection
+    s.tried_len += 1
+    s.refreshed = false
+    let reason: RouteReason = if pick.sticky { .Sticky } else if pick.connection == primary { .Primary } else { .Alternative }
+    Dispatch { connection: pick.connection, reason, load: pick.load, fallback_count }
+}
+
+/// SSE の送信開始を記録する。以後は障害の種類によらず再試行しない。
+pub fn RouteSession.stream_started(mut s: RouteSession) {
+    if s.phase is .Selecting { s.phase = .Streaming }
+}
+
+/// 失敗をクールダウンに反映し、次の動作を返す。
+///
+/// OAuth 接続の最初の 401 / 403 だけは、更新後の再試行が残っているので停止しない。
+pub fn RouteSession.record_failure(mut s: RouteSession, auth: AuthKind, mut cooldown: CooldownState, policy: CooldownPolicy, failure: Failure, now_ms: u64) -> NextStep {
+    if s.phase is .Selecting && failure is .Unauthorized && auth is .OAuth && !s.refreshed {
+        s.refreshed = true
+        return .RefreshAuth
+    }
+    cooldown.record_failure(policy, failure, now_ms)
+    if s.phase is .Selecting && !(failure is .BadRequest) { return .TryNext }
+    s.phase = .Finished
+    .Finish
+}
+
+@derive(Copy)
+priv struct Pick { priv connection: u16, priv sticky: bool, priv load: Load }
+
+priv fn RoutingTable.select(t: RoutingTable, runtime: [AccountRuntime], s: RouteSession, req: RouteRequest, now_ms: u64) -> Option<Pick> {
+    if req.sticky is .Some(i) && t.assess(runtime, s, req, i, now_ms) is .Eligible(load) {
+        return .Some(Pick { connection: i, sticky: true, load })
+    }
+    let best: Option<Pick> = .None
+    let best_rank = Rank { tier: 0, metric: 0 }
+    for n in 0..t.connections.len() {
+        let i = n.to_u16()
+        let .Eligible(load) = t.assess(runtime, s, req, i, now_ms) else { continue }
+        let rank = rank_of(t.connections[n], runtime[n], s, req.mode, now_ms)
+        // 同順位なら先に見つけた方、つまり優先度の高い方を残す。
+        if best.is_none() || rank < best_rank {
+            best = .Some(Pick { connection: i, sticky: false, load })
+            best_rank = rank
+        }
+    }
+    best
+}
+
+/// 小さいほど優先する。
+@derive(Copy, Eq, Ord)
+priv struct Rank { priv tier: u8, priv metric: u64 }
+
+/// `smart` と `least-used` では、主経路が定額なら従量課金を常に後回しにする。
+///
+/// 使用率やリセット時刻の比較だけで、定額の枠が残っているうちに従量課金を選ばないため。`order` は設定した順位に従う。
+priv fn rank_of(c: Connection, r: AccountRuntime, s: RouteSession, mode: SelectionMode, now_ms: u64) -> Rank {
+    let tier: u8 = if s.flat_primary && c.billing is .Paid { 1 } else { 0 }
+    match mode {
+        .Order => Rank { tier: 0, metric: 0 }
+        .Smart => Rank { tier, metric: r.next_reset_ms(now_ms) ?? std.u64.MAX }
+        .LeastUsed => Rank { tier, metric: std.num.max(r.quota_used_permille(now_ms), r.usage.usage_permille(c.limits, now_ms)) }
+    }
+}
+
+@derive(Copy)
+priv enum Assessment { Eligible { load: Load }, Excluded { reason: Exclusion } }
+
+/// 接続を使えるかの唯一の判定。選択と `explain_route` の両方がこれを使う。
+priv fn RoutingTable.assess(t: RoutingTable, runtime: [AccountRuntime], s: RouteSession, req: RouteRequest, index: u16, now_ms: u64) -> Assessment {
+    let .Some(c) = t.connection(index) else { return .Excluded(.RuntimeMissing) }
+    if c.state is .Disabled { return .Excluded(.Disabled) }
+    let rule: u64 = match c.mapping.evaluate(req.model) {
+        .Unmatched => return .Excluded(.NotMapped)
+        .Excluded(r) => return .Excluded(.ExcludedByRule(c.mapping.rule_line(r)))
+        .Allowed(r) => r
+    }
+    let pricing = c.pricing_for(req.model, rule)
+    if c.billing is .Paid && paid_exclusion(s.policy, index, pricing) is .Some(reason) { return .Excluded(reason) }
+    if c.state is .Paused { return .Excluded(.Paused) }
+    if s.has_tried(index) { return .Excluded(.AlreadyTried) }
+    if index.to_u64() >= runtime.len() { return .Excluded(.RuntimeMissing) }
+    let r = runtime[index.to_u64()]
+    match r.cooldown.availability(now_ms) {
+        .Cooling(until_ms) => return .Excluded(.CoolingDown(until_ms))
+        .AuthError(until_ms) => return .Excluded(.AuthError(until_ms))
+        .Available | .HalfOpen => {}
+    }
+    if r.exhausted_until_ms(now_ms) is .Some(at) { return .Excluded(.QuotaExhausted(at)) }
+    let .Some(load) = c.estimate(pricing, req) else { return .Excluded(.PriceUnknown) }
+    if r.usage.blocked_by(c.limits, load, now_ms) is .Some(limit) { return .Excluded(.LimitReached(limit)) }
+    .Eligible(load)
+}
+
+/// 従量課金の接続を使えない理由。使えるなら `.None`。
+priv fn paid_exclusion(policy: PaidPolicy, index: u16, pricing: Option<ModelPricing>) -> Option<Exclusion> {
+    match policy {
+        .Denied => .Some(.PaidFallbackDenied)
+        .Allowed(baseline) => {
+            let .Some(b) = baseline else { return .Some(.PaidFallbackDenied) }
+            if b.connection == index { return .None }
+            let .Some(base) = b.pricing else { return .Some(.PriceUnknown) }
+            let .Some(own) = pricing else { return .Some(.PriceUnknown) }
+            if within_cost_multiplier(base, own, b.max_multiplier_permille) { .None } else { .Some(.CostMultiplier) }
+        }
+    }
+}
+
+/// 実際に送るモデルの単価。リマップ先がカタログになければ、元のモデルの単価では代用しない。
+priv fn Connection.pricing_for(c: Connection, model: str, rule: u64) -> Option<ModelPricing> {
+    if c.pricing.is_some() { return c.pricing }
+    if c.mapping.remap_target(rule) is .Some(target) { catalog_pricing(c.provider, target) } else { catalog_pricing("", model) }
+}
+
+/// 予約する負荷。定額と無料は費用 0。予算があるのに単価が不明なら `.None`。
+priv fn Connection.estimate(c: Connection, pricing: Option<ModelPricing>, req: RouteRequest) -> Option<Load> {
+    let load = Load { input_tokens: req.input_tokens, output_tokens: req.max_output_tokens }
+    if c.billing is .Subscription | .Free { return .Some(load) }
+    let .Some(p) = pricing else {
+        let budgeted = c.limits.budget.daily_micros.is_some() || c.limits.budget.monthly_micros.is_some()
+        return if budgeted { .None } else { .Some(load) }
+    }
+    // 計算できないほど大きい費用は、予算があれば必ず拒否される値にする。
+    .Some(Load { cost_micros: p.max_cost_micros(req.input_tokens, req.max_output_tokens) ?? std.u64.MAX, ..load })
+}
+
+priv fn active(q: Option<QuotaWindow>, now_ms: u64) -> Option<QuotaWindow> {
+    if q is .Some(w) && w.resets_at_ms > now_ms { q } else { .None }
+}
+
+priv fn AccountRuntime.next_reset_ms(r: AccountRuntime, now_ms: u64) -> Option<u64> {
+    match (active(r.short_quota, now_ms), active(r.weekly_quota, now_ms)) {
+        (.Some(a), .Some(b)) => .Some(std.num.min(a.resets_at_ms, b.resets_at_ms))
+        (.Some(a), .None) => .Some(a.resets_at_ms)
+        (.None, .Some(b)) => .Some(b.resets_at_ms)
+        (.None, .None) => .None
+    }
+}
+
+priv fn AccountRuntime.quota_used_permille(r: AccountRuntime, now_ms: u64) -> u64 {
+    let used: u64 = 0
+    if active(r.short_quota, now_ms) is .Some(w) { used = w.used_permille.to_u64() }
+    if active(r.weekly_quota, now_ms) is .Some(w) { used = std.num.max(used, w.used_permille.to_u64()) }
+    used
+}
+
+/// 使い切った枠がすべて回復する時刻。残枠があれば `.None`。
+priv fn AccountRuntime.exhausted_until_ms(r: AccountRuntime, now_ms: u64) -> Option<u64> {
+    let until: u64 = 0
+    if active(r.short_quota, now_ms) is .Some(w) && w.used_permille >= 1000 { until = w.resets_at_ms }
+    if active(r.weekly_quota, now_ms) is .Some(w) && w.used_permille >= 1000 { until = std.num.max(until, w.resets_at_ms) }
+    if until == 0 { .None } else { .Some(until) }
+}
+
+@derive(Eq, Show)
+pub struct RouteStep {
+    pub connection: str
+    pub upstream_model: str
+    pub protocol: WireProtocol
+    pub billing: BillingKind
+    pub reason: RouteReason
+}
+
+@derive(Eq, Show)
+pub struct ExcludedRoute { pub connection: str, pub reason: Exclusion }
+
+/// `routes` は今の稼働状態で試す順。先頭が最初に使う接続で、残りがフォールバック先。
+///
+/// `primary` は課金許可の基準になる設定上の主経路。稼働状態によっては `routes` の先頭と異なる。
+@derive(Eq, Show)
+pub struct RouteExplanation {
+    pub model: str
+    pub primary: Option<str>
+    pub policy: PaidPolicy
+    pub routes: Vec<RouteStep>
+    pub excluded: Vec<ExcludedRoute>
+}
+
+/// 送信せずに経路を調べる。どの接続も失敗すると仮定し、`next_dispatch` を繰り返して順序を求める。
+pub fn RoutingTable.explain_route(t: RoutingTable, runtime: [AccountRuntime], req: RouteRequest, now_ms: u64) -> RouteExplanation {
+    let s = t.begin(req.model)
+    let start = s
+    let routes: Vec<RouteStep> = []
+    while (try t.next_dispatch(runtime, mut s, req, now_ms)) is .Ok(d) {
+        let c = t.connections[d.connection.to_u64()]
+        let upstream = t.upstream_model(d.connection, req.model) ?? ""
+        routes.push(RouteStep {
+            connection: c.id.clone()
+            upstream_model: upstream.to_owned()
+            protocol: c.protocol
+            billing: c.billing
+            reason: d.reason
+        })
+    }
+    let excluded: Vec<ExcludedRoute> = []
+    for n in 0..t.connections.len() {
+        let i = n.to_u16()
+        if s.has_tried(i) { continue }
+        // 試行前の状態で調べ、4 件の上限で外れた接続と、もともと使えない接続を区別する。
+        let reason: Exclusion = match t.assess(runtime, start, req, i, now_ms) {
+            .Excluded(why) => why
+            .Eligible(_) => .AttemptLimit
+        }
+        excluded.push(ExcludedRoute { connection: t.connections[n].id.clone(), reason })
+    }
+    let primary: Option<str> = if s.primary is .Some(p) { .Some(t.connections[p.to_u64()].id.clone()) } else { .None }
+    RouteExplanation { model: req.model.clone(), primary, policy: s.policy, routes, excluded }
+}
+
+priv fn RouteSession.has_tried(s: RouteSession, index: u16) -> bool {
+    for k in 0..s.tried_len.to_u64() { if s.tried[k] == index { return true } }
+    false
+}
+
+/// 全モデルの経路を、すべての接続が正常だと仮定して求める。
+///
+/// 対象はカタログのモデルと、マッピングに完全一致で書かれたモデル。扱う接続がないモデルは省く。
+pub fn RoutingTable.build_routing_graph(t: RoutingTable) -> Vec<RouteExplanation> {
+    let models: Vec<str> = []
+    for i in 0..CATALOG.len() { models.push("${CATALOG[i].provider}/${CATALOG[i].model}") }
+    for c in t.connections { push_exact_models(c.mapping, c.provider, mut models) }
+    let healthy = Vec.filled<AccountRuntime>(t.connections.len(), AccountRuntime {})
+    let graph: Vec<RouteExplanation> = []
+    for model in models {
+        if t.begin(model).primary.is_none() { continue }
+        graph.push(t.explain_route(healthy, RouteRequest { model: model.clone() }, 0))
+    }
+    graph
+}

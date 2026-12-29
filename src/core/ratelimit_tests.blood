@@ -1,0 +1,381 @@
+/// 予算とレート制限のテスト。
+///
+/// 有限モデルは本体の `AccountUsage.try_reserve` / `settle` / `cancel` を直接呼び、
+/// 予約の一覧と実績の合計から計算した独立の帳簿と、各遷移の後で比べる。
+///
+/// 検査範囲:
+/// - 1 アカウントを 2 モデルで共有する。日次上限 3、月次上限 5（どちらもマイクロ USD）。
+/// - 予約額 1..=2、同時に最大 2 件、実績 0..=予約額+1（超過 1 を含む）、取り消し。
+/// - 1 月 30 日 → 31 日 → 2 月 1 日の 2 回の期間更新。予約はどの更新もまたげる。
+/// - 967 状態、8284 遷移。
+///
+/// 対象外: 時計の逆行、`u64` 上限付近の金額、3 件以上の同時予約、RPM / ITPM / OTPM（いずれも下の PBT と単体テストで扱う）、
+/// 並行実行（呼び出し側のロックで直列化する前提）。
+namespace vamp.core
+
+/// 2026-01-30T00:00:00Z。
+priv const JAN_30: u64 = 1_769_731_200_000
+
+priv fn budget_of(daily: Option<u64>, monthly: Option<u64>) -> AccountLimits {
+    AccountLimits { budget: BudgetLimits { daily_micros: daily, monthly_micros: monthly } }
+}
+
+priv fn rate_of(requests: Option<u32>, input: Option<u32>, output: Option<u32>) -> AccountLimits {
+    AccountLimits { rate: RateLimits { requests, input_tokens: input, output_tokens: output } }
+}
+
+priv fn cost(n: u64) -> Load { Load { cost_micros: n } }
+
+test "periods follow the UTC calendar" {
+    assert month_index(JAN_30) == month_index(JAN_30 + 2 * MS_PER_DAY - 1)
+    assert month_index(JAN_30) + 1 == month_index(JAN_30 + 2 * MS_PER_DAY)
+    assert month_start_ms(month_index(JAN_30) + 1) == JAN_30 + 2 * MS_PER_DAY
+    assert month_start_ms(month_index(0)) == 0
+    // 2028 年はうるう年。
+    assert month_start_ms(2028 * 12 + 2) - month_start_ms(2028 * 12 + 1) == 29 * MS_PER_DAY
+}
+
+test "a budget admits exactly up to its limit and then blocks until the next period" {
+    let limits = budget_of(.Some(10), .None)
+    let u = AccountUsage {}
+    let a = u.try_reserve(limits, cost(6), JAN_30)?
+    assert (try u.try_reserve(limits, cost(5), JAN_30)).err() == .Some(LimitExceeded { kind: .DailyBudget, retry_at_ms: .Some(JAN_30 + MS_PER_DAY) })
+    let b = u.try_reserve(limits, cost(4), JAN_30)?
+    u.settle(limits, move a, cost(6), JAN_30)
+    u.settle(limits, move b, cost(4), JAN_30)
+    // 使い切った後は、費用 0 の見積もりも通さない。
+    assert u.blocked_by(limits, cost(0), JAN_30 + MS_PER_DAY - 1).is_some()
+    assert u.blocked_by(limits, cost(10), JAN_30 + MS_PER_DAY) == .None
+}
+
+test "settlement returns the unused part and records an overrun" {
+    let limits = budget_of(.None, .Some(10))
+    let u = AccountUsage {}
+    let a = u.try_reserve(limits, cost(10), JAN_30)?
+    u.settle(limits, move a, cost(3), JAN_30)
+    assert u.blocked_by(limits, cost(7), JAN_30) == .None
+    let b = u.try_reserve(limits, cost(7), JAN_30)?
+    u.settle(limits, move b, cost(20), JAN_30)
+    assert u.usage_permille(limits, JAN_30) == 1000
+    assert u.blocked_by(limits, cost(1), JAN_30) == .Some(LimitExceeded { kind: .MonthlyBudget, retry_at_ms: .Some(JAN_30 + 2 * MS_PER_DAY) })
+}
+
+test "a zero limit rejects everything and no limit rejects nothing" {
+    let u = AccountUsage {}
+    assert u.blocked_by(budget_of(.Some(0), .None), cost(0), 0).is_some()
+    assert u.blocked_by(rate_of(.Some(0), .None, .None), Load {}, 0) == .Some(LimitExceeded { kind: .Requests, retry_at_ms: .None })
+    let huge = Load { cost_micros: std.u64.MAX, input_tokens: std.u64.MAX, output_tokens: std.u64.MAX }
+    assert u.blocked_by(AccountLimits {}, huge, 0) == .None
+    assert u.blocked_by(budget_of(.Some(std.u64.MAX - 1), .None), huge, 0).is_some()
+}
+
+test "a failed reservation takes nothing from any limit" {
+    let limits = AccountLimits { budget: BudgetLimits { daily_micros: .Some(100) }, rate: RateLimits { requests: .Some(5), output_tokens: .Some(10) } }
+    let u = AccountUsage {}
+    let before = u
+    assert (try u.try_reserve(limits, Load { cost_micros: 1, output_tokens: 11 }, 0)) is .Err(LimitExceeded { kind: .OutputTokens, .. })
+    assert u == before
+}
+
+test "cancelling restores the state and a sent request still counts" {
+    let limits = AccountLimits { budget: BudgetLimits { daily_micros: .Some(9) }, rate: RateLimits { requests: .Some(2), input_tokens: .Some(100) } }
+    let load = Load { cost_micros: 9, input_tokens: 100 }
+    let fresh = AccountUsage.restored(0, 0, 0)
+    let u = fresh
+    let a = u.try_reserve(limits, load, 0)?
+    u.cancel(limits, move a, 0)
+    assert u == fresh
+    let b = u.try_reserve(limits, load, 0)?
+    u.settle(limits, move b, Load {}, 0)
+    assert u.usage_permille(limits, 0) == 500
+}
+
+test "a clock that goes back never reopens a period" {
+    let limits = budget_of(.Some(5), .None)
+    let u = AccountUsage {}
+    let a = u.try_reserve(limits, cost(5), JAN_30 + MS_PER_DAY)?
+    assert u.blocked_by(limits, cost(1), JAN_30).is_some()
+    u.settle(limits, move a, cost(5), JAN_30)
+    assert u.blocked_by(limits, cost(1), JAN_30 + MS_PER_DAY).is_some()
+}
+
+test "restored usage counts against the current periods" {
+    let u = AccountUsage.restored(4, 9, JAN_30)
+    assert u.blocked_by(budget_of(.Some(5), .Some(10)), cost(1), JAN_30) == .None
+    assert u.blocked_by(budget_of(.Some(4), .None), cost(1), JAN_30).is_some()
+    assert u.blocked_by(budget_of(.None, .Some(9)), cost(1), JAN_30 + MS_PER_DAY).is_some()
+    assert u.blocked_by(budget_of(.None, .Some(9)), cost(1), JAN_30 + 2 * MS_PER_DAY) == .None
+}
+
+// ---- 有限モデル ----
+
+priv const DAILY: u64 = 3
+priv const MONTHLY: u64 = 5
+priv const LAST_DAY: u8 = 2
+
+@derive(Copy, Eq, Hash, Show)
+priv enum BudgetBreach { OverLimit, WronglyDenied, Settlement }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum BudgetStep { NextDay, Reserve { model: u8, amount: u64 }, Settle { slot: u64, actual: u64 }, Cancel { slot: u64 } }
+
+/// 帳簿側の予約。`day` は 0..=2。
+@derive(Copy, Eq, Hash, Show)
+priv struct Held { priv day: u8, priv model: u8, priv amount: u64 }
+
+/// `accounts` は本体の状態。正しいモデルでは先頭だけを使う。
+@derive(Eq, Hash, Show)
+priv struct BudgetWorld {
+    priv day: u8
+    priv accounts: [AccountUsage; 2]
+    priv receipts: Vec<Reservation>
+    priv held: Vec<Held>
+    priv spent_day: u64
+    priv spent_month: u64
+    priv broken: Option<BudgetBreach>
+}
+
+@derive(Copy, Eq)
+priv enum BudgetFault { None, SkipCheck, PerModelUsage, SettleTwice, KeepUnused, DropOverrun, NeverReset, ChargeCurrentPeriod }
+
+@derive(Copy)
+priv struct BudgetMachine { priv fault: BudgetFault }
+
+impl verify.Named<BudgetStep> for BudgetMachine { fn action_name(_m: Self, a: BudgetStep) -> str { "$a" } }
+
+priv fn month_of(day: u8) -> u8 { if day < 2 { 0 } else { 1 } }
+
+priv fn held_in_day(w: BudgetWorld) -> u64 {
+    let sum: u64 = 0
+    for h in w.held { if h.day == w.day { sum += h.amount } }
+    sum
+}
+
+priv fn held_in_month(w: BudgetWorld) -> u64 {
+    let sum: u64 = 0
+    for h in w.held { if month_of(h.day) == month_of(w.day) { sum += h.amount } }
+    sum
+}
+
+impl verify.Model<BudgetWorld, BudgetStep> for BudgetMachine {
+    fn init(_m: Self, mut out: Vec<BudgetWorld>) {
+        let fresh = AccountUsage.restored(0, 0, JAN_30)
+        out.push(BudgetWorld { day: 0, accounts: [fresh, fresh], receipts: [], held: [], spent_day: 0, spent_month: 0, broken: .None })
+    }
+
+    fn actions(_m: Self, w: BudgetWorld, mut out: Vec<BudgetStep>) {
+        if w.day < LAST_DAY { out.push(.NextDay) }
+        if w.held.len() < 2 {
+            for model in 0u8..2 { for amount in 1u64..=2 { out.push(.Reserve { model, amount }) } }
+        }
+        for slot in 0..w.held.len() {
+            for actual in 0..=w.held[slot].amount + 1 { out.push(.Settle { slot, actual }) }
+            out.push(.Cancel(slot))
+        }
+    }
+
+    fn step(m: Self, w: BudgetWorld, a: BudgetStep) -> Option<BudgetWorld> {
+        if w.broken.is_some() { return .None }
+        let limits = budget_of(.Some(DAILY), .Some(MONTHLY))
+        let next = w.clone()
+        let now = if m.fault is .NeverReset { JAN_30 } else { JAN_30 + w.day.to_u64() * MS_PER_DAY }
+        match a {
+            .NextDay => {
+                next.day += 1
+                next.spent_day = 0
+                if month_of(next.day) != month_of(w.day) { next.spent_month = 0 }
+            }
+            .Reserve { model, amount } => {
+                let account: u64 = if m.fault is .PerModelUsage { model.to_u64() } else { 0 }
+                let used = if m.fault is .SkipCheck { AccountLimits {} } else { limits }
+                let fits = w.spent_day + held_in_day(w) + amount <= DAILY && w.spent_month + held_in_month(w) + amount <= MONTHLY
+                match move try next.accounts[account].try_reserve(used, cost(amount), now) {
+                    .Ok(receipt) => {
+                        next.receipts.push(receipt.clone())
+                        next.held.push(Held { day: w.day, model, amount })
+                        if !fits { next.broken = .Some(.OverLimit) }
+                    }
+                    .Err(_) => if fits { next.broken = .Some(.WronglyDenied) }
+                }
+            }
+            .Settle { slot, actual } => {
+                let h = next.held.remove(slot) ?? return .None
+                let receipt = next.receipts.remove(slot) ?? return .None
+                let account: u64 = if m.fault is .PerModelUsage { h.model.to_u64() } else { 0 }
+                let reported = match m.fault {
+                    .KeepUnused => std.num.max(actual, h.amount)
+                    .DropOverrun => std.num.min(actual, h.amount)
+                    _ => actual
+                }
+                if m.fault is .SettleTwice { next.accounts[account].settle(limits, receipt.clone(), cost(0), now) }
+                if m.fault is .ChargeCurrentPeriod { receipt.day = day_index(now) }
+                next.accounts[account].settle(limits, move receipt, cost(reported), now)
+                if h.day == w.day { next.spent_day += actual }
+                if month_of(h.day) == month_of(w.day) { next.spent_month += actual }
+            }
+            .Cancel(slot) => {
+                let h = next.held.remove(slot) ?? return .None
+                let receipt = next.receipts.remove(slot) ?? return .None
+                let account: u64 = if m.fault is .PerModelUsage { h.model.to_u64() } else { 0 }
+                next.accounts[account].cancel(limits, move receipt, now)
+            }
+        }
+        // この 2 つの変異は、帳簿との食い違いではなく、受け付けの誤りとして現れることを確かめる。
+        let compare = !(m.fault is .PerModelUsage | .NeverReset)
+        if compare && next.broken.is_none() && !books_match(next) { next.broken = .Some(.Settlement) }
+        .Some(next)
+    }
+
+    fn check(_m: Self, w: BudgetWorld, mut broken: Vec<verify.FailureId>) {
+        if w.broken is .Some(b) { broken.push(verify.FailureId.invariant("budget", .Custom("$b"))) }
+    }
+}
+
+/// 本体の状態が帳簿と一致するか。アンダーフローを 0 に丸めていれば、ここで食い違う。
+priv fn books_match(w: BudgetWorld) -> bool {
+    let u = advance(w.accounts[0], AccountLimits {}, JAN_30 + w.day.to_u64() * MS_PER_DAY)
+    u.day.spent == w.spent_day && u.day.reserved == held_in_day(w)
+        && u.month.spent == w.spent_month && u.month.reserved == held_in_month(w)
+}
+
+priv fn explore_accounts(fault: BudgetFault) -> verify.Proof<BudgetStep> {
+    verify.spec<BudgetMachine, BudgetWorld, BudgetStep>(BudgetMachine { fault }).try_explore(.{ name: "budget" }).verdict
+}
+
+@timeout(ms: 600_000)
+test "the shared budget is Proved against an independent ledger" {
+    let verdict = explore_accounts(.None)
+    verdict.assert_proved()
+    assert verdict is .Proved { stats: .Graph { states, edges, .. } } && states == 967 && edges == 8284
+}
+
+@timeout(ms: 600_000)
+test "every removed budget guard is caught" {
+    let cases: Vec<(str, BudgetFault, BudgetBreach)> = [
+        ("skip_check", .SkipCheck, .OverLimit),
+        ("per_model_usage", .PerModelUsage, .OverLimit),
+        ("settle_twice", .SettleTwice, .Settlement),
+        ("keep_unused", .KeepUnused, .Settlement),
+        ("drop_overrun", .DropOverrun, .Settlement),
+        ("never_reset", .NeverReset, .WronglyDenied),
+        ("charge_current_period", .ChargeCurrentPeriod, .Settlement),
+    ]
+    for c in cases {
+        let (name, fault, breach) = c
+        verify.breaks(name, explore_accounts(fault), op: .Some("budget"), kind: .Some(.Custom("$breach"))).assert_caught()
+    }
+}
+
+// ---- PBT ----
+
+/// 見積もりで予約して実績で精算した結果は、最初から実績で予約した結果と等しい。
+priv fn settle_equals_exact_reserve(mut t: std.Tape) -> bool {
+    let limits = rate_of(.Some(t.uint_span(1, 5).to_u32()), .Some(t.uint_span(1, 100).to_u32()), .None)
+    let unlimited = AccountLimits {}
+    let prior = Load { input_tokens: t.uint_span(0, 100), cost_micros: t.uint_span(0, 50) }
+    let guess = t.uint_span(0, 100)
+    let actual = t.uint_span(0, guess)
+    let at = t.uint_span(0, 60_000)
+    let later = at + t.uint_span(0, 90_000)
+    let a = AccountUsage {}
+    // 上限なしで予約し、バケットへの加算だけを比べる。
+    let .Ok(_) = try a.try_reserve(unlimited, prior, 0) else { return false }
+    let b = a
+    a = advance(a, limits, at)
+    b = advance(b, limits, at)
+    let .Ok(ra) = try a.try_reserve(unlimited, Load { input_tokens: guess, cost_micros: guess }, at) else { return false }
+    let .Ok(rb) = try b.try_reserve(unlimited, Load { input_tokens: actual, cost_micros: actual }, at) else { return false }
+    a.settle(limits, move ra, Load { input_tokens: actual, cost_micros: actual }, later)
+    b.settle(limits, move rb, Load { input_tokens: actual, cost_micros: actual }, later)
+    a == b
+}
+
+/// 任意の 60 秒間に受け付ける量は、上限の 2 倍（溜まっていた分と、その間の回復分）以下。
+priv fn rate_is_bounded(mut t: std.Tape) -> bool {
+    let cap = t.uint_span(1, 20)
+    let limits = rate_of(.None, .Some(cap.to_u32()), .None)
+    let u = AccountUsage {}
+    let now: u64 = 0
+    let log: Vec<(u64, u64)> = []
+    for _ in 0..t.uint_span(1, 30) {
+        now += t.uint_span(0, 20_000)
+        let n = t.uint_span(0, 8)
+        if (try u.try_reserve(limits, Load { input_tokens: n }, now)) is .Ok(_) { log.push((now, n)) }
+        let sum: u64 = 0
+        for e in log { if now - e.0 < 60_000 { sum += e.1 } }
+        if sum > 2 * cap { return false }
+        if u.usage_permille(limits, now) > 1000 { return false }
+    }
+    true
+}
+
+/// `retry_at_ms` の 1 ミリ秒前には通らず、その時刻には通る。
+priv fn retry_time_is_tight(mut t: std.Tape) -> bool {
+    let limits = AccountLimits {
+        budget: BudgetLimits {}
+        rate: RateLimits { requests: .Some(t.uint_span(0, 4).to_u32()), input_tokens: .Some(t.uint_span(0, 30).to_u32()) }
+    }
+    let u = AccountUsage {}
+    let now = t.uint_span(0, 1000)
+    for _ in 0..t.uint_span(0, 5) {
+        now += t.uint_span(0, 5000)
+        let _ = try u.try_reserve(limits, Load { input_tokens: t.uint_span(0, 20) }, now)
+    }
+    let load = Load { input_tokens: t.uint_span(0, 40) }
+    let .Some(e) = u.blocked_by(limits, load, now) else { return true }
+    let .Some(at) = e.retry_at_ms else { return u.blocked_by(limits, load, now + 1_000_000).is_some() }
+    // 先に解消した上限の次に、別の上限が見つかることはある。
+    let early = u.blocked_by(limits, load, at - 1)
+    let on_time = u.blocked_by(limits, load, at)
+    at > now && early is .Some(x) && x.kind == e.kind && !(on_time is .Some(y) && y.kind == e.kind)
+}
+
+/// 受け付けた予算は、見積もりを超えない実績で精算する限り上限を超えない。極端な値でもトラップしない。
+priv fn budget_is_never_exceeded(mut t: std.Tape) -> bool {
+    let extreme = t.bool()
+    let daily = if extreme { t.draw<u64>() } else { t.uint_span(0, 20) }
+    let monthly = if extreme { t.draw<u64>() } else { t.uint_span(0, 40) }
+    let limits = budget_of(.Some(daily), .Some(monthly))
+    let u = AccountUsage {}
+    let now = if extreme { t.draw<u64>() } else { JAN_30 }
+    let open: Vec<(Reservation, u64)> = []
+    for _ in 0..t.uint_span(1, 25) {
+        now = now.saturating_add(t.pick(3) * MS_PER_DAY / 2)
+        let amount = if extreme { t.draw<u64>() } else { t.uint_span(0, 8) }
+        if t.bool() {
+            if (try u.try_reserve(limits, cost(amount), now)) is .Ok(r) { open.push((r.clone(), amount)) }
+        } else if (try open.pop()).ok() is .Some(entry) {
+            u.settle(limits, entry.0.clone(), cost(std.num.min(amount, entry.1)), now)
+        }
+        if u.day.spent.saturating_add(u.day.reserved) > daily || u.month.spent.saturating_add(u.month.reserved) > monthly { return false }
+    }
+    true
+}
+
+priv fn limits_hold(mut t: std.Tape) -> bool {
+    settle_equals_exact_reserve(mut t) && rate_is_bounded(mut t) && retry_time_is_tight(mut t) && budget_is_never_exceeded(mut t)
+}
+
+test "budgets and rate limits hold at their boundaries (fuzz)" (seed: u64, mut t: std.Tape) { assert limits_hold(mut t) }
+
+test "budgets and rate limits hold at their boundaries (200 trials)" {
+    verify.property(seed: 41, trials: 200) { mut t => limits_hold(mut t) }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn reserve_and_settle(mut u: AccountUsage, limits: AccountLimits, guess: Load, actual: Load, now: u64) -> bool {
+    let .Ok(r) = try u.try_reserve(limits, guess, now) else { return false }
+    u.settle(limits, move r, actual, now)
+    true
+}
+
+test "reserving and settling allocate nothing" {
+    let limits = AccountLimits {
+        budget: BudgetLimits { daily_micros: .Some(100), monthly_micros: .Some(1000) }
+        rate: RateLimits { requests: .Some(10), input_tokens: .Some(1000), output_tokens: .Some(1000) }
+    }
+    let u = AccountUsage {}
+    let guess = Load { cost_micros: 60, input_tokens: 10, output_tokens: 10 }
+    assert reserve_and_settle(mut u, limits, guess, cost(50), JAN_30)
+    assert !reserve_and_settle(mut u, limits, guess, cost(50), JAN_30)
+}
