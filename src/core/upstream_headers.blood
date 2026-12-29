@@ -1,0 +1,223 @@
+/// 上流の応答ヘッダから、待ち時間と利用枠を読む。値は信用できない入力なので、読めないものは無視する。
+namespace vamp.core
+
+/// 応答ヘッダのうち、ここで使うものだけを写した値。`now_ms` と合わせて `read_limits` に渡す。
+@derive(Eq, Show)
+pub struct HeaderField { pub name: str, pub value: str }
+
+@derive(Copy, Eq, Show)
+pub struct UpstreamLimits {
+    /// 次に送ってよい時刻。
+    pub reset_at_ms: Option<u64> = .None
+    /// 5 時間の利用枠。
+    pub short_quota: Option<QuotaWindow> = .None
+    pub weekly_quota: Option<QuotaWindow> = .None
+}
+
+priv const SHORT_WINDOW_MS: u64 = 18_000_000
+priv const WEEK_MS: u64 = 604_800_000
+
+/// 種類ごとのレート制限。残りが 0 の種類のうち、最も遅く回復する時刻まで待つ。
+priv struct LimitGroup { priv name: str, priv remaining: Option<u64> = .None, priv reset_at_ms: Option<u64> = .None }
+
+/// 明示された `Retry-After` を、レート制限ごとのリセット時刻より優先する。
+pub fn read_limits(headers: [HeaderField], now_ms: u64) -> UpstreamLimits {
+    let out = UpstreamLimits {}
+    let retry: Option<u64> = .None
+    let groups: Vec<LimitGroup> = []
+    let short = Window {}
+    let weekly = Window {}
+    for h in headers {
+        let name = h.name.ascii_lower_str()
+        let value: view str = h.value.trim_view()
+        if name == "retry-after" { if retry is .None { retry = parse_retry_after(value, now_ms) } }
+        else if name == "retry-after-ms" {
+            if parse_count(value) is .Some(ms) { retry = .Some(after(now_ms, ms)) }
+        }
+        else if (try name.strip_prefix("anthropic-ratelimit-unified-")) is .Ok(rest) {
+            if (try rest.strip_prefix("5h-")) is .Ok(part) { short.read(part, value, now_ms) }
+            else if (try rest.strip_prefix("7d-")) is .Ok(part) { weekly.read(part, value, now_ms) }
+            else if rest == "reset" { note(mut groups, "unified", .Reset(parse_reset(value, now_ms))) }
+        }
+        else if (try name.strip_prefix("anthropic-ratelimit-")) is .Ok(rest) { note_suffix(mut groups, rest, value, now_ms) }
+        else if (try name.strip_prefix("x-ratelimit-")) is .Ok(rest) { note_prefix(mut groups, rest, value, now_ms) }
+        else if (try name.strip_prefix("x-codex-primary-")) is .Ok(part) { short.read_codex(part, value, now_ms) }
+        else if (try name.strip_prefix("x-codex-secondary-")) is .Ok(part) { weekly.read_codex(part, value, now_ms) }
+    }
+    out.reset_at_ms = if retry.is_some() { retry } else { latest_reset(groups) }
+    out.short_quota = short.finish(now_ms, SHORT_WINDOW_MS)
+    out.weekly_quota = weekly.finish(now_ms, WEEK_MS)
+    out
+}
+
+/// `Retry-After` は秒数か HTTP-date。
+pub fn parse_retry_after(value: view str, now_ms: u64) -> Option<u64> {
+    if parse_seconds(value) is .Some(ms) { return .Some(after(now_ms, ms)) }
+    let .Some(t) = http.parse_date(value.to_owned()) else { return .None }
+    if timestamp_ms(t) is .Some(at) { .Some(capped(at, now_ms)) } else { .None }
+}
+
+// ---- 利用枠 ----
+
+@derive(Copy)
+priv struct Window { priv used_permille: Option<u16> = .None, priv resets_at_ms: Option<u64> = .None }
+
+/// `utilization` は 0 から 1 の小数、`reset` は時刻。
+priv fn Window.read(mut w: Window, part: str, value: view str, now_ms: u64) {
+    if part == "utilization" { w.used_permille = share_permille(value, 1_000.0) }
+    if part == "reset" { w.resets_at_ms = parse_reset(value, now_ms) }
+}
+
+/// ChatGPT は百分率と、時刻か残り秒数で返す。
+priv fn Window.read_codex(mut w: Window, part: str, value: view str, now_ms: u64) {
+    if part == "used-percent" { w.used_permille = share_permille(value, 10.0) }
+    if part == "reset-at" { w.resets_at_ms = parse_reset(value, now_ms) }
+    if part == "reset-after-seconds" && parse_seconds(value) is .Some(ms) { w.resets_at_ms = .Some(after(now_ms, ms)) }
+}
+
+/// リセット時刻がなければ、枠の長さだけ先とみなす。
+priv fn Window.finish(w: Window, now_ms: u64, length_ms: u64) -> Option<QuotaWindow> {
+    let .Some(used_permille) = w.used_permille else { return .None }
+    .Some(QuotaWindow { used_permille, resets_at_ms: w.resets_at_ms ?? after(now_ms, length_ms) })
+}
+
+priv fn share_permille(value: view str, scale: f64) -> Option<u16> {
+    let n = std.num.parse_f64(value.to_owned()) ?? return .None
+    // NaN はどの比較も偽になる。
+    if !(n >= 0.0 && n <= 1_000_000.0) { return .None }
+    .Some(std.num.min((n * scale + 0.5).to_u64(), 1_000).to_u16())
+}
+
+// ---- レート制限 ----
+
+@derive(Copy)
+priv enum Note { Remaining { n: Option<u64> }, Reset { at_ms: Option<u64> } }
+
+priv fn note(mut groups: Vec<LimitGroup>, name: str, what: Note) {
+    let at = groups.find_index({ b => b.name == name })
+    let i = if at is .Some(n) { n } else {
+        // 種類は数個しかない。偽のヘッダで増やし続けない。
+        if groups.len() >= 16 { return }
+        groups.push(LimitGroup { name: name.clone() })
+        groups.len() - 1
+    }
+    match what {
+        .Remaining(n) => groups[i].remaining = n
+        .Reset(at_ms) => groups[i].reset_at_ms = at_ms
+    }
+}
+
+/// `requests-remaining`、`input-tokens-reset` の形。
+priv fn note_suffix(mut groups: Vec<LimitGroup>, rest: str, value: view str, now_ms: u64) {
+    if (try rest.strip_suffix("-remaining")) is .Ok(name) { note(mut groups, name, .Remaining(parse_count(value))) }
+    else if (try rest.strip_suffix("-reset")) is .Ok(name) { note(mut groups, name, .Reset(parse_reset(value, now_ms))) }
+}
+
+/// `remaining-requests`、`reset-tokens` の形。種類のない `remaining`・`reset` もある。
+priv fn note_prefix(mut groups: Vec<LimitGroup>, rest: str, value: view str, now_ms: u64) {
+    if rest == "remaining" || rest.starts_with("remaining-") { note(mut groups, rest[9..].clone(), .Remaining(parse_count(value))) }
+    else if rest == "reset" || rest.starts_with("reset-") { note(mut groups, rest[5..].clone(), .Reset(parse_reset(value, now_ms))) }
+}
+
+/// どれを使い切ったか分からなければ、最も早い時刻で様子を見る。
+priv fn latest_reset(groups: [LimitGroup]) -> Option<u64> {
+    let spent: Option<u64> = .None
+    let soonest: Option<u64> = .None
+    for b in groups {
+        let .Some(at) = b.reset_at_ms else { continue }
+        if b.remaining == .Some(0) { spent = .Some(std.num.max(spent ?? 0, at)) }
+        soonest = .Some(std.num.min(soonest ?? std.u64.MAX, at))
+    }
+    if spent.is_some() { spent } else { soonest }
+}
+
+// ---- 値の読み取り ----
+
+/// 桁の間違いや細工された値で、いつまでも止まらないようにする。
+priv fn capped(at_ms: u64, now_ms: u64) -> u64 { std.num.min(at_ms, now_ms.saturating_add(MAX_RESET_HORIZON_MS)) }
+
+priv fn after(now_ms: u64, ms: u64) -> u64 { now_ms.saturating_add(std.num.min(ms, MAX_RESET_HORIZON_MS)) }
+
+priv fn parse_count(value: view str) -> Option<u64> {
+    let n: Option<u64> = try value.to_owned().parse_u64()
+    n
+}
+
+priv fn timestamp_ms(t: std.time.Timestamp) -> Option<u64> { if t.ns < 0 { .None } else { .Some((t.ns / 1_000_000).to_u64()) } }
+
+/// リセット時刻の表し方は提供元で違う。RFC 3339、UNIX 時刻（秒かミリ秒）、残り時間（`6m0s`・`1.5s`・秒数）。
+priv fn parse_reset(value: view str, now_ms: u64) -> Option<u64> {
+    if (try std.time.parse_rfc3339(value.to_owned())) is .Ok(t) {
+        return if timestamp_ms(t) is .Some(at) { .Some(capped(at, now_ms)) } else { .None }
+    }
+    if parse_count(value) is .Some(n) {
+        if n >= 100_000_000_000 { return .Some(capped(n, now_ms)) }
+        if n >= 1_000_000_000 { return .Some(capped(n * 1_000, now_ms)) }
+        return .Some(after(now_ms, n.saturating_mul(1_000)))
+    }
+    if parse_duration(value) is .Some(ms) { .Some(after(now_ms, ms)) } else { .None }
+}
+
+/// 秒数。`30`・`1.5`・`34.07s`。端数は切り上げる。
+priv fn parse_seconds(value: view str) -> Option<u64> {
+    let last = value.len()
+    if last == 0 { return .None }
+    let digits: view str = if value.byte(last - 1) == 115 { value[..last - 1] } else { value }
+    parse_decimal_ms(digits, 1_000)
+}
+
+/// `1h2m3.5s`・`120ms`。
+priv fn parse_duration(value: view str) -> Option<u64> {
+    let total: u64 = 0
+    let at: u64 = 0
+    let n = value.len()
+    if n == 0 || n > 32 { return .None }
+    while at < n {
+        let start = at
+        while at < n && (std.text.is_ascii_digit(value.byte(at)) || value.byte(at) == 46) { at += 1 }
+        let digits: view str = value[start..at]
+        let unit: u64 = if at + 1 < n && value.byte(at) == 109 && value.byte(at + 1) == 115 { 1 }
+            else if at >= n { return .None }
+            else {
+                match value.byte(at) {
+                    100 => 86_400_000
+                    104 => 3_600_000
+                    109 => 60_000
+                    115 => 1_000
+                    _ => return .None
+                }
+            }
+        at += if unit == 1 { 2 } else { 1 }
+        let ms = parse_decimal_ms(digits, unit)?
+        total = total.saturating_add(ms)
+    }
+    .Some(total)
+}
+
+/// `digits` × `unit_ms`。整数部と小数部を分けて、浮動小数点を使わずに計算する。
+priv fn parse_decimal_ms(digits: view str, unit_ms: u64) -> Option<u64> {
+    let whole: u64 = 0
+    let fraction: u64 = 0
+    let scale: u64 = 1
+    let dot = false
+    let count: u64 = 0
+    for i in 0..digits.len() {
+        let b = digits.byte(i)
+        if b == 46 {
+            if dot { return .None }
+            dot = true
+            continue
+        }
+        if !std.text.is_ascii_digit(b) { return .None }
+        count += 1
+        let d = (b - 48).to_u64()
+        if !dot { whole = whole.saturating_mul(10).saturating_add(d) }
+        else if scale < 1_000_000 {
+            fraction = fraction * 10 + d
+            scale *= 10
+        }
+    }
+    if count == 0 { return .None }
+    let part = (fraction * unit_ms + scale - 1) / scale
+    .Some(whole.saturating_mul(unit_ms).saturating_add(part))
+}

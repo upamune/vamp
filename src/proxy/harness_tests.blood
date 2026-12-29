@@ -1,0 +1,201 @@
+/// ループバックのモック上流と、実際に待ち受けるゲートウェイをつなぐテスト用の部品。鍵と本文はすべて作り物。
+namespace vamp.proxy
+
+priv const CLIENT_TOKEN: str = "client-token-0123456789"
+priv const ADMIN_TOKEN: str = "admin-token-0123456789"
+
+/// テスト用の接続。モデル `test/m1` を `up-<id>` に読み替える。
+priv struct Peer {
+    priv id: str
+    priv protocol: vamp.core.WireProtocol
+    priv billing: vamp.core.BillingKind = .Free
+    priv limits: vamp.core.AccountLimits = vamp.core.AccountLimits {}
+    /// 空なら認証なし。
+    priv key: str = ""
+    /// `key` を OAuth のアクセストークンとして登録する。
+    priv oauth: bool = false
+    /// 空ならモック上流。
+    priv base_url: str = ""
+}
+
+priv struct Scenario {
+    priv peers: Vec<Peer>
+    /// モック上流が接続ごとに順に返す応答。`DROP` は何も返さずに閉じ、`PAUSE` で少し待ち、`HANG` で終わる応答は開いたままにする。
+    priv replies: Vec<str>
+    /// ゲートウェイへ順に送るリクエスト。
+    priv requests: Vec<str>
+}
+
+priv struct Observed {
+    /// クライアントが受け取った応答。
+    priv answers: Vec<str>
+    /// 上流が受け取ったリクエスト。
+    priv received: Vec<str>
+    priv events: Vec<vamp.store.UsageEvent>
+    priv accounts: Vec<vamp.store.AccountView>
+}
+
+priv struct Mock {
+    priv listener: std.os.Fd
+    priv received: std.sync.Mutex<Vec<str>>
+}
+
+priv const TEST_WAIT_NS: u64 = 10_000_000_000
+
+/// `Content-Length` の分まで読む。
+priv fn read_whole(mut s: http.Socket) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let rx = std.bytes.Bytes.new()
+    let scanned: u64 = 0
+    let deadline = std.sys.Clock.now() + TEST_WAIT_NS
+    loop {
+        if http.next_request_with_limits(rx.view_of(), mut scanned, http.ConnLimits { max_head: 65_536, max_headers: 100, max_body: MAX_BODY_LIMIT }) is .More {} else { break }
+        let got: Option<u64> = try s.read(mut rx, READ_CHUNK, deadline)
+        if (got ?? 0) == 0 { break }
+    }
+    rx.into_str_lossy()
+}
+
+priv fn read_to_end(mut s: http.Socket) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let rx = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + TEST_WAIT_NS
+    loop {
+        let got: Option<u64> = try s.read(mut rx, READ_CHUNK, deadline)
+        if (got ?? 0) == 0 { break }
+    }
+    rx.into_str_lossy()
+}
+
+priv fn run_mock(m: Mock, replies: Vec<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    for reply in replies {
+        let accepted = try std.sys.Net.accept(m.listener)
+        let .Ok(fd) = move accepted else { return }
+        let opened = try http.Socket.from_fd(move fd)
+        let .Ok(socket) = move opened else { return }
+        let request = read_whole(mut socket)
+        m.received.with { mut r => r.push(request) }
+        let hangs = reply.ends_with("HANG")
+        if reply != "DROP" {
+            let text = if hangs { reply[..reply.len() - 4].clone() } else { reply.clone() }
+            // 別々のパケットで届くように間を空ける。
+            for part in text.split("PAUSE") {
+                let _ = write_out(mut socket, part)
+                std.sys.Clock.sleep(std.time.millis(50))
+            }
+        }
+        if hangs { let _ = read_to_end(mut socket) }
+        socket.close()
+    }
+}
+
+/// 1 リクエストを送り、閉じられるまで読む。
+priv fn call(port: u16, request: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let dialed = try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 5, nsec: 0 }))
+    let .Ok(fd) = move dialed else { return "" }
+    let opened = try http.Socket.from_fd(move fd)
+    let .Ok(socket) = move opened else { return "" }
+    let _ = write_out(mut socket, request)
+    let answer = read_to_end(mut socket)
+    socket.close()
+    answer
+}
+
+priv fn seed(peers: [Peer], port: u16, vault: vamp.store.Vault, now: u64) needs { sql.Db, std.sys.Random } fails { sql.Error, vamp.store.RepoError, vamp.store.VaultError } {
+    let by = vamp.store.Stamp { actor: .Cli, now_ms: now }
+    for p in peers {
+        let base = if p.base_url.is_empty() { "http://127.0.0.1:$port" } else { p.base_url.clone() }
+        let origin = vamp.store.url_origin(base) ?? ""
+        if !p.key.is_empty() {
+            let spec = vamp.store.CredentialSpec { ref_id: "key-${p.id}", provider: "test", origin: origin.to_owned() }
+            if p.oauth { vamp.store.save_oauth_tokens(vault, spec, vamp.store.OAuthInfo { expires_at_ms: .None, account_id: "", scope: "" }, p.key, .None, by)? }
+            else { vamp.store.register_credential(vault, spec, p.key, by)? }
+        }
+        vamp.store.add_connection(vamp.store.ConnectionSpec {
+            id: p.id.clone(), provider: "test", protocol: p.protocol, auth: if p.oauth { .OAuth } else { .ApiKey }, billing: p.billing, mapping_text: "test/m1 -> up-${p.id}"
+            base_url: base, allow_private_host: base.starts_with("http://")
+            credential_ref: if p.key.is_empty() { .None } else { .Some("key-${p.id}") }
+            pricing: if p.billing is .Paid { .Some(vamp.core.ModelPricing { base: vamp.core.Rates { input: 1_000_000, output: 2_000_000, cache_read: 0, cache_write: 0, cache_write_long: 0 } }) } else { .None }
+        }, .None, by)?
+        vamp.store.set_account_limits(p.id, p.limits, by)?
+    }
+}
+
+priv fn test_timeouts() -> Timeouts { Timeouts { connect_ms: 2_000, stream_head_ms: 1_000, reply_head_ms: 1_000, idle_ms: 400, keepalive_ms: 100 } }
+
+/// ゲートウェイを起動し、リクエストを順に送り、使用量が保存されるまで待つ。
+priv fn play(s: Scenario) -> Observed
+    needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks }
+    fails { sql.Error, vamp.store.RepoError, vamp.store.VaultError, vamp.store.TokenConfigError, vamp.store.PathError, BindError, std.sys.IoError, std.os.Errno } {
+    let dir = std.r#test.TempDir.with_prefix("vamp-proxy")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let path = dir.join("vamp/vamp.db")?
+    vamp.store.prepare_database(path)?
+    let mock = Mock { listener: std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?, received: std.sync.Mutex.new([]) }
+    defer close_mock(move mock)
+    let mock_port = std.sys.Net.local_port(mock.listener)?
+    let tokens = vamp.store.AuthTokens.new(.Some(CLIENT_TOKEN), .Some(ADMIN_TOKEN))?
+    provide { sql.sqlite.Open(path, vamp.store.open_options()), http.DnsLookup, McpEndpoint.Absent } {
+        vamp.store.configure_session()?
+        let now = vamp.store.now_ms()
+        let vault = std.sync.Mutex.new(vamp.store.Vault.from_text("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")?)
+        defer vamp.store.Vault.close(std.sync.Mutex.into_inner(move vault))
+        vault.with { mut v => seed(s.peers, mock_port, v, now)? }
+        let hub = vamp.store.Hub.open(now)?
+        defer hub.release()
+        let server = Server.bind(ServerConfig { workers: 2, timeouts: test_timeouts() })?
+        defer server.close()
+        let answers: Vec<str> = []
+        scope {
+            let writer = fork { hub.run() }
+            let upstream = fork { run_mock(mock, s.replies) }
+            let gateway = fork { server.run(hub, vault, tokens) }
+            for r in s.requests { answers.push(call(server.port(), r)) }
+            server.stop()
+            std.tasks.Task.join_ok(move gateway)
+            std.tasks.Task.cancel(move upstream)
+            hub.close()
+            std.tasks.Task.join_ok(move writer)
+        }
+        let events = vamp.store.recent_requests(100)?
+        events.reverse()
+        Observed { answers, received: mock.received.with { mut r => r.clone() }, events, accounts: hub.accounts(vamp.store.now_ms()) }
+    }
+}
+
+priv fn close_mock(move m: Mock) needs { std.sys.Net } {
+    let Mock { listener, received } = move m
+    std.sys.Net.close_quiet(move listener)
+    let _ = std.sync.Mutex.into_inner(move received)
+}
+
+priv fn post(path: str, body: str) -> str { post_with(path, body, "") }
+
+/// `extra` は CRLF で終わるヘッダ行。
+priv fn post_with(path: str, body: str, extra: str) -> str {
+    "POST $path HTTP/1.1\r\nhost: 127.0.0.1\r\nauthorization: Bearer $CLIENT_TOKEN\r\ncontent-type: application/json\r\n${extra}content-length: ${body.len()}\r\n\r\n$body"
+}
+
+priv fn get(path: str) -> str { "GET $path HTTP/1.1\r\nhost: 127.0.0.1\r\nauthorization: Bearer $CLIENT_TOKEN\r\n\r\n" }
+
+priv fn reply(status: u16, body: str) -> str { reply_with(status, body, "") }
+
+priv fn reply_with(status: u16, body: str, extra: str) -> str {
+    "HTTP/1.1 $status X\r\ncontent-type: application/json\r\n${extra}content-length: ${body.len()}\r\n\r\n$body"
+}
+
+priv fn stream_reply(events: str) -> str { "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n$events" }
+
+priv fn status_of(answer: str) -> str { if answer.len() >= 12 { answer[9..12].clone() } else { "" } }
+
+priv fn body_of(answer: str) -> str {
+    let at = answer.find("\r\n\r\n") ?? return ""
+    answer[at + 4..].clone()
+}
+
+priv fn header_of(answer: str, name: str) -> str {
+    let head = answer[..answer.find("\r\n\r\n") ?? answer.len()].clone()
+    for line in head.split("\r\n") {
+        let colon = line.find(":") ?? continue
+        if line[..colon].clone().eq_ignore_ascii_case(name) { return line[colon + 1..].trim_view().to_owned() }
+    }
+    ""
+}

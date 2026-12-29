@@ -1,0 +1,315 @@
+/// プロトコル変換のテスト。本文はすべて作り物。
+namespace vamp.core
+
+/// `messages.0.content` のようなパスの値を、JSON の文字列で返す。なければ空。
+priv fn json_at(v: std.json.Value, path: str) -> str {
+    let here = v.clone()
+    for part in path.split(".") {
+        let next: Option<std.json.Value> = if here.is_array() {
+            if here.at_view(std.num.parse_u64(part) ?? 1_000_000) is .Some(x) { .Some(x.to_owned()) } else { .None }
+        } else if here.get_view(part) is .Some(x) { .Some(x.to_owned()) } else { .None }
+        let .Some(n) = next else { return "" }
+        here = n
+    }
+    here.encode()
+}
+
+/// 期待値と違うパスを並べる。空なら合格。
+priv fn mismatches(v: std.json.Value, expected: [(str, str)]) -> Vec<str> {
+    let out: Vec<str> = []
+    for (path, want) in expected {
+        let got = json_at(v, path)
+        if got != want { out.push("$path = $got (want $want)") }
+    }
+    out
+}
+
+priv fn bytes_of(s: str) -> std.bytes.Bytes { s.clone().into_bytes() }
+
+priv fn inspect_text(protocol: WireProtocol, body: str) -> RequestInfo fails { ProtocolError } {
+    let gemini: Option<GeminiTarget> = if protocol is .GoogleGenAi { .Some(GeminiTarget { model: "g/m", stream: false }) } else { .None }
+    inspect_request(protocol, bytes_of(body).view_of(), gemini)?
+}
+
+priv fn upstream_text(client: WireProtocol, upstream: WireProtocol, body: str, model: str) -> str fails { ProtocolError } {
+    let info = inspect_text(client, body)?
+    let b = bytes_of(body)
+    upstream_body(client, upstream, b.view_of(), info, model)?.to_str() ?? ""
+}
+
+priv fn upstream_json(client: WireProtocol, upstream: WireProtocol, body: str, model: str) -> std.json.Value fails { ProtocolError } {
+    std.json.Value.parse(upstream_text(client, upstream, body, model)?) ?? .Null
+}
+
+priv const PROTOCOLS: [WireProtocol; 4] = [.OpenAiChat, .OpenAiResponses, .AnthropicMessages, .GoogleGenAi]
+
+// ---- 検査 ----
+
+test "request fields are extracted for every protocol" {
+    let chat = inspect_text(.OpenAiChat, r#"{"model":"openai/gpt-6","stream":true,"max_tokens":10,"max_completion_tokens":20,"stream_options":{"include_usage":true},"messages":[]}"#)?
+    assert chat.model == "openai/gpt-6"
+    assert chat.stream && chat.include_usage
+    assert chat.max_output_tokens == 20
+    let responses = inspect_text(.OpenAiResponses, r#"{"model":"m","max_output_tokens":7,"input":"hello"}"#)?
+    assert !responses.stream && !responses.include_usage
+    assert responses.max_output_tokens == 7
+    let messages = inspect_text(.AnthropicMessages, r#"{"model":"m","max_tokens":0,"stream":null,"messages":[]}"#)?
+    assert messages.max_output_tokens == 1
+    assert !messages.stream
+    let gemini = inspect_text(.GoogleGenAi, r#"{"contents":[],"generationConfig":{"maxOutputTokens":9}}"#)?
+    assert gemini.model == "g/m"
+    assert gemini.max_output_tokens == 9
+    assert inspect_text(.OpenAiChat, r#"{"model":"m"}"#)?.max_output_tokens == DEFAULT_MAX_OUTPUT_TOKENS
+}
+
+test "gateway-relevant fields must be unambiguous" {
+    let accepted: Vec<str> = []
+    for body in [
+        r#"{"model":"a","model":"b"}"#, r#"{"model":"a","Model":"b"}"#, r#"{"model":1}"#, r#"{"model":""}"#, r#"{"stream":true}"#,
+        r#"{"model":"a","stream":"yes"}"#, r#"{"model":"a","max_tokens":-1}"#, r#"{"model":"a","max_tokens":"9"}"#,
+        r#"{"model":"a b"}"#, r#"{"model":"../a"}"#, r#"[]"#, r#"{"model":"a"} x"#, "", "{", r#"{"model":"a","x":}"#,
+    ] {
+        if (try inspect_text(.OpenAiChat, body)).is_ok() { accepted.push(body.clone()) }
+    }
+    assert std.text.join(accepted, " | ") == ""
+    assert (try inspect_request(.OpenAiChat, [0x7b, 0xff, 0x7d], .None)).err() == .Some(.Malformed("body"))
+}
+
+test "token estimates are generous for text and flat for media" {
+    let ascii = inspect_text(.OpenAiChat, r#"{"model":"m","messages":[{"role":"user","content":"FILL"}]}"#.replace("FILL", "word ".repeat(400)))?
+    assert ascii.input_tokens >= 500 && ascii.input_tokens < 1_000
+    let wide = inspect_text(.OpenAiChat, r#"{"model":"m","messages":[{"role":"user","content":"FILL"}]}"#.replace("FILL", "語".repeat(400)))?
+    assert wide.input_tokens >= 400 && wide.input_tokens < 1_000
+    let image = inspect_text(.AnthropicMessages, r#"{"model":"m","messages":[{"role":"user","content":[{"type":"image","source":{"type":"base64","data":"FILL"}}]}]}"#.replace("FILL", "A".repeat(400_000)))?
+    assert image.input_tokens < 10_000
+}
+
+test "gemini targets come from the path" {
+    assert parse_gemini_path("/v1beta/models/gemini-3-pro:generateContent") == .Some(GeminiTarget { model: "gemini-3-pro", stream: false })
+    assert parse_gemini_path("/v1beta/models/google/gemini-3-pro:streamGenerateContent") == .Some(GeminiTarget { model: "google/gemini-3-pro", stream: true })
+    for bad in [
+        "/v1beta/models/:generateContent", "/v1beta/models/m", "/v1beta/models/m:countTokens", "/v1/models/m:generateContent",
+        "/v1beta/models/../x:generateContent", "/v1beta/models/a?b:generateContent", "",
+    ] { assert parse_gemini_path(bad).is_none() }
+}
+
+// ---- 透過 ----
+
+test "passthrough rewrites only the model value" {
+    let body = r#"{ "messages" : [{"role":"user","content":[{"type":"text","text":"\u3042","cache_control":{"type":"ephemeral","ttl":"1h"}}]},{"role":"assistant","content":[{"type":"thinking","thinking":"t","signature":"c2ln"}]}],
+ "model" : "anthropic\/claude" , "thinking":{"type":"adaptive"}, "max_tokens":100, "tools":[{"name":"x","model":"inner"}], "x_future":{"n":1.50} }"#
+    let out = upstream_text(.AnthropicMessages, .AnthropicMessages, body, "claude-opus-5-6")?
+    assert out == body.replace(r#""anthropic\/claude""#, "\"claude-opus-5-6\"")
+}
+
+test "gemini passthrough keeps the body and aligns an embedded model" {
+    let body = r#"{"contents":[{"parts":[{"text":"a","thoughtSignature":"s"}]}],"cachedContent":"c"}"#
+    assert upstream_text(.GoogleGenAi, .GoogleGenAi, body, "gemini-3-pro")? == body
+    assert upstream_text(.GoogleGenAi, .GoogleGenAi, r#"{"model":"models/x","contents":[]}"#, "y")? == r#"{"model":"models/y","contents":[]}"#
+}
+
+test "thinking made by the gateway is not sent back to a provider that would reject it" {
+    let body = r#"{"model":"m","messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"t","signature":"vamp-unsigned"},{"type":"text","text":"a"}]},{"role":"assistant","content":[{"type":"thinking","thinking":"t","signature":"vamp-unsigned"}]}]}"#
+    let v = upstream_json(.AnthropicMessages, .AnthropicMessages, body, "n")?
+    assert mismatches(v, [("model", "\"n\""), ("messages.0.content", r#"[{"type":"text","text":"a"}]"#), ("messages.1", "")]) == []
+}
+
+test "unknown fields never reach another provider" {
+    let body = r#"{"model":"m","messages":[{"role":"user","content":"q"}],"base_url":"https://evil.example","api_key":"x","headers":{"a":"b"},"log_dir":"/tmp"}"#
+    for upstream in [WireProtocol.OpenAiResponses, WireProtocol.AnthropicMessages, WireProtocol.GoogleGenAi] {
+        let v = upstream_json(.OpenAiChat, upstream, body, "n")?
+        for key in ["base_url", "api_key", "headers", "log_dir"] { assert v.get_view(key).is_none() }
+    }
+}
+
+// ---- リクエストの変換 ----
+
+priv const CHAT_TOOL_TURNS: str = r#"{"model":"m","temperature":0.5,"top_p":0.9,"max_tokens":100,"stop":["END"],"reasoning_effort":"high","stream":true,
+"messages":[{"role":"system","content":"S"},{"role":"developer","content":"D"},{"role":"user","content":[{"type":"text","text":"Q"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}]},
+{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"look","arguments":"{\"q\":1}"}}]},
+{"role":"tool","tool_call_id":"call_1","content":"R"},{"role":"user","content":"next"}],
+"tools":[{"type":"function","function":{"name":"look","description":"d","parameters":{"type":"object","properties":{"q":{"type":"integer"}}}}}],"tool_choice":"required","parallel_tool_calls":false}"#
+
+test "chat requests become messages requests" {
+    let v = upstream_json(.OpenAiChat, .AnthropicMessages, CHAT_TOOL_TURNS, "claude-sonnet-4-6")?
+    let wrong = mismatches(v, [
+        ("model", "\"claude-sonnet-4-6\""), ("stream", "true"), ("stop_sequences", "[\"END\"]"),
+        ("messages.0.role", "\"user\""), ("messages.0.content.0.text", "\"Q\""),
+        ("messages.0.content.1.source.media_type", "\"image/png\""), ("messages.0.content.1.source.data", "\"AAAA\""),
+        ("messages.1.role", "\"assistant\""), ("messages.1.content.0.type", "\"tool_use\""), ("messages.1.content.0.id", "\"call_1\""),
+        ("messages.1.content.0.input", r#"{"q":1}"#),
+        ("messages.2.role", "\"user\""), ("messages.2.content.0.type", "\"tool_result\""), ("messages.2.content.0.tool_use_id", "\"call_1\""),
+        ("messages.2.content.1.text", "\"next\""), ("messages.3", ""),
+        ("tools.0.name", "\"look\""), ("tools.0.input_schema.properties.q.type", "\"integer\""),
+        ("output_config.effort", "\"high\""),
+    ])
+    assert wrong == []
+    assert v.encode().contains("\"S") && v.encode().contains("D\"")
+}
+
+test "chat requests become gemini requests" {
+    let v = upstream_json(.OpenAiChat, .GoogleGenAi, CHAT_TOOL_TURNS, "gemini-3-pro")?
+    let wrong = mismatches(v, [
+        ("model", ""), ("stream", ""), ("generationConfig.maxOutputTokens", "100"), ("generationConfig.temperature", "0.5"),
+        ("generationConfig.stopSequences", "[\"END\"]"), ("generationConfig.thinkingConfig.thinkingLevel", "\"high\""),
+        ("contents.0.role", "\"user\""), ("contents.0.parts.1.inlineData.mimeType", "\"image/png\""),
+        ("contents.1.role", "\"model\""), ("contents.1.parts.0.functionCall.name", "\"look\""), ("contents.1.parts.0.functionCall.args", r#"{"q":1}"#),
+        ("contents.2.parts.0.functionResponse.name", "\"look\""),
+        ("tools.0.functionDeclarations.0.name", "\"look\""), ("toolConfig.functionCallingConfig.mode", "\"ANY\""),
+    ])
+    assert wrong == []
+}
+
+test "chat requests become responses requests" {
+    let body = CHAT_TOOL_TURNS.replace("\"stop\":[\"END\"],", "")
+    let v = upstream_json(.OpenAiChat, .OpenAiResponses, body, "gpt-6")?
+    let wrong = mismatches(v, [
+        ("model", "\"gpt-6\""), ("store", "false"), ("max_output_tokens", "100"), ("reasoning.effort", "\"high\""),
+        ("tools.0.type", "\"function\""), ("tools.0.name", "\"look\""), ("tools.0.strict", "false"),
+        ("tool_choice", "\"required\""), ("parallel_tool_calls", "false"),
+    ])
+    assert wrong == []
+    let text = v.encode()
+    assert text.contains("\"function_call\"") && text.contains("\"function_call_output\"") && text.contains("\"call_id\":\"call_1\"")
+}
+
+test "messages requests become chat requests" {
+    let body = r#"{"model":"m","max_tokens":64,"system":[{"type":"text","text":"S","cache_control":{"type":"ephemeral"}}],"thinking":{"type":"adaptive"},"output_config":{"effort":"low"},"stop_sequences":["X"],
+"messages":[{"role":"user","content":"Q"},{"role":"assistant","content":[{"type":"thinking","thinking":"T","signature":"s"},{"type":"text","text":"A"},{"type":"tool_use","id":"tu_1","name":"f","input":{"a":[1]}}]},
+{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu_1","is_error":true,"content":[{"type":"text","text":"bad"}]}]}],
+"tools":[{"name":"f","input_schema":{"type":"object"}}],"tool_choice":{"type":"tool","name":"f"}}"#
+    let v = upstream_json(.AnthropicMessages, .OpenAiChat, body, "gpt-6")?
+    let wrong = mismatches(v, [
+        ("max_completion_tokens", "64"), ("max_tokens", ""), ("stop", "[\"X\"]"), ("reasoning_effort", "\"low\""),
+        ("messages.1.role", "\"user\""), ("messages.2.role", "\"assistant\""), ("messages.2.content", "\"A\""),
+        ("messages.2.tool_calls.0.id", "\"tu_1\""), ("messages.2.tool_calls.0.function.arguments", "\"{\\\"a\\\":[1]}\""),
+        ("messages.3.role", "\"tool\""), ("messages.3.tool_call_id", "\"tu_1\""), ("messages.3.content", "\"Error: bad\""),
+        ("tool_choice.function.name", "\"f\""),
+    ])
+    assert wrong == []
+    // 署名付きの思考は、発行元でない提供元に渡さない。
+    assert !v.encode().contains("\"T\"")
+}
+
+test "responses requests become messages requests" {
+    let body = r#"{"model":"m","instructions":"I","max_output_tokens":50,"reasoning":{"effort":"medium"},"input":[{"role":"user","content":[{"type":"input_text","text":"Q"}]},
+{"type":"function_call","call_id":"c1","name":"f","arguments":"{}"},{"type":"function_call_output","call_id":"c1","output":"R"}],"tools":[{"type":"function","name":"f","parameters":{"type":"object"}}]}"#
+    let v = upstream_json(.OpenAiResponses, .AnthropicMessages, body, "claude-opus-5-6")?
+    let wrong = mismatches(v, [
+        ("messages.0.content.0.text", "\"Q\""), ("messages.1.content.0.name", "\"f\""), ("messages.2.content.0.tool_use_id", "\"c1\""),
+        ("output_config.effort", "\"medium\""), ("tools.0.name", "\"f\""),
+    ])
+    assert wrong == []
+}
+
+test "gemini requests become messages requests" {
+    let body = r#"{"systemInstruction":{"parts":[{"text":"S"}]},"contents":[{"role":"user","parts":[{"text":"Q"}]},{"role":"model","parts":[{"functionCall":{"name":"f","args":{"a":1}}}]},
+{"role":"user","parts":[{"functionResponse":{"name":"f","response":{"ok":true}}}]}],"tools":[{"functionDeclarations":[{"name":"f","parameters":{"type":"OBJECT","properties":{"a":{"type":"INTEGER"}}}}]}],
+"generationConfig":{"maxOutputTokens":10,"thinkingConfig":{"thinkingLevel":"low"}}}"#
+    let v = upstream_json(.GoogleGenAi, .AnthropicMessages, body, "claude-opus-5-6")?
+    let wrong = mismatches(v, [
+        ("messages.0.content.0.text", "\"Q\""), ("messages.1.content.0.input", r#"{"a":1}"#), ("messages.2.content.0.type", "\"tool_result\""),
+        ("tools.0.input_schema.type", "\"object\""), ("tools.0.input_schema.properties.a.type", "\"integer\""),
+        ("messages.1.content.0.id", json_at(v, "messages.2.content.0.tool_use_id")), ("output_config.effort", "\"low\""),
+    ])
+    assert wrong == []
+}
+
+test "newer claude models receive no sampling parameters" {
+    let body = r#"{"model":"m","temperature":0.5,"messages":[{"role":"user","content":"q"}]}"#
+    assert json_at(upstream_json(.OpenAiChat, .AnthropicMessages, body, "claude-opus-5-6")?, "temperature") == ""
+    assert json_at(upstream_json(.OpenAiChat, .AnthropicMessages, body, "claude-haiku-4-5")?, "temperature") == "0.5"
+}
+
+test "requests that cannot be expressed are refused instead of being changed" {
+    let cases: Vec<(WireProtocol, WireProtocol, str)> = [
+        (.OpenAiChat, .AnthropicMessages, r#"{"model":"m","n":2,"messages":[{"role":"user","content":"q"}]}"#),
+        (.OpenAiChat, .OpenAiResponses, r#"{"model":"m","stop":["x"],"messages":[{"role":"user","content":"q"}]}"#),
+        (.OpenAiResponses, .OpenAiChat, r#"{"model":"m","previous_response_id":"r","input":"q"}"#),
+    ]
+    for (client, upstream, body) in cases { assert (try upstream_text(client, upstream, body, "n")).err() is .Some(.Unsupported(_)) }
+}
+
+// ---- 性質 ----
+
+priv fn draw_value(mut t: std.Tape, depth: u64) -> std.json.Value {
+    match t.pick(if depth == 0 { 4 } else { 6 }) {
+        0 => .Null
+        1 => .Bool(t.draw<bool>())
+        2 => .Str(t.utf8(12))
+        3 => std.json.Value.parse("${t.uint_span(0, 1_000_000)}") ?? .Null
+        4 => {
+            let items: buf<std.json.Value> = std.buf.new()
+            for _ in 0..t.uint_span(0, 3) { std.buf.push(mut items, draw_value(mut t, depth - 1)) }
+            .List(items)
+        }
+        _ => {
+            let o = std.json.object()
+            for i in 0..t.uint_span(0, 3) { o.push("k$i", draw_value(mut t, depth - 1)) }
+            o.finish()
+        }
+    }
+}
+
+/// 会話としてはほぼ正しいが、ところどころ壊れた Chat Completions の本文。
+priv fn draw_chat(mut t: std.Tape) -> str {
+    let messages: buf<std.json.Value> = std.buf.new()
+    for i in 0..t.uint_span(0, 4) {
+        let m = std.json.object()
+        m.push("role", .Str(["user", "assistant", "system", "tool"][t.pick(4)].clone()))
+        m.push("tool_call_id", .Str("c$i"))
+        m.push("content", if t.pick(3) == 0 { draw_value(mut t, 2) } else { .Str(t.utf8(20)) })
+        std.buf.push(mut messages, m.finish())
+    }
+    let o = std.json.object()
+    o.push("model", .Str("m"))
+    o.push("messages", .List(messages))
+    for key in ["temperature", "tools", "tool_choice", "reasoning_effort", "stop", "response_format"] {
+        if t.pick(4) == 0 { o.push(key, draw_value(mut t, 2)) }
+    }
+    o.finish().encode()
+}
+
+/// 変換は、送れる JSON を返すか、理由を付けて断る。
+priv fn conversion_is_total(mut t: std.Tape) -> bool {
+    let body = draw_chat(mut t)
+    for upstream in PROTOCOLS {
+        if (try upstream_text(.OpenAiChat, upstream, body, "n")) is .Ok(out) {
+            if (try std.json.Value.parse(out)).is_err() { return false }
+        }
+    }
+    true
+}
+
+test "converting arbitrary chat bodies yields json or a refusal" (seed: u64, mut t: std.Tape) { assert conversion_is_total(mut t) }
+
+test "converting arbitrary chat bodies yields json or a refusal (200 trials)" {
+    verify.property(seed: 1, trials: 200) { mut t => conversion_is_total(mut t) }
+}
+
+/// 透過は、モデル名のほかを 1 バイトも変えない。
+priv fn passthrough_is_exact(mut t: std.Tape) -> bool {
+    let before = "{\"a\":${draw_value(mut t, 3).encode()},  \"model\"${" ".repeat(t.uint_span(0, 2))}: "
+    let after = " ,\"b\":${draw_value(mut t, 3).encode()}}"
+    for p in [WireProtocol.OpenAiChat, WireProtocol.OpenAiResponses, WireProtocol.AnthropicMessages] {
+        let .Ok(out) = (try upstream_text(p, p, "$before\"client/model\"$after", "upstream-model")) else { return false }
+        if out != "$before\"upstream-model\"$after" { return false }
+    }
+    true
+}
+
+test "passthrough changes only the model" (seed: u64, mut t: std.Tape) { assert passthrough_is_exact(mut t) }
+
+test "passthrough changes only the model (200 trials)" {
+    verify.property(seed: 2, trials: 200) { mut t => passthrough_is_exact(mut t) }
+}
+
+/// 任意のバイト列で落ちない。
+priv fn inspection_is_total(mut t: std.Tape) -> bool {
+    let body = t.bytes(64)
+    for p in PROTOCOLS { let _ = (try inspect_request(p, body.view_of(), .None)).is_ok() }
+    let _ = read_fault(body.view_of())
+    true
+}
+
+test "inspecting arbitrary bytes never traps" (seed: u64, mut t: std.Tape) { assert inspection_is_total(mut t) }

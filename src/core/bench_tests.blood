@@ -106,3 +106,54 @@ pub fn bench_budget_reserve_settle(mut b: std.perf.Bencher) -> u64 {
     }
     acc.black_box()
 }
+
+/// ツール定義と 40 往復の会話を持つ、約 100 KiB の Messages リクエスト。
+priv fn bench_request() -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str(r#"{"model":"anthropic/claude-opus-5-6","max_tokens":4000,"stream":true,"system":"Be brief.","tools":["#)
+    for i in 0u32..20 {
+        if i > 0 { out.push_str(",") }
+        out.push_str(r#"{"name":"tool_FILL","description":"Reads one file.","input_schema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}"#.replace("FILL", "$i"))
+    }
+    out.push_str(r#"],"messages":["#)
+    let text = "lorem ipsum dolor sit amet ".repeat(45)
+    for i in 0u32..40 {
+        if i > 0 { out.push_str(",") }
+        out.push_str(r#"{"role":"user","content":[{"type":"text","text":"FILL"}]},{"role":"assistant","content":[{"type":"text","text":"FILL"}]}"#.replace("FILL", text))
+    }
+    out.push_str("]}")
+    out
+}
+
+/// 受信から上流の本文ができるまで。
+priv fn bench_request_to(mut b: std.perf.Bencher, upstream: WireProtocol) -> u64 {
+    let body = bench_request()
+    b.set_bytes_per_iter(body.len())
+    let acc: u64 = 0
+    while b.step() {
+        let info: Option<RequestInfo> = try inspect_request(.AnthropicMessages, body.view_of(), .None)
+        let .Some(info) = info else { continue }
+        let sent: Option<std.bytes.Bytes> = try upstream_body(.AnthropicMessages, upstream, body.view_of(), info, "claude-opus-5-6")
+        if sent is .Some(s) { acc = acc.wrapping_add(s.len()) }
+    }
+    acc.black_box()
+}
+
+pub fn bench_request_passthrough(mut b: std.perf.Bencher) -> u64 { bench_request_to(mut b, .AnthropicMessages) }
+
+pub fn bench_request_messages_to_chat(mut b: std.perf.Bencher) -> u64 { bench_request_to(mut b, .OpenAiChat) }
+
+pub fn bench_request_messages_to_gemini(mut b: std.perf.Bencher) -> u64 { bench_request_to(mut b, .GoogleGenAi) }
+
+/// 約 4 KiB の非ストリーム応答。
+pub fn bench_reply_messages_to_chat(mut b: std.perf.Bencher) -> u64 {
+    let body = std.bytes.Bytes.new()
+    body.push_str(r#"{"id":"m","type":"message","role":"assistant","content":[{"type":"text","text":"FILL"}],"stop_reason":"end_turn","usage":{"input_tokens":20000,"output_tokens":800}}"#.replace("FILL", "lorem ipsum dolor sit amet ".repeat(150)))
+    b.set_bytes_per_iter(body.len())
+    let acc: u64 = 0
+    while b.step() {
+        let out: Option<std.bytes.Bytes> = try downstream_body(.OpenAiChat, .AnthropicMessages, body.view_of(), "test/m1", 1_798_588_800_000)
+        if out is .Some(o) { acc = acc.wrapping_add(o.len()) }
+    }
+    acc.black_box()
+}

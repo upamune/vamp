@@ -1,0 +1,753 @@
+/// ストリームの変換。SSE のイベントを 1 つずつ受け取り、クライアントの形式のイベントを返す状態機械。
+///
+/// 上流のイベントを共通の部品（`Piece`）に分けてから、クライアントの形式で書き出す。
+/// 透過のときは何も書き出さず、使用量・終了・エラーだけを読み取る。
+namespace vamp.core
+
+/// 書き出す 1 イベント。`event` は空ならイベント名なし。
+@derive(Eq, Show)
+pub struct WireEvent { pub event: str = "", pub data: str }
+
+/// ストリームの途中で起きた障害。
+@derive(Copy, Eq, Show)
+pub enum StreamFault {
+    Overloaded
+    RateLimited
+    QuotaExhausted
+    Unauthorized
+    BadRequest
+    Upstream
+    /// 終わりの印がないまま途切れた。
+    Truncated
+    /// 読めないイベントか、溜められる量を超えた出力。
+    Malformed
+}
+
+pub fn StreamFault.failure(f: StreamFault) -> Failure {
+    match f {
+        .RateLimited => .RateLimited(.None)
+        .QuotaExhausted => .QuotaExhausted(.None)
+        .Unauthorized => .Unauthorized
+        .BadRequest => .BadRequest
+        .Overloaded | .Upstream | .Truncated | .Malformed => .Transient
+    }
+}
+
+/// クライアントに見せる説明。上流の文面は使わない。
+priv fn StreamFault.text(f: StreamFault) -> str {
+    match f {
+        .Overloaded => "The upstream provider is overloaded."
+        .RateLimited => "The upstream provider rate limited this request."
+        .QuotaExhausted => "The upstream account has no quota left."
+        .Unauthorized => "The upstream provider rejected the credential."
+        .BadRequest => "The upstream provider rejected this request."
+        .Upstream => "The upstream provider failed."
+        .Truncated => "The upstream stream ended early."
+        .Malformed => "The upstream stream could not be read."
+    }
+}
+
+priv fn StreamFault.status(f: StreamFault) -> u16 {
+    match f {
+        .Overloaded => 529
+        .RateLimited | .QuotaExhausted => 429
+        .BadRequest => 400
+        .Unauthorized | .Upstream | .Truncated | .Malformed => 502
+    }
+}
+
+/// 最後の応答に全文を載せる形式のために溜める量の上限。
+priv const MAX_COLLECTED: u64 = 16_777_216
+
+/// 1 つの応答に含まれる呼び出しの数の上限。
+priv const MAX_CALLS: u64 = 256
+
+@derive(Eq, Show)
+priv enum Piece {
+    Text { text: str }
+    Thought { text: str }
+    /// `slot` は上流が呼び出しを区別する番号。
+    Call { slot: u64, id: str, name: str }
+    Arguments { slot: u64, json: str }
+}
+
+pub struct StreamConverter {
+    priv client: WireProtocol
+    priv upstream: WireProtocol
+    priv model: str
+    priv created: u64
+    priv include_usage: bool
+    // 読み取り
+    priv id: str = ""
+    priv usage: Option<TokenUsage> = .None
+    priv finish: Option<Finish> = .None
+    priv ended: bool = false
+    priv fault: Option<StreamFault> = .None
+    priv calls: Vec<u64> = []
+    // 書き出し
+    priv begun: bool = false
+    priv closed: bool = false
+    /// 書き出し中のブロックと、その中身。
+    priv open: Option<Block> = .None
+    priv open_slot: u64 = 0
+    /// 次のブロックの番号。
+    priv index: u64 = 0
+    priv call_index: u64 = 0
+    priv sequence: u64 = 0
+    priv items: Vec<str> = []
+    priv collected: u64 = 0
+}
+
+/// `include_usage` は、Chat Completions のクライアントが使用量のイベントを求めたか。
+pub fn StreamConverter.new(client: WireProtocol, upstream: WireProtocol, model: str, include_usage: bool, now_ms: u64) -> StreamConverter {
+    StreamConverter { client, upstream, model: model.clone(), created: now_ms / 1_000, include_usage }
+}
+
+pub fn StreamConverter.is_passthrough(c: StreamConverter) -> bool { c.client == c.upstream }
+
+pub fn StreamConverter.usage(c: StreamConverter) -> Option<TokenUsage> { c.usage }
+
+pub fn StreamConverter.fault(c: StreamConverter) -> Option<StreamFault> { c.fault }
+
+/// 終わりの印を受け取ったか、障害が起きた。以後のイベントは読まない。
+pub fn StreamConverter.is_over(c: StreamConverter) -> bool { c.ended || c.fault.is_some() }
+
+/// 上流のイベントを 1 つ読む。
+pub fn StreamConverter.feed(mut c: StreamConverter, event: str, data: str, mut out: Vec<WireEvent>) {
+    if c.is_over() { return }
+    if data.trim_view() == "[DONE]" {
+        c.ended = true
+    } else if c.is_passthrough() {
+        c.observe(data)
+    } else {
+        let v = std.json.Value.parse(data) ?? .Null
+        if !v.is_object() {
+            c.fault = .Some(.Malformed)
+        } else {
+            match c.upstream {
+                .OpenAiChat => c.read_chat_chunk(v, mut out)
+                .OpenAiResponses => c.read_responses_event(v, mut out)
+                .AnthropicMessages => c.read_messages_event(v, mut out)
+                .GoogleGenAi => c.read_gemini_chunk(v, mut out)
+            }
+        }
+    }
+    if c.fault.is_none() && c.ended { c.write_end(mut out) }
+}
+
+/// 上流が接続を閉じた。終わりの印がなければ、終了理由を受け取っていたかで判断する。
+pub fn StreamConverter.end_of_input(mut c: StreamConverter, mut out: Vec<WireEvent>) {
+    if c.is_over() { return }
+    if c.finish.is_none() {
+        c.fault = .Some(.Truncated)
+        return
+    }
+    c.ended = true
+    c.write_end(mut out)
+}
+
+/// 接続の障害を記録する。
+pub fn StreamConverter.break_off(mut c: StreamConverter, fault: StreamFault) { if !c.is_over() { c.fault = .Some(fault) } }
+
+/// 障害をクライアントに伝えるイベント。
+pub fn StreamConverter.error_event(c: StreamConverter) -> WireEvent {
+    let f = c.fault ?? .Upstream
+    match c.client {
+        .AnthropicMessages => WireEvent { event: "error", data: error_body(.AnthropicMessages, f.status(), f.text()) }
+        .OpenAiResponses => {
+            let w = std.json.Writer.new()
+            w.object { mut w =>
+                w.field_str("type", "error")
+                w.field_u64("sequence_number", c.sequence)
+                w.field_str("code", openai_error_type(f.status()))
+                w.field_str("message", f.text())
+                w.field_null("param")
+            }
+            WireEvent { event: "error", data: w.finish() }
+        }
+        .OpenAiChat | .GoogleGenAi => WireEvent { data: error_body(c.client, f.status(), f.text()) }
+    }
+}
+
+// ---- 読み取り ----
+
+priv fn fault_of_error(e: std.json.Value) -> StreamFault {
+    if present(e, "details") is .Some(d) && is_quota_code(str_of(d, "error_code")) { return .QuotaExhausted }
+    // Gemini の `code` は数値。
+    let by_code: Option<StreamFault> = if count_of(e, "code") is .Some(n) { fault_of_status(n) } else { .None }
+    if by_code is .Some(f) { return f }
+    for key in ["type", "code", "status"] {
+        let name = str_of(e, key)
+        if is_quota_code(name) { return .QuotaExhausted }
+        match name.to_owned() {
+            "overloaded_error" | "server_is_overloaded" | "slow_down" | "UNAVAILABLE" => return .Overloaded
+            "rate_limit_error" | "rate_limit_exceeded" | "RESOURCE_EXHAUSTED" => return .RateLimited
+            "authentication_error" | "permission_error" | "invalid_api_key" => return .Unauthorized
+            "invalid_request_error" | "invalid_prompt" | "context_length_exceeded" | "INVALID_ARGUMENT" => return .BadRequest
+            _ => {}
+        }
+    }
+    .Upstream
+}
+
+priv fn fault_of_status(status: u64) -> Option<StreamFault> {
+    match status {
+        400 | 404 | 413 | 422 => .Some(.BadRequest)
+        401 | 403 => .Some(.Unauthorized)
+        402 => .Some(.QuotaExhausted)
+        429 => .Some(.RateLimited)
+        503 | 529 => .Some(.Overloaded)
+        _ => if status >= 500 && status < 600 { .Some(.Upstream) } else { .None }
+    }
+}
+
+priv fn StreamConverter.merge_usage(mut c: StreamConverter, v: std.json.Value) {
+    let u = c.usage ?? TokenUsage {}
+    update_usage(mut u, c.upstream, v)
+    c.usage = .Some(u)
+}
+
+/// 本文を写さずに、必要な項目だけを読む。
+priv fn StreamConverter.observe(mut c: StreamConverter, data: str) {
+    // 透過では、知らない形のイベントもそのまま渡す。
+    let _ = try c.observe_fields(std.json.Cursor.new(data))
+}
+
+priv fn StreamConverter.observe_fields(mut c: StreamConverter, root: std.json.Cursor) fails { std.json.Bad } {
+    if !(root.kind()? is .Object) { return }
+    let kind = if c.upstream is .AnthropicMessages | .OpenAiResponses { root.opt_str("type")? ?? "" } else { "" }
+    let holder: Option<std.json.Cursor> = match c.upstream {
+        .OpenAiChat | .GoogleGenAi => .Some(root)
+        .AnthropicMessages => match kind {
+            "message_start" => root.opt_field("message")?
+            "message_delta" | "error" => .Some(root)
+            _ => .None
+        }
+        .OpenAiResponses => match kind {
+            "response.completed" | "response.incomplete" | "response.failed" => root.opt_field("response")?
+            "error" => .Some(root)
+            _ => .None
+        }
+    }
+    if kind == "message_stop" { c.ended = true }
+    let .Some(h) = holder else { return }
+    if h.opt_field(if c.upstream is .GoogleGenAi { "usageMetadata" } else { "usage" })? is .Some(u) {
+        c.merge_usage(std.json.Value.parse_bytes(u.raw()?)?)
+    }
+    if kind == "response.completed" || kind == "response.incomplete" { c.ended = true }
+    if h.opt_field("error")? is .Some(e) {
+        let v = std.json.Value.parse_bytes(e.raw()?)?
+        if !v.is_null() { c.fault = .Some(fault_of_error(v)) }
+    } else if kind == "error" || kind == "response.failed" { c.fault = .Some(fault_of_error(std.json.Value.parse_bytes(root.raw()?)?)) }
+    if c.upstream is .OpenAiChat | .GoogleGenAi && observed_finish(h, c.upstream)? { c.finish = .Some(.Stop) }
+}
+
+priv fn observed_finish(root: std.json.Cursor, upstream: WireProtocol) -> bool fails { std.json.Bad } {
+    let is_chat = upstream is .OpenAiChat
+    if !is_chat && root.opt_field("promptFeedback")? is .Some(_) { return true }
+    let .Some(list) = root.opt_field(if is_chat { "choices" } else { "candidates" })? else { return false }
+    let items = list
+    let .Some(first) = items.next_elem()? else { return false }
+    first.opt_str(if is_chat { "finish_reason" } else { "finishReason" })?.is_some()
+}
+
+priv fn StreamConverter.set_id(mut c: StreamConverter, id: view str) { if c.id.is_empty() { c.id = id.to_owned() } }
+
+priv fn StreamConverter.read_chat_chunk(mut c: StreamConverter, v: std.json.Value, mut out: Vec<WireEvent>) {
+    if present(v, "error") is .Some(e) {
+        c.fault = .Some(fault_of_error(e))
+        return
+    }
+    c.set_id(str_of(v, "id"))
+    if present(v, "usage") is .Some(u) { c.merge_usage(u) }
+    let .Some(choices) = present(v, "choices") else { return }
+    let .Some(choice) = choices.at_view(0) else { return }
+    if present(choice, "delta") is .Some(d) {
+        c.write(.Thought(reasoning_text(d)), mut out)
+        c.write(.Text(str_of(d, "content").to_owned()), mut out)
+        c.write(.Text(str_of(d, "refusal").to_owned()), mut out)
+        if present(d, "tool_calls") is .Some(calls) {
+            for i in 0..calls.len() {
+                let .Some(call) = calls.at_view(i) else { continue }
+                let slot = count_of(call, "index") ?? i
+                let .Some(f) = present(call, "function") else { continue }
+                if !c.calls.contains(slot) {
+                    c.write(.Call { slot, id: str_of(call, "id").to_owned(), name: str_of(f, "name").to_owned() }, mut out)
+                }
+                c.write(.Arguments { slot, json: str_of(f, "arguments").to_owned() }, mut out)
+            }
+        }
+    }
+    let reason = str_of(choice, "finish_reason")
+    if !reason.is_empty() { c.finish = .Some(finish_of(.OpenAiChat, reason.to_owned(), !c.calls.is_empty())) }
+}
+
+priv fn StreamConverter.read_messages_event(mut c: StreamConverter, v: std.json.Value, mut out: Vec<WireEvent>) {
+    let slot = count_of(v, "index") ?? 0
+    match str_of(v, "type").to_owned() {
+        "message_start" => if present(v, "message") is .Some(m) {
+            c.set_id(str_of(m, "id"))
+            if present(m, "usage") is .Some(u) { c.merge_usage(u) }
+        }
+        "content_block_start" => if present(v, "content_block") is .Some(b) {
+            if str_of(b, "type") == "tool_use" {
+                c.write(.Call { slot, id: str_of(b, "id").to_owned(), name: str_of(b, "name").to_owned() }, mut out)
+            } else if str_of(b, "type") == "text" { c.write(.Text(str_of(b, "text").to_owned()), mut out) }
+        }
+        "content_block_delta" => if present(v, "delta") is .Some(d) {
+            match str_of(d, "type").to_owned() {
+                "text_delta" => c.write(.Text(str_of(d, "text").to_owned()), mut out)
+                "thinking_delta" => c.write(.Thought(str_of(d, "thinking").to_owned()), mut out)
+                // 提供元が実行するツールの引数は、呼び出しとして始めていないので渡さない。
+                "input_json_delta" => if c.calls.contains(slot) {
+                    c.write(.Arguments { slot, json: str_of(d, "partial_json").to_owned() }, mut out)
+                }
+                _ => {}
+            }
+        }
+        "message_delta" => {
+            if present(v, "usage") is .Some(u) { c.merge_usage(u) }
+            if present(v, "delta") is .Some(d) && present(d, "stop_reason").is_some() {
+                c.finish = .Some(finish_of(.AnthropicMessages, str_of(d, "stop_reason").to_owned(), !c.calls.is_empty()))
+            }
+        }
+        "message_stop" => c.ended = true
+        "error" => c.fault = .Some(if present(v, "error") is .Some(e) { fault_of_error(e) } else { fault_of_error(v) })
+        _ => {}
+    }
+}
+
+priv fn StreamConverter.read_responses_event(mut c: StreamConverter, v: std.json.Value, mut out: Vec<WireEvent>) {
+    let slot = count_of(v, "output_index") ?? 0
+    match str_of(v, "type").to_owned() {
+        "response.created" => if present(v, "response") is .Some(r) { c.set_id(str_of(r, "id")) }
+        "response.output_text.delta" | "response.refusal.delta" => c.write(.Text(str_of(v, "delta").to_owned()), mut out)
+        "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => c.write(.Thought(str_of(v, "delta").to_owned()), mut out)
+        "response.reasoning_summary_part.added" => if (count_of(v, "summary_index") ?? 0) > 0 { c.write(.Thought("\n\n"), mut out) }
+        "response.output_item.added" => if present(v, "item") is .Some(item) && str_of(item, "type") == "function_call" {
+            c.write(.Call { slot, id: str_of(item, "call_id").to_owned(), name: str_of(item, "name").to_owned() }, mut out)
+        }
+        "response.function_call_arguments.delta" => if c.calls.contains(slot) {
+            c.write(.Arguments { slot, json: str_of(v, "delta").to_owned() }, mut out)
+        }
+        "response.completed" | "response.incomplete" => {
+            let reason = ""
+            if present(v, "response") is .Some(r) {
+                if present(r, "usage") is .Some(u) { c.merge_usage(u) }
+                if present(r, "incomplete_details") is .Some(d) { reason = str_of(d, "reason").to_owned() }
+            }
+            c.finish = .Some(finish_of(.OpenAiResponses, reason, !c.calls.is_empty()))
+            c.ended = true
+        }
+        "response.failed" => {
+            let f: StreamFault = .Upstream
+            if present(v, "response") is .Some(r) {
+                if present(r, "usage") is .Some(u) { c.merge_usage(u) }
+                if present(r, "error") is .Some(e) { f = fault_of_error(e) }
+            }
+            c.fault = .Some(f)
+        }
+        "error" => c.fault = .Some(if present(v, "error") is .Some(e) { fault_of_error(e) } else { fault_of_error(v) })
+        _ => {}
+    }
+}
+
+priv fn StreamConverter.read_gemini_chunk(mut c: StreamConverter, v: std.json.Value, mut out: Vec<WireEvent>) {
+    if present(v, "error") is .Some(e) {
+        c.fault = .Some(fault_of_error(e))
+        return
+    }
+    c.set_id(str_of(v, "responseId"))
+    if present(v, "usageMetadata") is .Some(u) { c.merge_usage(u) }
+    if present(v, "promptFeedback") is .Some(f) && present(f, "blockReason").is_some() { c.finish = .Some(.Filtered) }
+    let .Some(candidates) = present(v, "candidates") else { return }
+    let .Some(first) = candidates.at_view(0) else { return }
+    if present(first, "content") is .Some(content) && present(content, "parts") is .Some(parts) {
+        for i in 0..parts.len() {
+            let .Some(p) = parts.at_view(i) else { continue }
+            if present(p, "functionCall") is .Some(f) {
+                let slot = c.calls.len()
+                if gemini_call(f, c.id, slot + 1) is .ToolCall { id, name, arguments } {
+                    c.write(.Call { slot, id: id.clone(), name: name.clone() }, mut out)
+                    c.write(.Arguments { slot, json: arguments.clone() }, mut out)
+                }
+            }
+            else if is_true(p, "thought") { c.write(.Thought(str_of(p, "text").to_owned()), mut out) }
+            else { c.write(.Text(str_of(p, "text").to_owned()), mut out) }
+        }
+    }
+    let reason = str_of(first, "finishReason")
+    if !reason.is_empty() { c.finish = .Some(finish_of(.GoogleGenAi, reason.to_owned(), !c.calls.is_empty())) }
+}
+
+// ---- 書き出し ----
+
+/// 部品を書き出す。種類が変わったら、前のブロックを閉じて新しいブロックを開く。
+priv fn StreamConverter.write(mut c: StreamConverter, piece: Piece, mut out: Vec<WireEvent>) {
+    if c.fault.is_some() { return }
+    let size = match piece {
+        .Text(s) | .Thought(s) => s.len()
+        .Arguments { json, .. } => json.len()
+        .Call { id, name, .. } => id.len() + name.len() + 1
+    }
+    if size == 0 { return }
+    c.collected += size
+    if c.collected > MAX_COLLECTED || c.calls.len() > MAX_CALLS {
+        c.fault = .Some(.Malformed)
+        return
+    }
+    c.write_begin(mut out)
+    match piece {
+        .Text(s) => {
+            if !(c.open is .Some(.Text { .. })) { c.open_block(.Text(""), mut out) }
+            c.append(s, mut out)
+        }
+        .Thought(s) => {
+            if !(c.open is .Some(.Thinking { .. })) { c.open_block(.Thinking { text: "", signature: "" }, mut out) }
+            c.append(s, mut out)
+        }
+        .Call { slot, id, name } => {
+            c.calls.push(slot)
+            c.open_slot = slot
+            c.open_block(.ToolCall { id: id.clone(), name: name.clone(), arguments: "" }, mut out)
+        }
+        .Arguments { slot, json } => {
+            // 閉じたブロックには追記できない。並行する呼び出しの引数を混ぜて送る上流は知られていない。
+            if !(c.open is .Some(.ToolCall { .. })) || c.open_slot != slot {
+                c.fault = .Some(.Malformed)
+                return
+            }
+            c.append(json, mut out)
+        }
+    }
+}
+
+priv fn StreamConverter.push(mut c: StreamConverter, event: str, move w: std.json.Writer, mut out: Vec<WireEvent>) {
+    c.sequence += 1
+    out.push(WireEvent { event: event.clone(), data: w.finish() })
+}
+
+/// Responses のイベントは種類と通し番号を本文にも持つ。
+priv fn StreamConverter.responses_event(mut c: StreamConverter, kind: str, mut out: Vec<WireEvent>, body: (mut std.json.Writer) -> () from { body }) {
+    let w = std.json.Writer.new()
+    let sequence = c.sequence
+    w.object { mut w =>
+        w.field_str("type", kind)
+        w.field_u64("sequence_number", sequence)
+        body(mut w)
+    }
+    c.push(kind, move w, mut out)
+}
+
+priv fn StreamConverter.write_begin(mut c: StreamConverter, mut out: Vec<WireEvent>) {
+    if c.begun { return }
+    c.begun = true
+    match c.client {
+        .OpenAiChat => c.chat_chunk(.None, .None, mut out) { mut w =>
+            w.field_str("role", "assistant")
+            w.field_str("content", "")
+        }
+        .AnthropicMessages => {
+            let w = std.json.Writer.new()
+            w.object { mut w =>
+                w.field_str("type", "message_start")
+                w.field_object("message") { mut w =>
+                    w.field_str("id", local_id("msg_", c.id))
+                    w.field_str("type", "message")
+                    w.field_str("role", "assistant")
+                    w.field_str("model", c.model)
+                    w.field_array("content") { mut w => let _ = w.len() }
+                    w.field_null("stop_reason")
+                    w.field_null("stop_sequence")
+                    w.key("usage")
+                    put_usage(mut w, .AnthropicMessages, TokenUsage { output: 0, ..c.usage ?? TokenUsage {} })
+                }
+            }
+            c.push("message_start", move w, mut out)
+        }
+        .OpenAiResponses => {
+            let one = std.json.Writer.new()
+            put_responses(mut one, c.id, c.model, c.created, .None, [], .None)
+            let response = std.json.Value.parse(one.finish()) ?? .Null
+            for kind in ["response.created", "response.in_progress"] {
+                c.responses_event(kind, mut out) { mut w => w.field("response", response) }
+            }
+        }
+        .GoogleGenAi => {}
+    }
+}
+
+/// `delta` に `body` の項目を持つ 1 チャンク。
+priv fn StreamConverter.chat_chunk(mut c: StreamConverter, finish: Option<Finish>, usage: Option<TokenUsage>, mut out: Vec<WireEvent>, body: (mut std.json.Writer) -> () from { body }) {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("id", local_id("chatcmpl-", c.id))
+        w.field_str("object", "chat.completion.chunk")
+        w.field_u64("created", c.created)
+        w.field_str("model", c.model)
+        w.field_array("choices") { mut w =>
+            // 使用量だけのチャンクは候補を持たない。
+            if usage.is_none() {
+                w.object { mut w =>
+                    w.field_u64("index", 0)
+                    w.field_object("delta") { mut w => body(mut w) }
+                    if finish is .Some(f) { w.field_str("finish_reason", finish_name(.OpenAiChat, f)) } else { w.field_null("finish_reason") }
+                }
+            }
+        }
+        if usage is .Some(u) {
+            w.key("usage")
+            put_usage(mut w, .OpenAiChat, u)
+        }
+    }
+    c.push("", move w, mut out)
+}
+
+priv fn StreamConverter.open_block(mut c: StreamConverter, move block: Block, mut out: Vec<WireEvent>) {
+    c.close_block(mut out)
+    match c.client {
+        .OpenAiChat => if block is .ToolCall { id, name, .. } {
+            let i = c.call_index
+            c.chat_chunk(.None, .None, mut out) { mut w =>
+                w.field_array("tool_calls") { mut w => put_chat_call(mut w, .Some(i), id, name, "") }
+            }
+        }
+        .AnthropicMessages => {
+            let w = std.json.Writer.new()
+            w.object { mut w =>
+                w.field_str("type", "content_block_start")
+                w.field_u64("index", c.index)
+                w.field_object("content_block") { mut w =>
+                    if block is .ToolCall { id, name, .. } {
+                        w.field_str("type", "tool_use")
+                        w.field_str("id", claude_id(id))
+                        w.field_str("name", name)
+                        w.field_object("input") { mut w => let _ = w.len() }
+                    } else if block is .Thinking { .. } {
+                        w.field_str("type", "thinking")
+                        w.field_str("thinking", "")
+                        w.field_str("signature", "")
+                    } else {
+                        w.field_str("type", "text")
+                        w.field_str("text", "")
+                    }
+                }
+            }
+            c.push("content_block_start", move w, mut out)
+        }
+        .OpenAiResponses => {
+            let id = output_item_id(block, c.id, c.index)
+            let index = c.index
+            let one = std.json.Writer.new()
+            put_output_item(mut one, block, id, false)
+            let item = std.json.Value.parse(one.finish()) ?? .Null
+            c.responses_event("response.output_item.added", mut out) { mut w =>
+                w.field_u64("output_index", index)
+                w.field("item", item)
+            }
+            if block is .Text { .. } { c.responses_part("response.content_part.added", "content_index", "output_text", id, "", mut out) }
+            if block is .Thinking { .. } { c.responses_part("response.reasoning_summary_part.added", "summary_index", "summary_text", id, "", mut out) }
+        }
+        .GoogleGenAi => {}
+    }
+    c.open = .Some(block)
+}
+
+priv fn StreamConverter.responses_part(mut c: StreamConverter, event: str, index_name: str, kind: str, id: str, text: str, mut out: Vec<WireEvent>) {
+    let index = c.index
+    c.responses_event(event, mut out) { mut w =>
+        w.field_str("item_id", id)
+        w.field_u64("output_index", index)
+        w.field_u64(index_name, 0)
+        w.key("part")
+        put_part(mut w, kind, text)
+    }
+}
+
+/// 本文の差分か、完成した本文。
+priv fn StreamConverter.responses_text(mut c: StreamConverter, event: str, index_name: Option<str>, field: str, id: str, text: str, mut out: Vec<WireEvent>) {
+    let index = c.index
+    c.responses_event(event, mut out) { mut w =>
+        w.field_str("item_id", id)
+        w.field_u64("output_index", index)
+        if index_name is .Some(name) { w.field_u64(name, 0) }
+        w.field_str(field, text)
+    }
+}
+
+/// 開いているブロックに続きを書く。
+priv fn StreamConverter.append(mut c: StreamConverter, text: str, mut out: Vec<WireEvent>) {
+    let kind: u8 = match c.open {
+        .Some(.Text { .. }) => 0
+        .Some(.Thinking { .. }) => 1
+        _ => 2
+    }
+    match c.client {
+        .OpenAiChat => {
+            let i = c.call_index
+            c.chat_chunk(.None, .None, mut out) { mut w =>
+                match kind {
+                    0 => w.field_str("content", text)
+                    1 => w.field_str("reasoning_content", text)
+                    _ => w.field_array("tool_calls") { mut w =>
+                        w.object { mut w =>
+                            w.field_u64("index", i)
+                            w.field_object("function") { mut w => w.field_str("arguments", text) }
+                        }
+                    }
+                }
+            }
+        }
+        .AnthropicMessages => {
+            let (name, field) = match kind {
+                0 => ("text_delta", "text")
+                1 => ("thinking_delta", "thinking")
+                _ => ("input_json_delta", "partial_json")
+            }
+            c.messages_delta(name, field, text, mut out)
+        }
+        .OpenAiResponses => {
+            c.remember(text)
+            let id = c.open_id()
+            match kind {
+                0 => c.responses_text("response.output_text.delta", .Some("content_index"), "delta", id, text, mut out)
+                1 => c.responses_text("response.reasoning_summary_text.delta", .Some("summary_index"), "delta", id, text, mut out)
+                _ => c.responses_text("response.function_call_arguments.delta", .None, "delta", id, text, mut out)
+            }
+        }
+        .GoogleGenAi => match kind {
+            0 => c.gemini_chunk([.Text(text.clone())], .None, mut out)
+            1 => c.gemini_chunk([.Thinking { text: text.clone(), signature: "" }], .None, mut out)
+            // Gemini の呼び出しは分割できないので、引数が揃ってから書く。
+            _ => c.remember(text)
+        }
+    }
+}
+
+priv fn StreamConverter.remember(mut c: StreamConverter, text: str) {
+    match move c.open.take() {
+        .Some(.Text(s)) => {
+            s.push(text)
+            c.open = .Some(.Text(s))
+        }
+        .Some(.Thinking { text: s, signature }) => {
+            s.push(text)
+            c.open = .Some(.Thinking { text: s, signature })
+        }
+        .Some(.ToolCall { id, name, arguments }) => {
+            arguments.push(text)
+            c.open = .Some(.ToolCall { id, name, arguments })
+        }
+        other => c.open = other
+    }
+}
+
+priv fn StreamConverter.open_id(c: StreamConverter) -> str {
+    if c.open is .Some(b) { output_item_id(b, c.id, c.index) } else { "" }
+}
+
+priv fn StreamConverter.messages_delta(mut c: StreamConverter, kind: str, field: str, text: str, mut out: Vec<WireEvent>) {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("type", "content_block_delta")
+        w.field_u64("index", c.index)
+        w.field_object("delta") { mut w =>
+            w.field_str("type", kind)
+            w.field_str(field, text)
+        }
+    }
+    c.push("content_block_delta", move w, mut out)
+}
+
+priv fn StreamConverter.gemini_chunk(mut c: StreamConverter, blocks: [Block], finish: Option<Finish>, mut out: Vec<WireEvent>) {
+    let w = std.json.Writer.new()
+    put_gemini(mut w, c.id, c.model, blocks, finish, if finish.is_some() { c.usage } else { .None })
+    c.push("", move w, mut out)
+}
+
+priv fn StreamConverter.close_block(mut c: StreamConverter, mut out: Vec<WireEvent>) {
+    let id = c.open_id()
+    let .Some(block) = c.open.take() else { return }
+    match c.client {
+        .OpenAiChat => {}
+        .AnthropicMessages => {
+            if block is .Thinking { .. } { c.messages_delta("signature_delta", "signature", UNSIGNED_REASONING, mut out) }
+            let w = std.json.Writer.new()
+            w.object { mut w =>
+                w.field_str("type", "content_block_stop")
+                w.field_u64("index", c.index)
+            }
+            c.push("content_block_stop", move w, mut out)
+        }
+        .OpenAiResponses => {
+            match block {
+                .Text(text) => {
+                    c.responses_text("response.output_text.done", .Some("content_index"), "text", id, text, mut out)
+                    c.responses_part("response.content_part.done", "content_index", "output_text", id, text, mut out)
+                }
+                .Thinking { text, .. } => {
+                    c.responses_text("response.reasoning_summary_text.done", .Some("summary_index"), "text", id, text, mut out)
+                    c.responses_part("response.reasoning_summary_part.done", "summary_index", "summary_text", id, text, mut out)
+                }
+                .ToolCall { arguments, .. } => {
+                    c.responses_text("response.function_call_arguments.done", .None, "arguments", id, arguments_or_empty(arguments).to_owned(), mut out)
+                }
+                _ => {}
+            }
+            let one = std.json.Writer.new()
+            put_output_item(mut one, block, id, true)
+            let text = one.finish()
+            let item = std.json.Value.parse(text) ?? .Null
+            let index = c.index
+            c.responses_event("response.output_item.done", mut out) { mut w =>
+                w.field_u64("output_index", index)
+                w.field("item", item)
+            }
+            c.items.push(text)
+        }
+        .GoogleGenAi => if block is .ToolCall { .. } { c.gemini_chunk([block.clone()], .None, mut out) }
+    }
+    if block is .ToolCall { .. } { c.call_index += 1 }
+    c.index += 1
+}
+
+/// 終わりのイベントを書く。透過では上流のイベントがそのまま届いている。
+priv fn StreamConverter.write_end(mut c: StreamConverter, mut out: Vec<WireEvent>) {
+    if c.is_passthrough() || c.closed { return }
+    c.closed = true
+    c.write_begin(mut out)
+    c.close_block(mut out)
+    let finish = c.finish ?? .Stop
+    let usage = c.usage ?? TokenUsage {}
+    match c.client {
+        .OpenAiChat => {
+            c.chat_chunk(.Some(finish), .None, mut out) { mut w => let _ = w.len() }
+            if c.include_usage { c.chat_chunk(.None, .Some(usage), mut out) { mut w => let _ = w.len() } }
+            out.push(WireEvent { data: "[DONE]" })
+        }
+        .AnthropicMessages => {
+            let w = std.json.Writer.new()
+            w.object { mut w =>
+                w.field_str("type", "message_delta")
+                w.field_object("delta") { mut w =>
+                    w.field_str("stop_reason", finish_name(.AnthropicMessages, finish))
+                    w.field_null("stop_sequence")
+                }
+                w.key("usage")
+                put_usage(mut w, .AnthropicMessages, usage)
+            }
+            c.push("message_delta", move w, mut out)
+            let last = std.json.Writer.new()
+            last.object { mut w => w.field_str("type", "message_stop") }
+            c.push("message_stop", move last, mut out)
+        }
+        .OpenAiResponses => {
+            let one = std.json.Writer.new()
+            put_responses(mut one, c.id, c.model, c.created, .Some(finish), c.items, .Some(usage))
+            let response = std.json.Value.parse(one.finish()) ?? .Null
+            let kind = if finish_name(.OpenAiResponses, finish).is_empty() { "response.completed" } else { "response.incomplete" }
+            c.responses_event(kind, mut out) { mut w => w.field("response", response) }
+        }
+        .GoogleGenAi => c.gemini_chunk([], .Some(finish), mut out)
+    }
+}

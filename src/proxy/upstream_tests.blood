@@ -1,0 +1,123 @@
+/// 送信先の検査と、上流への接続のテスト。
+namespace vamp.proxy
+
+priv fn class_of(text: str) -> Option<AddressClass> { if http.parse_ip(text) is .Some(ip) { .Some(classify_address(ip)) } else { .None } }
+
+/// `wanted` に分類されなかったアドレス。
+priv fn misjudged(addresses: [str], wanted: AddressClass) -> str {
+    let out = ""
+    for a in addresses { if class_of(a) != .Some(wanted) { out = "$out $a" } }
+    out
+}
+
+test "private, special and metadata addresses are recognized in every notation" {
+    assert misjudged([
+        "127.0.0.1", "127.255.0.9", "10.0.0.1", "172.16.0.1", "172.31.255.255", "192.168.1.1", "0.0.0.0", "100.64.0.1", "169.254.1.1",
+        "192.0.0.1", "192.0.2.1", "198.18.0.1", "198.51.100.1", "203.0.113.1", "224.0.0.1", "255.255.255.255",
+        "::1", "::", "fc00::1", "fd12::1", "fe80::1", "ff02::1", "::ffff:127.0.0.1", "::ffff:10.0.0.1", "::ffff:8.8.8.8", "64:ff9b::a00:1",
+        "2002:7f00:1::", "2001:db8::1", "2001::1", "3fff::1", "100::1",
+    ], .Private) == ""
+    assert misjudged(["169.254.169.254", "169.254.170.2", "100.100.100.200", "fd00:ec2::254", "::ffff:169.254.169.254", "64:ff9b::a9fe:a9fe", "2002:a9fe:a9fe::1"], .Metadata) == ""
+    assert misjudged(["8.8.8.8", "1.1.1.1", "172.15.255.255", "172.32.0.1", "100.63.255.255", "100.128.0.1", "169.253.1.1", "223.255.255.255", "2606:4700::1111", "2001:4860:4860::8888"], .Public) == ""
+}
+
+priv fn verdict(addresses: [str], scheme: http.Scheme, allow_private: bool) -> Option<EgressError> {
+    let ips: Vec<http.Ip> = []
+    for a in addresses { if http.parse_ip(a) is .Some(ip) { ips.push(ip) } }
+    (try check_addresses(ips, scheme, allow_private)).err()
+}
+
+test "every resolved address must be allowed" {
+    assert verdict(["8.8.8.8"], .Https, false).is_none()
+    assert verdict(["8.8.8.8", "10.0.0.1"], .Https, false) == .Some(.Forbidden)
+    assert verdict(["10.0.0.1"], .Https, true).is_none()
+    assert verdict([], .Https, true) == .Some(.Unresolved)
+    for a in ["127.0.0.1", "10.0.0.1", "169.254.169.254", "::1", "::ffff:169.254.169.254"] { assert verdict([a.clone()], .Https, false) == .Some(.Forbidden) }
+    // メタデータは、許可した接続でも通さない。
+    for a in ["169.254.169.254", "::ffff:169.254.169.254", "fd00:ec2::254"] { assert verdict([a.clone()], .Http, true) == .Some(.Forbidden) }
+}
+
+test "cleartext is only for allowed local addresses" {
+    assert verdict(["8.8.8.8"], .Http, false) == .Some(.Insecure)
+    assert verdict(["127.0.0.1"], .Http, false) == .Some(.Insecure)
+    assert verdict(["8.8.8.8"], .Http, true) == .Some(.Insecure)
+    assert verdict(["127.0.0.1", "8.8.8.8"], .Http, true) == .Some(.Insecure)
+    assert verdict(["127.0.0.1", "::1"], .Http, true).is_none()
+}
+
+/// 独立に書いた範囲の表と、IPv4 の判定が一致する。IPv6 に埋め込んだ IPv4 は必ず断る。
+priv fn egress_agrees(mut t: std.Tape) -> bool {
+    let near = [0x0000_0000u32, 0x0a00_0000, 0x6440_0000, 0x7f00_0000, 0xa9fe_a9fe, 0xac10_0000, 0xc0a8_0000, 0xe000_0000, 0xc612_0000][t.pick(9)]
+    let a = if t.pick(2) == 0 { t.draw<u32>() } else { near.wrapping_add(t.uint_span(0, 1 << 21).to_u32()).wrapping_sub(1 << 20) }
+    let (b0, b1) = (a >> 24, a >> 16 & 255)
+    let must_refuse = b0 == 0 || b0 == 10 || b0 == 127 || b0 == 100 && b1 >= 64 && b1 < 128 || b0 == 169 && b1 == 254
+        || b0 == 172 && b1 >= 16 && b1 < 32 || b0 == 192 && b1 == 168 || b0 == 198 && (b1 == 18 || b1 == 19) || b0 >= 224
+    let refused = (try check_addresses([.V4(a)], .Https, false)).is_err()
+    if must_refuse && !refused { return false }
+    // 標準の判定より緩くならない。
+    if http.is_private("$b0.$b1.${a >> 8 & 255}.${a & 255}") && !refused { return false }
+    let low = a.to_u64()
+    for (hi, lo) in [(0u64, 0xffff_0000_0000 | low), (0, low), (0x0064_ff9b_0000_0000, low), (0x2002_0000_0000_0000 | low << 16, 1)] {
+        if (try check_addresses([.V6 { hi, lo }], .Https, false)).is_ok() { return false }
+    }
+    let (hi, lo) = (t.draw<u64>(), t.draw<u64>())
+    // 2000::/3 の外は公開アドレスではない。
+    hi >> 61 == 1 || (try check_addresses([.V6 { hi, lo }], .Https, false)).is_err()
+}
+
+test "egress decisions agree with the ranges" (seed: u64, mut t: std.Tape) { assert egress_agrees(mut t) }
+
+test "egress decisions agree with the ranges (200 trials)" {
+    verify.property(seed: 8, trials: 200) { mut t => egress_agrees(mut t) }
+}
+
+priv fn target_at(base_url: str, protocol: vamp.core.WireProtocol, allow_private_host: bool) -> vamp.store.Target {
+    vamp.store.Target { base_url: base_url.clone(), upstream_model: "m-1", protocol, auth: .ApiKey, credential_ref: .None, allow_private_host }
+}
+
+test "endpoint urls respect a versioned base url" {
+    let cases: Vec<(str, vamp.core.WireProtocol, bool, str)> = [
+        ("https://api.test", .OpenAiChat, false, "https://api.test/v1/chat/completions"),
+        ("https://api.test/", .OpenAiResponses, true, "https://api.test/v1/responses"),
+        ("https://api.test/v1", .AnthropicMessages, true, "https://api.test/v1/messages"),
+        ("https://api.test/api/paas/v4/", .OpenAiChat, false, "https://api.test/api/paas/v4/chat/completions"),
+        ("https://api.test/proxy", .OpenAiChat, false, "https://api.test/proxy/v1/chat/completions"),
+        ("https://v2", .OpenAiChat, false, "https://v2/v1/chat/completions"),
+        ("https://api.test", .GoogleGenAi, false, "https://api.test/v1beta/models/m-1:generateContent"),
+        ("https://api.test/v1beta", .GoogleGenAi, true, "https://api.test/v1beta/models/m-1:streamGenerateContent?alt=sse"),
+    ]
+    for (base, protocol, stream, want) in cases { assert endpoint_url(target_at(base, protocol, true), stream) == want }
+}
+
+/// 名前解決をテスト用の表に差し替えて接続を試み、理由を返す。接続できたら `.None`。
+priv fn open_error(target: vamp.store.Target) -> Option<SendError> needs { http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let opened = try open_upstream(target, Grant.none(), "{}".into_bytes(), false, [], test_timeouts())
+    match move opened {
+        .Ok(s) => {
+            http.HttpStream.close(move s)
+            .None
+        }
+        .Err(e) => .Some(e)
+    }
+}
+
+test "names that resolve to private addresses are refused before connecting" {
+    provide { std.sys.Host } {
+        provide { std.sys.Dns.Memory } {
+            std.sys.DnsTable.set("rebind.test", ["169.254.169.254"])
+            std.sys.DnsTable.set("mixed.test", ["93.184.216.34", "127.0.0.1"])
+            std.sys.DnsTable.set("local.test", ["10.0.0.1"])
+            provide { http.DnsLookup, http.TlsNone } {
+                assert open_error(target_at("https://rebind.test", .OpenAiChat, false)) == .Some(.Refused(.Forbidden))
+                assert open_error(target_at("https://rebind.test", .OpenAiChat, true)) == .Some(.Refused(.Forbidden))
+                assert open_error(target_at("https://mixed.test", .OpenAiChat, false)) == .Some(.Refused(.Forbidden))
+                assert open_error(target_at("https://local.test", .OpenAiChat, false)) == .Some(.Refused(.Forbidden))
+                assert open_error(target_at("https://[::1]:9", .OpenAiChat, false)) == .Some(.Refused(.Forbidden))
+                assert open_error(target_at("https://127.0.0.1:9", .OpenAiChat, false)) == .Some(.Refused(.Forbidden))
+                assert open_error(target_at("http://127.0.0.1:9", .OpenAiChat, false)) == .Some(.Refused(.Insecure))
+                assert open_error(target_at("http://mixed.test", .OpenAiChat, true)) == .Some(.Refused(.Insecure))
+                assert open_error(target_at("https://missing.test", .OpenAiChat, false)) == .Some(.Unreachable)
+            }
+        }
+    }
+}

@@ -1,0 +1,298 @@
+/// 応答とストリームの変換のテスト。
+namespace vamp.core
+
+/// 上流のイベント列。`event` は空ならなし。
+priv fn upstream_events(protocol: WireProtocol) -> Vec<WireEvent> {
+    match protocol {
+        .AnthropicMessages => [
+            WireEvent { event: "message_start", data: r#"{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[],"model":"x","usage":{"input_tokens":10,"cache_read_input_tokens":4,"cache_creation_input_tokens":0,"output_tokens":1}}}"# }
+            WireEvent { event: "content_block_start", data: r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}"# }
+            WireEvent { event: "content_block_delta", data: r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hmm"}}"# }
+            WireEvent { event: "content_block_delta", data: r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig"}}"# }
+            WireEvent { event: "content_block_stop", data: r#"{"type":"content_block_stop","index":0}"# }
+            WireEvent { event: "content_block_start", data: r#"{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}"# }
+            WireEvent { event: "ping", data: r#"{"type":"ping"}"# }
+            WireEvent { event: "content_block_delta", data: r#"{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"He"}}"# }
+            WireEvent { event: "content_block_delta", data: r#"{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"llo"}}"# }
+            WireEvent { event: "content_block_stop", data: r#"{"type":"content_block_stop","index":1}"# }
+            WireEvent { event: "content_block_start", data: r#"{"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"tu_1","name":"look","input":{}}}"# }
+            WireEvent { event: "content_block_delta", data: r#"{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"q\":"}}"# }
+            WireEvent { event: "content_block_delta", data: r#"{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"1}"}}"# }
+            WireEvent { event: "content_block_stop", data: r#"{"type":"content_block_stop","index":2}"# }
+            WireEvent { event: "message_delta", data: r#"{"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"output_tokens":7}}"# }
+            WireEvent { event: "message_stop", data: r#"{"type":"message_stop"}"# }
+        ]
+        .OpenAiChat => [
+            WireEvent { data: r#"{"id":"chatcmpl-1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}"# }
+            WireEvent { data: r#"{"id":"chatcmpl-1","choices":[{"index":0,"delta":{"reasoning_content":"hmm"},"finish_reason":null}]}"# }
+            WireEvent { data: r#"{"id":"chatcmpl-1","choices":[{"index":0,"delta":{"content":"He"},"finish_reason":null}]}"# }
+            WireEvent { data: r#"{"id":"chatcmpl-1","choices":[{"index":0,"delta":{"content":"llo"},"finish_reason":null}]}"# }
+            WireEvent { data: r#"{"id":"chatcmpl-1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"tu_1","type":"function","function":{"name":"look","arguments":""}}]},"finish_reason":null}]}"# }
+            WireEvent { data: r#"{"id":"chatcmpl-1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"q\":"}}]},"finish_reason":null}]}"# }
+            WireEvent { data: r#"{"id":"chatcmpl-1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"1}"}}]},"finish_reason":null}]}"# }
+            WireEvent { data: r#"{"id":"chatcmpl-1","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"# }
+            WireEvent { data: r#"{"id":"chatcmpl-1","choices":[],"usage":{"prompt_tokens":14,"completion_tokens":7,"prompt_tokens_details":{"cached_tokens":4}}}"# }
+            WireEvent { data: "[DONE]" }
+        ]
+        .OpenAiResponses => [
+            WireEvent { event: "response.created", data: r#"{"type":"response.created","response":{"id":"resp_1","status":"in_progress"}}"# }
+            WireEvent { event: "response.output_item.added", data: r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning","id":"rs_1","summary":[]}}"# }
+            WireEvent { event: "response.reasoning_summary_text.delta", data: r#"{"type":"response.reasoning_summary_text.delta","output_index":0,"summary_index":0,"delta":"hmm"}"# }
+            WireEvent { event: "response.output_text.delta", data: r#"{"type":"response.output_text.delta","output_index":1,"content_index":0,"delta":"He"}"# }
+            WireEvent { event: "response.output_text.delta", data: r#"{"type":"response.output_text.delta","output_index":1,"content_index":0,"delta":"llo"}"# }
+            WireEvent { event: "response.output_item.added", data: r#"{"type":"response.output_item.added","output_index":2,"item":{"type":"function_call","id":"fc_1","call_id":"tu_1","name":"look","arguments":""}}"# }
+            WireEvent { event: "response.function_call_arguments.delta", data: r#"{"type":"response.function_call_arguments.delta","output_index":2,"delta":"{\"q\":"}"# }
+            WireEvent { event: "response.function_call_arguments.delta", data: r#"{"type":"response.function_call_arguments.delta","output_index":2,"delta":"1}"}"# }
+            WireEvent { event: "response.completed", data: r#"{"type":"response.completed","response":{"id":"resp_1","status":"completed","usage":{"input_tokens":14,"input_tokens_details":{"cached_tokens":4},"output_tokens":7}}}"# }
+        ]
+        .GoogleGenAi => [
+            WireEvent { data: r#"{"responseId":"g1","candidates":[{"index":0,"content":{"role":"model","parts":[{"text":"hmm","thought":true}]}}]}"# }
+            WireEvent { data: r#"{"responseId":"g1","candidates":[{"index":0,"content":{"role":"model","parts":[{"text":"He"}]}}]}"# }
+            WireEvent { data: r#"{"responseId":"g1","candidates":[{"index":0,"content":{"role":"model","parts":[{"text":"llo"},{"functionCall":{"id":"tu_1","name":"look","args":{"q":1}}}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":14,"cachedContentTokenCount":4,"candidatesTokenCount":5,"thoughtsTokenCount":2}}"# }
+        ]
+    }
+}
+
+priv struct Transcript { priv text: str = "", priv thought: str = "", priv call: str = "", priv arguments: str = "", priv usage: Option<TokenUsage> = .None, priv over: bool = false }
+
+/// 別の変換器で読み直して、クライアントに届いた内容を集める。
+priv fn transcript(client: WireProtocol, events: [WireEvent]) -> Transcript {
+    let out = Transcript {}
+    // どの形式からでも、もう一度 Chat Completions の差分に直せば中身を比べられる。
+    let c = StreamConverter.new(.OpenAiChat, client, "m", true, HEADER_NOW)
+    let read: Vec<WireEvent> = if client is .OpenAiChat { events.to_vec() } else {
+        let chunks: Vec<WireEvent> = []
+        for e in events { c.feed(e.event, e.data, mut chunks) }
+        c.end_of_input(mut chunks)
+        chunks
+    }
+    for e in read {
+        if e.data == "[DONE]" { out.over = true }
+        let v = std.json.Value.parse(e.data) ?? .Null
+        if present(v, "usage") is .Some(u) {
+            let total = TokenUsage {}
+            update_usage(mut total, .OpenAiChat, u)
+            out.usage = .Some(total)
+        }
+        let .Some(choices) = present(v, "choices") else { continue }
+        let .Some(choice) = choices.at_view(0) else { continue }
+        let .Some(d) = present(choice, "delta") else { continue }
+        out.text.push(str_of(d, "content"))
+        out.thought.push(str_of(d, "reasoning_content"))
+        if present(d, "tool_calls") is .Some(calls) && calls.at_view(0) is .Some(call) && present(call, "function") is .Some(f) {
+            out.call.push(str_of(call, "id"))
+            out.call.push(str_of(f, "name"))
+            out.arguments.push(str_of(f, "arguments"))
+        }
+    }
+    out
+}
+
+priv fn run_stream(client: WireProtocol, upstream: WireProtocol, events: [WireEvent]) -> (StreamConverter, Vec<WireEvent>) {
+    let c = StreamConverter.new(client, upstream, "client/model", true, HEADER_NOW)
+    let out: Vec<WireEvent> = []
+    for e in events { c.feed(e.event, e.data, mut out) }
+    c.end_of_input(mut out)
+    (c, out)
+}
+
+test "every pair of protocols carries text, thinking, calls and usage through a stream" {
+    for upstream in PROTOCOLS {
+        for client in PROTOCOLS {
+            let (c, out) = run_stream(client, upstream, upstream_events(upstream))
+            assert c.is_over() && c.fault().is_none()
+            assert c.usage() == .Some(TokenUsage { input: 10, output: 7, cache_read: 4 })
+            if client == upstream {
+                assert out.is_empty()
+                continue
+            }
+            let t = transcript(client, out)
+            assert t.over
+            assert (t.text, t.thought, t.call) == ("Hello", "hmm", "tu_1look")
+            assert t.arguments == r#"{"q":1}"#
+            assert t.usage == c.usage()
+        }
+    }
+}
+
+priv fn event_names(events: [WireEvent]) -> str {
+    let names: Vec<str> = []
+    for e in events { names.push(e.event.clone()) }
+    std.text.join(names, " ")
+}
+
+test "messages streams have the documented shape" {
+    let (_, out) = run_stream(.AnthropicMessages, .OpenAiChat, upstream_events(.OpenAiChat))
+    assert event_names(out) == "message_start content_block_start content_block_delta content_block_delta content_block_stop content_block_start content_block_delta content_block_delta content_block_stop content_block_start content_block_delta content_block_delta content_block_stop message_delta message_stop"
+    let start = std.json.Value.parse(out[0].data) ?? .Null
+    assert json_at(start, "message.model") == "\"client/model\""
+    let end = std.json.Value.parse(out[out.len() - 2].data) ?? .Null
+    assert mismatches(end, [("delta.stop_reason", "\"tool_use\""), ("usage.output_tokens", "7"), ("usage.input_tokens", "10"), ("usage.cache_read_input_tokens", "4")]) == []
+}
+
+test "responses streams end with the whole response and count events" {
+    let (_, out) = run_stream(.OpenAiResponses, .AnthropicMessages, upstream_events(.AnthropicMessages))
+    for i in 0..out.len() {
+        let v = std.json.Value.parse(out[i].data) ?? .Null
+        assert json_at(v, "sequence_number") == "$i"
+        assert json_at(v, "type") == "\"${out[i].event}\""
+    }
+    let last = std.json.Value.parse(out[out.len() - 1].data) ?? .Null
+    let wrong = mismatches(last, [
+        ("type", "\"response.completed\""), ("response.status", "\"completed\""), ("response.output.0.type", "\"reasoning\""),
+        ("response.output.1.content.0.text", "\"Hello\""), ("response.output.2.call_id", "\"tu_1\""), ("response.output.2.arguments", r#""{\"q\":1}""#),
+        ("response.usage.total_tokens", "21"),
+    ])
+    assert wrong == []
+}
+
+test "chat clients get a usage chunk only when they asked for it" {
+    for wanted in [true, false] {
+        let c = StreamConverter.new(.OpenAiChat, .AnthropicMessages, "m", wanted, HEADER_NOW)
+        let out: Vec<WireEvent> = []
+        for e in upstream_events(.AnthropicMessages) { c.feed(e.event, e.data, mut out) }
+        let found = false
+        for e in out { if e.data.contains("\"prompt_tokens\"") { found = true } }
+        assert found == wanted
+    }
+}
+
+test "overload and errors inside a stream are detected for passthrough and conversion" {
+    let cases: Vec<(WireProtocol, str, StreamFault)> = [
+        (.AnthropicMessages, r#"{"type":"error","error":{"type":"overloaded_error","message":"m"}}"#, .Overloaded),
+        (.AnthropicMessages, r#"{"type":"error","error":{"type":"rate_limit_error","message":"m"}}"#, .RateLimited),
+        (.OpenAiChat, r#"{"error":{"message":"m","type":"insufficient_quota","code":"insufficient_quota"}}"#, .QuotaExhausted),
+        (.OpenAiChat, r#"{"error":{"message":"m","type":"server_error"}}"#, .Upstream),
+        (.OpenAiResponses, r#"{"type":"response.failed","response":{"error":{"code":"rate_limit_exceeded","message":"m"}}}"#, .RateLimited),
+        (.OpenAiResponses, r#"{"type":"error","code":"server_is_overloaded","message":"m"}"#, .Overloaded),
+        (.GoogleGenAi, r#"{"error":{"code":503,"status":"UNAVAILABLE","message":"m"}}"#, .Overloaded),
+    ]
+    for (upstream, data, want) in cases {
+        for client in PROTOCOLS {
+            let (c, out) = run_stream(client, upstream, [WireEvent { data: data.clone() }])
+            assert c.fault() == .Some(want)
+            assert out.is_empty()
+            let e = c.error_event()
+            assert (try std.json.Value.parse(e.data)).is_ok()
+            assert e.data.contains("error")
+        }
+    }
+}
+
+test "a stream without its final event is truncated" {
+    for upstream in PROTOCOLS {
+        for client in PROTOCOLS {
+            let (c, _) = run_stream(client, upstream, upstream_events(upstream)[..2])
+            assert c.fault() == .Some(.Truncated)
+        }
+    }
+}
+
+test "interleaved call arguments are refused instead of being attached to the wrong call" {
+    let call = r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":INDEX,"id":"cINDEX","function":{"name":"f","arguments":"{"}}]}}]}"#
+    let (c, _) = run_stream(.AnthropicMessages, .OpenAiChat, [
+        WireEvent { data: call.replace("INDEX", "0") }, WireEvent { data: call.replace("INDEX", "1") }, WireEvent { data: call.replace("INDEX", "0") },
+    ])
+    assert c.fault() == .Some(.Malformed)
+}
+
+/// 正しいイベントと壊れたイベントを混ぜても、落ちずに、書き出すものはすべて JSON になる。
+priv fn stream_is_total(mut t: std.Tape) -> bool {
+    let upstream = PROTOCOLS[t.pick(4)]
+    let client = PROTOCOLS[t.pick(4)]
+    let source = upstream_events(upstream)
+    let events: Vec<WireEvent> = []
+    for _ in 0..t.uint_span(0, 12) {
+        if t.pick(5) == 0 { events.push(WireEvent { data: draw_value(mut t, 3).encode() }) }
+        else { events.push(source[t.pick(source.len())].clone()) }
+    }
+    let (_, out) = run_stream(client, upstream, events)
+    for e in out { if e.data != "[DONE]" && (try std.json.Value.parse(e.data)).is_err() { return false } }
+    true
+}
+
+test "arbitrary event orders never trap" (seed: u64, mut t: std.Tape) { assert stream_is_total(mut t) }
+
+test "arbitrary event orders never trap (200 trials)" {
+    verify.property(seed: 4, trials: 200) { mut t => stream_is_total(mut t) }
+}
+
+/// 本文の区切り方を変えても、届く文章は変わらない。
+priv fn text_survives(mut t: std.Tape) -> bool {
+    let pieces = t.vec<str>(6) { mut t => t.utf8(8) }
+    let events: Vec<WireEvent> = []
+    for p in pieces { events.push(WireEvent { data: "{\"choices\":[{\"index\":0,\"delta\":{\"content\":${std.json.encode(p)}}}]}" }) }
+    events.push(WireEvent { data: r#"{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"# })
+    events.push(WireEvent { data: "[DONE]" })
+    for client in [WireProtocol.AnthropicMessages, WireProtocol.OpenAiResponses, WireProtocol.GoogleGenAi] {
+        let (_, out) = run_stream(client, .OpenAiChat, events)
+        if transcript(client, out).text != std.text.join(pieces, "") { return false }
+    }
+    true
+}
+
+test "text is unchanged by stream conversion" (seed: u64, mut t: std.Tape) { assert text_survives(mut t) }
+
+test "text is unchanged by stream conversion (200 trials)" {
+    verify.property(seed: 5, trials: 200) { mut t => text_survives(mut t) }
+}
+
+// ---- 非ストリーム ----
+
+priv fn whole_reply(protocol: WireProtocol) -> str {
+    match protocol {
+        .AnthropicMessages => r#"{"id":"msg_1","type":"message","role":"assistant","model":"x","content":[{"type":"thinking","thinking":"hmm","signature":"s"},{"type":"text","text":"Hello"},{"type":"tool_use","id":"tu_1","name":"look","input":{"q":1}}],"stop_reason":"tool_use","usage":{"input_tokens":10,"cache_read_input_tokens":4,"output_tokens":7}}"#
+        .OpenAiChat => r#"{"id":"chatcmpl-1","choices":[{"index":0,"message":{"role":"assistant","reasoning_content":"hmm","content":"Hello","tool_calls":[{"id":"tu_1","type":"function","function":{"name":"look","arguments":"{\"q\":1}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":14,"completion_tokens":7,"prompt_tokens_details":{"cached_tokens":4}}}"#
+        .OpenAiResponses => r#"{"id":"resp_1","status":"completed","output":[{"type":"reasoning","summary":[{"type":"summary_text","text":"hmm"}]},{"type":"message","content":[{"type":"output_text","text":"Hello"}]},{"type":"function_call","call_id":"tu_1","name":"look","arguments":"{\"q\":1}"}],"usage":{"input_tokens":14,"input_tokens_details":{"cached_tokens":4},"output_tokens":7}}"#
+        .GoogleGenAi => r#"{"responseId":"g1","candidates":[{"content":{"role":"model","parts":[{"text":"hmm","thought":true},{"text":"Hello"},{"functionCall":{"id":"tu_1","name":"look","args":{"q":1}}}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":14,"cachedContentTokenCount":4,"candidatesTokenCount":5,"thoughtsTokenCount":2}}"#
+    }
+}
+
+test "every pair of protocols converts a whole reply" {
+    for upstream in PROTOCOLS {
+        let source = bytes_of(whole_reply(upstream))
+        assert read_usage(upstream, source.view_of()) == .Some(TokenUsage { input: 10, output: 7, cache_read: 4 })
+        for client in PROTOCOLS {
+            if client == upstream { continue }
+            let out = downstream_body(client, upstream, source.view_of(), "client/model", HEADER_NOW)?
+            assert read_usage(client, out.view_of()) == .Some(TokenUsage { input: 10, output: 7, cache_read: 4 })
+            // もう一度 Chat Completions に直して中身を比べる。
+            let text = if client is .OpenAiChat { out.to_str()? } else { downstream_body(.OpenAiChat, client, out.view_of(), "client/model", HEADER_NOW)?.to_str()? }
+            let v = std.json.Value.parse(text)?
+            let wrong = mismatches(v, [
+                ("model", "\"client/model\""), ("choices.0.message.content", "\"Hello\""), ("choices.0.message.reasoning_content", "\"hmm\""),
+                ("choices.0.message.tool_calls.0.id", "\"tu_1\""), ("choices.0.message.tool_calls.0.function.name", "\"look\""),
+                ("choices.0.message.tool_calls.0.function.arguments", r#""{\"q\":1}""#), ("choices.0.finish_reason", "\"tool_calls\""),
+            ])
+            assert wrong == []
+        }
+    }
+}
+
+test "faults are read without trusting their size" {
+    let f = read_fault(bytes_of(r#"{"error":{"type":"insufficient_quota","message":"m"}}"#).view_of())
+    assert f.quota_exhausted
+    let g = read_fault(bytes_of(r#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"m","details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"3.5s"}]}}"#).view_of())
+    assert !g.quota_exhausted && g.retry_after_ms == .Some(3_500)
+    let long = read_fault(bytes_of(r#"{"error":{"message":"FILL"}}"#.replace("FILL", "語".repeat(5_000))).view_of())
+    assert long.message.len() <= MAX_FAULT_TEXT
+    assert !read_fault(bytes_of("<html>").view_of()).quota_exhausted
+}
+
+/// 任意の値を応答として渡しても、変換するか断る。
+priv fn reply_is_total(mut t: std.Tape) -> bool {
+    let upstream = PROTOCOLS[t.pick(4)]
+    let body = if t.pick(2) == 0 { bytes_of(draw_value(mut t, 3).encode()) } else {
+        let text = whole_reply(upstream)
+        bytes_of(text.replace(["\"Hello\"", "{", "10", "null"][t.pick(4)], draw_value(mut t, 1).encode()))
+    }
+    for client in PROTOCOLS {
+        if client == upstream { continue }
+        if (try downstream_body(client, upstream, body.view_of(), "m", HEADER_NOW)) is .Ok(out) {
+            if (try std.json.Value.parse_bytes(out.view_of())).is_err() { return false }
+        }
+    }
+    true
+}
+
+test "converting arbitrary replies never traps" (seed: u64, mut t: std.Tape) { assert reply_is_total(mut t) }

@@ -1,0 +1,47 @@
+/// SSE 中継のベンチマーク。
+///
+/// 1 反復は、1000 個の文字列差分を持つ 1 本のストリーム。ソケットからの読み取りを模して 1 KiB ごとに渡す。
+namespace vamp.proxy
+
+priv const BENCH_DELTAS: u32 = 1_000
+priv const BENCH_CHUNK: u64 = 1_024
+
+priv fn bench_stream() -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"usage\":{\"input_tokens\":20000,\"output_tokens\":1}}}\n\n")
+    out.push_str("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n")
+    for _ in 0..BENCH_DELTAS {
+        out.push_str("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"lorem ipsum\"}}\n\n")
+    }
+    out.push_str("event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n")
+    out.push_str("event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2000}}\n\n")
+    out.push_str("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+    out
+}
+
+priv fn bench_relay(mut b: std.perf.Bencher, client: vamp.core.WireProtocol) -> u64 {
+    let stream = bench_stream()
+    let bytes: [u8] = stream.view_of()
+    b.set_bytes_per_iter(bytes.len())
+    let acc: u64 = 0
+    while b.step() {
+        let r = Relay.new(vamp.core.StreamConverter.new(client, .AnthropicMessages, "test/m1", true, 1_798_588_800_000))
+        let at: u64 = 0
+        while at < bytes.len() {
+            let end = std.num.min(at + BENCH_CHUNK, bytes.len())
+            r.push(bytes[at..end])
+            acc = acc.wrapping_add(r.output().len())
+            r.clear_output()
+            at = end
+        }
+        r.end()
+        acc = acc.wrapping_add(r.output().len())
+    }
+    acc.black_box()
+}
+
+pub fn bench_relay_passthrough(mut b: std.perf.Bencher) -> u64 { bench_relay(mut b, .AnthropicMessages) }
+
+pub fn bench_relay_to_chat(mut b: std.perf.Bencher) -> u64 { bench_relay(mut b, .OpenAiChat) }
+
+pub fn bench_relay_to_responses(mut b: std.perf.Bencher) -> u64 { bench_relay(mut b, .OpenAiResponses) }

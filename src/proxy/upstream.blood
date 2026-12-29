@@ -1,0 +1,306 @@
+/// 上流への送信。URL とヘッダの組み立て、送信先アドレスの検査、TLS の接続まで。
+///
+/// 名前解決は 1 回だけ行い、検査したアドレスへそのまま接続する。検査の後に別のアドレスへ変わることはない。
+/// リダイレクトは追わない。3xx は通常の失敗として呼び出し側に返る。
+namespace vamp.proxy
+
+/// 各段階の待ち時間。
+@derive(Copy, Eq, Show)
+pub struct Timeouts {
+    pub connect_ms: u64 = 10_000
+    /// ストリームの応答ヘッダが届くまで。
+    pub stream_head_ms: u64 = 120_000
+    /// 非ストリームの応答ヘッダが届くまで。生成が終わるまで返らない。
+    pub reply_head_ms: u64 = 600_000
+    /// 上流から何も届かない時間の上限。
+    pub idle_ms: u64 = 120_000
+    /// 無通信の間にクライアントへコメントを送る間隔。切断にもこのとき気付く。
+    pub keepalive_ms: u64 = 15_000
+}
+
+/// 1 日。計算が溢れない範囲に収めるため。
+priv const MAX_TIMEOUT_MS: u64 = 86_400_000
+
+/// どの段階にも 0（無制限）を許さない。
+pub fn Timeouts.is_valid(t: Timeouts) -> bool {
+    for ms in [t.connect_ms, t.stream_head_ms, t.reply_head_ms, t.idle_ms, t.keepalive_ms] { if ms == 0 || ms > MAX_TIMEOUT_MS { return false } }
+    true
+}
+
+// ---- 送信先の検査 ----
+
+/// 接続先アドレスの種類。
+@derive(Copy, Eq, Show)
+pub enum AddressClass { Public, Private, Metadata }
+
+/// 接続してはいけない理由。
+@derive(Copy, Eq, Show)
+pub enum EgressError {
+    InvalidUrl
+    /// `http://` を使ってよいのは、明示的に許可したローカルの接続だけ。
+    Insecure
+    Forbidden
+    Unresolved
+}
+
+/// 特別な用途のアドレスを `Private`、クラウドの認証情報を返すアドレスを `Metadata` とする。
+pub fn classify_address(ip: http.Ip) -> AddressClass {
+    match ip {
+        .V4(addr) => classify_v4(addr)
+        .V6 { hi, lo } => {
+            // AWS の fd00:ec2::254。
+            if hi == 0xfd00_0ec2_0000_0000 && lo == 0x254 { return .Metadata }
+            if embedded_v4(hi, lo) is .Some(addr) && classify_v4(addr) is .Metadata { return .Metadata }
+            if is_global_v6(hi) { .Public } else { .Private }
+        }
+    }
+}
+
+priv fn classify_v4(a: u32) -> AddressClass {
+    // 169.254.169.254（主要クラウド）、169.254.170.2（ECS）、100.100.100.200（Alibaba Cloud）。
+    if a == 0xa9fe_a9fe || a == 0xa9fe_aa02 || a == 0x6464_64c8 { return .Metadata }
+    for (base, bits) in PRIVATE_V4 { if a >> (32 - bits) == base >> (32 - bits) { return .Private } }
+    .Public
+}
+
+/// グローバルに届かない IPv4 の範囲（RFC 6890 など）。
+priv const PRIVATE_V4: [(u32, u32); 15] = [
+    (0x0000_0000, 8), (0x0a00_0000, 8), (0x6440_0000, 10), (0x7f00_0000, 8), (0xa9fe_0000, 16),
+    (0xac10_0000, 12), (0xc000_0000, 24), (0xc000_0200, 24), (0xc058_6300, 24), (0xc0a8_0000, 16),
+    (0xc612_0000, 15), (0xc633_6400, 24), (0xcb00_7100, 24), (0xe000_0000, 4), (0xf000_0000, 4),
+]
+
+/// グローバルユニキャスト（2000::/3）のうち、特別な用途でないもの。それ以外は IPv4 を埋め込んだ形も含めて通さない。
+priv fn is_global_v6(hi: u64) -> bool {
+    if hi >> 61 != 1 { return false }
+    // 2001::/23（Teredo など）、2001:db8::/32（文書用）、2002::/16（6to4）、3fff::/20（文書用）。
+    hi >> 41 != 0x2001_0000 >> 9 && hi >> 32 != 0x2001_0db8 && hi >> 48 != 0x2002 && hi >> 44 != 0x3fff0
+}
+
+/// IPv4-mapped・IPv4 互換・NAT64・6to4 に埋め込まれた IPv4。
+priv fn embedded_v4(hi: u64, lo: u64) -> Option<u32> {
+    let low = (lo & 0xffff_ffff).to_u32()
+    if hi == 0 && (lo >> 32 == 0xffff || lo >> 32 == 0) { return .Some(low) }
+    if hi == 0x0064_ff9b_0000_0000 && lo >> 32 == 0 { return .Some(low) }
+    // ローカル用の NAT64（64:ff9b:1::/48）は埋め込む位置が一定でない。よく使われる /96 だけを見る。
+    if hi >> 16 == 0x0064_ff9b_0001 { return .Some(low) }
+    if hi >> 48 == 0x2002 { return .Some((hi >> 16 & 0xffff_ffff).to_u32()) }
+    .None
+}
+
+/// 解決したアドレスを 1 つでも通せなければ全体を断る。
+///
+/// 平文で送ってよいのはローカルのアドレスだけ。メタデータのアドレスは、許可した接続でも通さない。
+pub fn check_addresses(addresses: [http.Ip], scheme: http.Scheme, allow_private: bool) fails { EgressError } {
+    let cleartext = scheme is .Http
+    if cleartext && !allow_private { fail .Insecure }
+    if addresses.len() == 0 { fail .Unresolved }
+    for ip in addresses {
+        match classify_address(ip) {
+            .Public => if cleartext { fail .Insecure }
+            .Private => if !allow_private { fail .Forbidden }
+            .Metadata => fail .Forbidden
+        }
+    }
+}
+
+priv fn resolve_target(url: http.Url, allow_private: bool) -> Vec<http.Ip> needs { http.HostLookup } fails { EgressError } {
+    // 許可されない平文は、名前解決もしない。
+    if url.scheme is .Http && !allow_private { fail .Insecure }
+    let names = http.HostLookup.resolve(url.host) ?? fail EgressError.Unresolved
+    let out: Vec<http.Ip> = []
+    for name in names { out.push(http.parse_ip(name) ?? fail EgressError.Unresolved) }
+    check_addresses(out, url.scheme, allow_private)?
+    out
+}
+
+// ---- URL とヘッダ ----
+
+/// `base_url` に各プロトコルのパスを付ける。`base_url` が `/v1` のようなバージョンで終わっていれば、重ねない。
+pub fn endpoint_url(target: vamp.store.Target, stream: bool) -> str {
+    let base = target.base_url.clone()
+    while base.ends_with("/") { base = base[..base.len() - 1].clone() }
+    let version = match target.protocol {
+        .GoogleGenAi => "/v1beta"
+        .OpenAiChat | .OpenAiResponses | .AnthropicMessages => "/v1"
+    }
+    let prefix = if ends_with_version(base) { "" } else { version }
+    let path = match target.protocol {
+        .OpenAiChat => "/chat/completions"
+        .OpenAiResponses => "/responses"
+        .AnthropicMessages => "/messages"
+        .GoogleGenAi => if stream { "/models/${target.upstream_model}:streamGenerateContent?alt=sse" } else { "/models/${target.upstream_model}:generateContent" }
+    }
+    "$base$prefix$path"
+}
+
+/// 最後の区切りが `v1`・`v4`・`v1beta` の形か。
+priv fn ends_with_version(base: str) -> bool {
+    let slash = base.rfind("/") ?? return false
+    let last: [u8] = base[slash + 1..]
+    if last.len() < 2 || last[0] != 'v' || last[1] < '0' || last[1] > '9' { return false }
+    // `https://v2` のようなホスト名と区別する。
+    if slash > 0 && base.byte(slash - 1) == 47 { return false }
+    for c in last { if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'z') { return false } }
+    true
+}
+
+/// 透過のときだけ、クライアントから上流へ渡すヘッダ。組織やプロジェクトを選ぶヘッダは渡さない。
+priv const PASSED_HEADERS: [str; 3] = ["anthropic-version", "anthropic-beta", "openai-beta"]
+
+/// `find` はクライアントのヘッダを引く関数。
+pub fn passed_headers(client: vamp.core.WireProtocol, upstream: vamp.core.WireProtocol, find: (str) -> Option<str> from { find }) -> Vec<vamp.core.HeaderField> {
+    let out: Vec<vamp.core.HeaderField> = []
+    if client != upstream { return out }
+    for name in PASSED_HEADERS {
+        if find(name) is .Some(value) && value.len() <= 1_024 { out.push(vamp.core.HeaderField { name: name.clone(), value }) }
+    }
+    out
+}
+
+/// Anthropic の API の版。クライアントが指定しなければこれを使う。
+priv const ANTHROPIC_VERSION: str = "2023-06-01"
+
+/// 認証情報を含む送信内容。送信後に `http.internal.zeroize_client_request` で消す。
+priv fn build_request(url: str, target: vamp.store.Target, grant: Grant, move body: std.bytes.Bytes, stream: bool, passed: [vamp.core.HeaderField], timeouts: Timeouts) -> http.ClientRequest fails { http.InvalidHeader } {
+    let r = http.ClientRequest.post(url).with_bytes_body(body.into_vec()).with_timeout(http.ClientTimeout {
+        connect_ms: timeouts.connect_ms
+        headers_ms: if stream { timeouts.stream_head_ms } else { timeouts.reply_head_ms }
+        total_ms: 0
+        idle_ms: if stream { timeouts.keepalive_ms } else { timeouts.idle_ms }
+    })
+    r = r.with_header("content-type", "application/json")?
+    r = r.with_header("accept", if stream { "text/event-stream" } else { "application/json" })?
+    // 圧縮された応答は読めない。
+    r = r.with_header("accept-encoding", "identity")?
+    r = r.with_header("user-agent", "vamp")?
+    if target.protocol is .AnthropicMessages { r = r.with_header("anthropic-version", ANTHROPIC_VERSION)? }
+    for h in passed { r = r.with_header(h.name, h.value)? }
+    for h in grant.headers { r = r.with_added_header(h.name, h.value)? }
+    if grant.secret is .Some(s) {
+        let (name, prefix) = match (grant.scheme, target.protocol) {
+            (.ApiKey, .AnthropicMessages) => ("x-api-key", "")
+            (.ApiKey, .GoogleGenAi) => ("x-goog-api-key", "")
+            _ => ("authorization", "Bearer ")
+        }
+        let value = std.bytes.Bytes.new()
+        value.push_str(prefix)
+        value.push_bytes(s.expose_bytes())
+        let text = value.into_str_lossy()
+        let added = try r.with_header(name, text)
+        let spent = text.into_bytes()
+        spent.zeroize()
+        r = added?
+    }
+    r
+}
+
+// ---- 接続 ----
+
+/// 応答ヘッダが届く前の失敗。詳細はログにもクライアントにも出さない。
+@derive(Copy, Eq, Show)
+pub enum SendError {
+    /// 設定が原因で、送信していない。
+    Refused { why: EgressError }
+    /// 認証情報をヘッダに書けなかった。送信していない。
+    BadCredential
+    /// 接続・TLS・送信・応答ヘッダのどこかで失敗した。
+    Unreachable
+    TimedOut
+}
+
+/// 送信して、応答ヘッダが届くまで待つ。`grant` の秘密値は接続する前に消す。
+pub fn open_upstream(target: vamp.store.Target, move grant: Grant, move body: std.bytes.Bytes, stream: bool, passed: [vamp.core.HeaderField], timeouts: Timeouts) -> http.HttpStream
+    needs { http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SendError } {
+    let bridged = grant.has_channel()
+    let url = if bridged { bridge_url(target, stream) } else { endpoint_url(target, stream) }
+    let built = try build_request(url, target, grant, move body, stream, passed, timeouts)
+    let channel = grant.finish()
+    let request = match move built {
+        .Ok(r) => r
+        .Err(_) => {
+            if move channel is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+            fail SendError.BadCredential
+        }
+    }
+    defer http.internal.zeroize_client_request(mut request)
+    let config = http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: if stream { .None } else { .Some(MAX_REPLY_BODY) } }
+    if move channel is .Some(fd) { return http.HttpStream.open_fd(move fd, request, config) catch { e => fail send_error(e) } }
+    let parsed = http.parse_url(url) ?? fail SendError.Refused(.InvalidUrl)
+    let addresses = resolve_target(parsed, target.allow_private_host) catch {
+        EgressError.Unresolved => fail SendError.Unreachable
+        why => fail SendError.Refused(why)
+    }
+    let deadline = std.sys.Clock.now() + timeouts.connect_ms * 1_000_000
+    let fd = dial(addresses, parsed.port, deadline)?
+    if parsed.scheme is .Http { return http.HttpStream.open_fd(move fd, request, config) catch { e => fail send_error(e) } }
+    let secured = start_tls(move fd, parsed.host, deadline)?
+    http.HttpStream.open_tls(move secured, request, config) catch { e => fail send_error(e) }
+}
+
+/// 非ストリームの応答の大きさの上限。
+pub const MAX_REPLY_BODY: u64 = 67_108_864
+
+/// 接続済みのソケットに送るときの URL。名前解決には使わない。
+priv fn bridge_url(target: vamp.store.Target, stream: bool) -> str {
+    endpoint_url(vamp.store.Target {
+        base_url: "http://127.0.0.1", upstream_model: target.upstream_model.clone(), protocol: target.protocol
+        auth: target.auth, credential_ref: .None, allow_private_host: true
+    }, stream)
+}
+
+priv fn send_error(e: http.ClientError) -> SendError {
+    if e is .Request { kind: .Timeout { .. }, .. } { .TimedOut } else { .Unreachable }
+}
+
+/// 検査済みのアドレスへ順に接続する。
+priv fn dial(addresses: [http.Ip], port: u16, deadline: u64) -> std.os.Fd needs { std.sys.Net, std.sys.Clock } fails { SendError } {
+    for i in 0..addresses.len() {
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail .TimedOut }
+        // 1 つ目が応答しなくても、残りを試す時間を残す。
+        let budget = (deadline - now) / (addresses.len() - i)
+        let addr = match addresses[i] {
+            .V4(addr) => std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(addr), port)
+            .V6 { hi, lo } => std.sys.SocketAddr.v6(std.sys.Ipv6Addr { hi, lo }, port)
+        }
+        let limit = std.os.Timespec { sec: (budget / 1_000_000_000).to_i64(), nsec: (budget % 1_000_000_000).to_i64() }
+        let opened = try std.sys.Net.connect(addr, .Some(limit))
+        if move opened is .Ok(fd) { return move fd }
+    }
+    fail .Unreachable
+}
+
+/// 証明書の検証を含む TLS の接続。検証に失敗しても平文では送らない。
+priv fn start_tls(move fd: std.os.Fd, host: str, deadline: u64) -> http.TlsStream needs { http.Tls, std.sys.Net, std.sys.Clock } fails { SendError } {
+    let now = std.sys.Clock.now()
+    let left_ms = if deadline > now { (deadline - now) / 1_000_000 + 1 } else { 1 }
+    let raw = std.os.into_raw(move fd)
+    let started = try http.Tls.connect_start(raw.to_u64(), http.TlsConnectConfig { server_name: host.clone(), alpn_h2: false, timeout_ms: left_ms })
+    let stream = match move started {
+        .Ok(s) => move s
+        .Err(e) => {
+            // 失敗したときは、まだこちらがソケットを持っている。
+            std.sys.Net.close_quiet(std.os.from_raw(raw))
+            fail send_error(e)
+        }
+    }
+    loop {
+        let at = std.sys.Clock.now()
+        let step: Result<bool, SendError> = if at >= deadline { .Err(SendError.TimedOut) } else {
+            match (try http.Tls.handshake_within(stream, .Some(deadline - at))) {
+                .Ok(.Some(alpn)) => if alpn is .H2 { .Err(SendError.Unreachable) } else { .Ok(true) }
+                .Ok(.None) => .Ok(false)
+                .Err(e) => .Err(send_error(e))
+            }
+        }
+        match step {
+            .Ok(true) => return move stream
+            .Ok(false) => {}
+            .Err(e) => {
+                http.Tls.close(move stream)
+                fail e
+            }
+        }
+    }
+}

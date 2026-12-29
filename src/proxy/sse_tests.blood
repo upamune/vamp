@@ -1,0 +1,150 @@
+/// SSE 中継のテスト。ソケットは使わない。
+namespace vamp.proxy
+
+priv fn new_relay(client: vamp.core.WireProtocol, upstream: vamp.core.WireProtocol) -> Relay {
+    Relay.new(vamp.core.StreamConverter.new(client, upstream, "test/m1", true, 1_798_588_800_000))
+}
+
+/// `chunks` を順に流し、出力をつなげたもの。
+priv fn relayed(mut r: Relay, chunks: [std.bytes.Bytes]) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in chunks {
+        r.push(c.view_of())
+        out.push_bytes(r.output())
+        r.clear_output()
+    }
+    r.end()
+    if r.fault().is_some() { r.write_error() }
+    out.push_bytes(r.output())
+    out.into_str_lossy()
+}
+
+/// `text` を `size` バイトずつに切る。
+priv fn sliced(text: str, size: u64) -> Vec<std.bytes.Bytes> {
+    let bytes: [u8] = text
+    let out: Vec<std.bytes.Bytes> = []
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = std.num.min(at + size, bytes.len())
+        let b = std.bytes.Bytes.new()
+        b.push_bytes(bytes[at..end])
+        out.push(b)
+        at = end
+    }
+    out
+}
+
+/// マルチバイト文字、コメント、複数行のデータ、知らないイベントを含む。
+priv const TRICKY_EVENTS: str = ": note\n\nevent: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}}\n\nevent: ping\ndata: {\"type\":\"ping\"}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\ndata: \"delta\":{\"type\":\"text_delta\",\"text\":\"日本語😀\"}}\n\nevent: future\nid: 7\ndata: {\"type\":\"future\"}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":4}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+
+test "passthrough keeps every byte for every line ending and chunk size" {
+    for newline in ["\n", "\r\n", "\r"] {
+        let text = TRICKY_EVENTS.replace("\n", newline)
+        for size in [1u64, 2, 3, 7, 64, 100_000] {
+            let r = new_relay(.AnthropicMessages, .AnthropicMessages)
+            assert relayed(mut r, sliced(text, size)) == text
+            assert r.fault().is_none()
+            assert r.usage() == .Some(vamp.core.TokenUsage { input: 3, output: 4 })
+        }
+    }
+}
+
+test "conversion does not depend on how bytes are split" {
+    let whole = new_relay(.OpenAiChat, .AnthropicMessages)
+    let expected = relayed(mut whole, sliced(TRICKY_EVENTS, 100_000))
+    assert expected.contains("日本語😀") && expected.ends_with("data: [DONE]\n\n")
+    for size in 1u64..12 {
+        let r = new_relay(.OpenAiChat, .AnthropicMessages)
+        assert relayed(mut r, sliced(TRICKY_EVENTS, size)) == expected
+    }
+}
+
+test "a missing final blank line is tolerated but a cut event is not forwarded" {
+    let ok = new_relay(.AnthropicMessages, .AnthropicMessages)
+    assert relayed(mut ok, sliced(TRICKY_EVENTS[..TRICKY_EVENTS.len() - 2].clone(), 50)) == TRICKY_EVENTS
+    assert ok.fault().is_none()
+    let cut = new_relay(.AnthropicMessages, .AnthropicMessages)
+    let text = relayed(mut cut, sliced(TRICKY_EVENTS[..TRICKY_EVENTS.len() - 10].clone(), 50))
+    assert cut.fault() == .Some(.Truncated)
+    assert text.contains("event: message_delta") && !text.contains("event: message_stop") && text.contains("event: error\n")
+}
+
+test "nothing after the final event is forwarded" {
+    let r = new_relay(.AnthropicMessages, .AnthropicMessages)
+    assert relayed(mut r, sliced("${TRICKY_EVENTS}data: extra\n\n", 100_000)) == TRICKY_EVENTS
+}
+
+test "an event longer than the parser limit still passes and is still read" {
+    let huge = "data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"${"x".repeat(1_500_000)}\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":2}}\n\n"
+    let text = "${huge}data: [DONE]\n\n"
+    let r = new_relay(.OpenAiChat, .OpenAiChat)
+    assert relayed(mut r, sliced(text, 65_536)) == text
+    assert r.usage() == .Some(vamp.core.TokenUsage { input: 1, output: 2 })
+    let c = new_relay(.AnthropicMessages, .OpenAiChat)
+    assert relayed(mut c, sliced(text, 65_536)).contains("message_stop")
+}
+
+test "an event that never ends is cut off" {
+    let r = new_relay(.OpenAiChat, .OpenAiChat)
+    let chunk = "x".repeat(1_048_576).into_bytes()
+    for _ in 0..40 { r.push(chunk.view_of()) }
+    assert r.fault() == .Some(.Malformed)
+    assert r.output().len() == 0
+}
+
+/// 分割の位置と改行の種類によらず、透過は元のバイト列、変換は同じ結果になる。
+priv fn splitting_is_invisible(mut t: std.Tape) -> bool {
+    let newline = ["\n", "\r\n", "\r"][t.pick(3)]
+    let text = TRICKY_EVENTS.replace("\n", newline)
+    let bytes: [u8] = text
+    let chunks: Vec<std.bytes.Bytes> = []
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = std.num.min(at + 1 + t.uint_span(0, 90), bytes.len())
+        let b = std.bytes.Bytes.new()
+        b.push_bytes(bytes[at..end])
+        chunks.push(b)
+        at = end
+    }
+    let raw = new_relay(.AnthropicMessages, .AnthropicMessages)
+    if relayed(mut raw, chunks) != text { return false }
+    let split = new_relay(.OpenAiResponses, .AnthropicMessages)
+    let whole = new_relay(.OpenAiResponses, .AnthropicMessages)
+    relayed(mut split, chunks) == relayed(mut whole, sliced(TRICKY_EVENTS, 100_000))
+}
+
+test "splitting is invisible" (seed: u64, mut t: std.Tape) { assert splitting_is_invisible(mut t) }
+
+test "splitting is invisible (200 trials)" {
+    verify.property(seed: 6, trials: 200) { mut t => splitting_is_invisible(mut t) }
+}
+
+/// 任意のバイト列で落ちない。透過の出力は、入力の先頭部分にエラーイベントを足したものになる。
+priv fn garbage_is_contained(mut t: std.Tape) -> bool {
+    let input = std.bytes.Bytes.new()
+    let chunks: Vec<std.bytes.Bytes> = []
+    for _ in 0..t.uint_span(0, 6) {
+        let part = if t.pick(3) == 0 { t.bytes(40) } else { ["data: ", "\n\n", "\r", "\n", "{\"error\":1}", "event: x\n", "data: [DONE]"][t.pick(7)].clone().into_bytes().into_vec() }
+        let b = std.bytes.Bytes.from_vec(part)
+        input.push_bytes(b.view_of())
+        chunks.push(b)
+    }
+    let r = new_relay(.OpenAiChat, .OpenAiChat)
+    let out = std.bytes.Bytes.new()
+    for c in chunks {
+        r.push(c.view_of())
+        out.push_bytes(r.output())
+        r.clear_output()
+    }
+    if !std.bytes.starts_with(input.view_of(), out.view_of()) { return false }
+    let converted = new_relay(.GoogleGenAi, .OpenAiChat)
+    for c in chunks { converted.push(c.view_of()) }
+    converted.end()
+    converted.is_over()
+}
+
+test "garbage never traps the relay" (seed: u64, mut t: std.Tape) { assert garbage_is_contained(mut t) }
+
+test "garbage never traps the relay (200 trials)" {
+    verify.property(seed: 7, trials: 200) { mut t => garbage_is_contained(mut t) }
+}

@@ -1,0 +1,668 @@
+/// 応答の変換と、使用量・エラーの読み取り。ストリームは `protocol_stream` が扱う。
+namespace vamp.core
+
+/// 生成が終わった理由。
+@derive(Copy, Eq, Show)
+priv enum Finish { Stop, StopWord, Length, ToolUse, Filtered, Paused }
+
+priv struct Reply {
+    priv id: str
+    priv blocks: Vec<Block> = []
+    priv finish: Finish = .Stop
+    priv usage: Option<TokenUsage> = .None
+}
+
+/// 上流のエラー本文から読み取った内容。
+@derive(Eq, Show)
+pub struct UpstreamFault {
+    /// 入力の一部を含むことがあるので、クライアントへ返す以外に使わない。
+    pub message: str = ""
+    /// 時間を置いても直らない、残高や利用枠の不足。
+    pub quota_exhausted: bool = false
+    pub retry_after_ms: Option<u64> = .None
+}
+
+/// クライアントへ返すエラー文の長さの上限。
+priv const MAX_FAULT_TEXT: u64 = 2_048
+
+/// 上流の応答本文を、クライアントの形式に直す。`model` はクライアントに見せる名前。
+pub fn downstream_body(client: WireProtocol, upstream: WireProtocol, body: [u8], model: str, now_ms: u64) -> std.bytes.Bytes fails { ProtocolError } {
+    let v = try { std.json.Value.parse_bytes(body)? } catch { std.json.Bad { .. } => fail ProtocolError.Malformed("response") }
+    let r = match upstream {
+        .OpenAiChat => reply_of_chat(v)?
+        .OpenAiResponses => reply_of_responses(v)?
+        .AnthropicMessages => reply_of_messages(v)?
+        .GoogleGenAi => reply_of_gemini(v)?
+    }
+    let w = std.json.Writer.with_capacity(body.len() + 512)
+    match client {
+        .OpenAiChat => chat_of_reply(mut w, r, model, now_ms / 1_000)
+        .OpenAiResponses => responses_of_reply(mut w, r, model, now_ms / 1_000)
+        .AnthropicMessages => messages_of_reply(mut w, r, model)
+        .GoogleGenAi => gemini_of_reply(mut w, r, model)
+    }
+    w.finish_bytes()
+}
+
+// ---- 使用量 ----
+
+/// 応答本文の使用量。読めなければ `.None`。
+pub fn read_usage(protocol: WireProtocol, body: [u8]) -> Option<TokenUsage> {
+    let root = std.json.Cursor.new(body)
+    let key = if protocol is .GoogleGenAi { "usageMetadata" } else { "usage" }
+    let found = try { root.opt_field(key)? } catch { std.json.Bad { .. } => .None }
+    if found is .Some(c) { usage_at(protocol, c) } else { .None }
+}
+
+priv fn usage_at(protocol: WireProtocol, c: std.json.Cursor) -> Option<TokenUsage> {
+    let v = try { std.json.Value.parse_bytes(c.raw()?)? } catch { std.json.Bad { .. } => .Null }
+    if !v.is_object() { return .None }
+    let u = TokenUsage {}
+    update_usage(mut u, protocol, v)
+    .Some(u)
+}
+
+/// 途中経過には一部の項目しかないことがあるので、ある項目だけを上書きする。
+///
+/// OpenAI と Gemini の入力トークン数はキャッシュ分を含むので差し引く。
+priv fn update_usage(mut u: TokenUsage, protocol: WireProtocol, v: std.json.Value) {
+    match protocol {
+        .OpenAiChat | .OpenAiResponses => {
+            let is_chat = protocol is .OpenAiChat
+            let input = count_of(v, if is_chat { "prompt_tokens" } else { "input_tokens" })
+            let details = present(v, if is_chat { "prompt_tokens_details" } else { "input_tokens_details" })
+            if details is .Some(d) && count_of(d, "cached_tokens") is .Some(n) { u.cache_read = n }
+            if input is .Some(n) { u.input = n.saturating_sub(u.cache_read) }
+            if count_of(v, if is_chat { "completion_tokens" } else { "output_tokens" }) is .Some(n) { u.output = n }
+        }
+        .AnthropicMessages => {
+            if count_of(v, "input_tokens") is .Some(n) { u.input = n }
+            if count_of(v, "output_tokens") is .Some(n) { u.output = n }
+            if count_of(v, "cache_read_input_tokens") is .Some(n) { u.cache_read = n }
+            if count_of(v, "cache_creation_input_tokens") is .Some(n) { u.cache_write = n.saturating_sub(u.cache_write_long) }
+            if present(v, "cache_creation") is .Some(d) {
+                if count_of(d, "ephemeral_5m_input_tokens") is .Some(n) { u.cache_write = n }
+                if count_of(d, "ephemeral_1h_input_tokens") is .Some(n) { u.cache_write_long = n }
+            }
+        }
+        .GoogleGenAi => {
+            if count_of(v, "cachedContentTokenCount") is .Some(n) { u.cache_read = n }
+            if count_of(v, "promptTokenCount") is .Some(n) {
+                u.input = (n + (count_of(v, "toolUsePromptTokenCount") ?? 0)).saturating_sub(u.cache_read)
+            }
+            let seen = count_of(v, "candidatesTokenCount")
+            let thought = count_of(v, "thoughtsTokenCount")
+            if seen.is_some() || thought.is_some() { u.output = (seen ?? 0) + (thought ?? 0) }
+        }
+    }
+}
+
+priv fn TokenUsage.prompt_total(u: TokenUsage) -> u64 {
+    u.input.saturating_add(u.cache_read).saturating_add(u.cache_write).saturating_add(u.cache_write_long)
+}
+
+priv fn put_usage(mut w: std.json.Writer, client: WireProtocol, u: TokenUsage) {
+    let prompt = u.prompt_total()
+    let total = prompt.saturating_add(u.output)
+    w.object { mut w =>
+        match client {
+            .OpenAiChat => {
+                w.field_u64("prompt_tokens", prompt)
+                w.field_u64("completion_tokens", u.output)
+                w.field_u64("total_tokens", total)
+                w.field_object("prompt_tokens_details") { mut w => w.field_u64("cached_tokens", u.cache_read) }
+            }
+            .OpenAiResponses => {
+                w.field_u64("input_tokens", prompt)
+                w.field_object("input_tokens_details") { mut w => w.field_u64("cached_tokens", u.cache_read) }
+                w.field_u64("output_tokens", u.output)
+                w.field_object("output_tokens_details") { mut w => w.field_u64("reasoning_tokens", 0) }
+                w.field_u64("total_tokens", total)
+            }
+            .AnthropicMessages => {
+                w.field_u64("input_tokens", u.input)
+                w.field_u64("cache_creation_input_tokens", u.cache_write.saturating_add(u.cache_write_long))
+                w.field_u64("cache_read_input_tokens", u.cache_read)
+                w.field_u64("output_tokens", u.output)
+            }
+            .GoogleGenAi => {
+                w.field_u64("promptTokenCount", prompt)
+                w.field_u64("cachedContentTokenCount", u.cache_read)
+                w.field_u64("candidatesTokenCount", u.output)
+                w.field_u64("totalTokenCount", total)
+            }
+        }
+    }
+}
+
+// ---- 終了理由 ----
+
+priv fn finish_of(upstream: WireProtocol, reason: str, called: bool) -> Finish {
+    let f: Finish = match upstream {
+        .OpenAiChat => match reason {
+            "length" => .Length
+            "content_filter" => .Filtered
+            "tool_calls" | "function_call" => .ToolUse
+            _ => .Stop
+        }
+        .OpenAiResponses => match reason {
+            "max_output_tokens" => .Length
+            "content_filter" => .Filtered
+            _ => .Stop
+        }
+        .AnthropicMessages => match reason {
+            "max_tokens" | "model_context_window_exceeded" => .Length
+            "stop_sequence" => .StopWord
+            "tool_use" => .ToolUse
+            "refusal" => .Filtered
+            "pause_turn" => .Paused
+            _ => .Stop
+        }
+        .GoogleGenAi => match reason {
+            "" | "STOP" | "FINISH_REASON_UNSPECIFIED" => .Stop
+            "MAX_TOKENS" => .Length
+            _ => .Filtered
+        }
+    }
+    // Gemini と Responses は、ツールを呼んでも通常の終了と区別しない。
+    if called && f is .Stop { .ToolUse } else { f }
+}
+
+priv fn finish_name(client: WireProtocol, f: Finish) -> str {
+    match client {
+        .OpenAiChat => match f {
+            .Stop | .StopWord | .Paused => "stop"
+            .Length => "length"
+            .ToolUse => "tool_calls"
+            .Filtered => "content_filter"
+        }
+        // 完了なら空、途中で終わったならその理由。
+        .OpenAiResponses => match f {
+            .Length => "max_output_tokens"
+            .Filtered => "content_filter"
+            _ => ""
+        }
+        .AnthropicMessages => match f {
+            .Stop => "end_turn"
+            .StopWord => "stop_sequence"
+            .Length => "max_tokens"
+            .ToolUse => "tool_use"
+            .Filtered => "refusal"
+            .Paused => "pause_turn"
+        }
+        .GoogleGenAi => match f {
+            .Length => "MAX_TOKENS"
+            .Filtered => "SAFETY"
+            _ => "STOP"
+        }
+    }
+}
+
+/// 上流の ID を引き継ぎ、クライアントの形式の接頭辞を付ける。
+priv fn local_id(prefix: str, upstream_id: view str) -> str {
+    let out = prefix.clone()
+    for i in 0..std.num.min(upstream_id.len(), 64) {
+        let b = upstream_id.byte(i)
+        if std.text.is_ascii_alnum(b) { out.push_byte(b) }
+    }
+    if out.len() == prefix.len() { out.push("vamp") }
+    out
+}
+
+// ---- 読み取り ----
+
+priv fn reply_of_chat(v: std.json.Value) -> Reply fails { ProtocolError } {
+    let .Some(choices) = present(v, "choices") else { fail ProtocolError.Malformed("choices") }
+    let .Some(choice) = choices.at_view(0) else { fail ProtocolError.Malformed("choices") }
+    let .Some(m) = present(choice, "message") else { fail ProtocolError.Malformed("message") }
+    let r = Reply { id: str_of(v, "id").to_owned() }
+    r.add_thinking(reasoning_text(m), "")
+    if present(m, "content") is .Some(x) { r.add_text(plain_text(x, "content")?) }
+    r.add_text(str_of(m, "refusal").to_owned())
+    let called = false
+    if present(m, "tool_calls") is .Some(calls) {
+        for i in 0..calls.len() {
+            let .Some(call) = calls.at_view(i) else { continue }
+            let .Some(f) = present(call, "function") else { continue }
+            called = true
+            r.blocks.push(.ToolCall {
+                id: str_of(call, "id").to_owned(), name: str_of(f, "name").to_owned(), arguments: str_of(f, "arguments").to_owned()
+            })
+        }
+    }
+    r.finish = finish_of(.OpenAiChat, str_of(choice, "finish_reason").to_owned(), called)
+    r.usage = usage_in(.OpenAiChat, v, "usage")
+    r
+}
+
+/// 互換サーバーが使う 2 通りの名前。
+priv fn reasoning_text(m: std.json.Value) -> str {
+    let s = str_of(m, "reasoning_content")
+    if s.is_empty() { str_of(m, "reasoning").to_owned() } else { s.to_owned() }
+}
+
+priv fn usage_in(protocol: WireProtocol, v: std.json.Value, key: str) -> Option<TokenUsage> {
+    let .Some(x) = present(v, key) else { return .None }
+    let u = TokenUsage {}
+    update_usage(mut u, protocol, x)
+    .Some(u)
+}
+
+priv fn Reply.add_text(mut r: Reply, move text: str) { if !text.is_empty() { r.blocks.push(.Text(text)) } }
+
+priv fn Reply.add_thinking(mut r: Reply, move text: str, signature: str) {
+    if !text.is_empty() { r.blocks.push(.Thinking { text, signature: signature.clone() }) }
+}
+
+priv fn reply_of_responses(v: std.json.Value) -> Reply fails { ProtocolError } {
+    let .Some(output) = present(v, "output") else { fail ProtocolError.Malformed("output") }
+    let r = Reply { id: str_of(v, "id").to_owned() }
+    let called = false
+    for i in 0..output.len() {
+        let .Some(item) = output.at_view(i) else { continue }
+        match str_of(item, "type").to_owned() {
+            "message" => if present(item, "content") is .Some(parts) {
+                for k in 0..parts.len() {
+                    let .Some(p) = parts.at_view(k) else { continue }
+                    r.add_text(str_of(p, "text").to_owned())
+                    r.add_text(str_of(p, "refusal").to_owned())
+                }
+            }
+            "reasoning" => if present(item, "summary") is .Some(parts) { r.add_thinking(plain_text(parts, "summary")?, "") }
+            "function_call" => {
+                called = true
+                r.blocks.push(.ToolCall {
+                    id: str_of(item, "call_id").to_owned(), name: str_of(item, "name").to_owned(), arguments: str_of(item, "arguments").to_owned()
+                })
+            }
+            _ => {}
+        }
+    }
+    let reason = if present(v, "incomplete_details") is .Some(d) { str_of(d, "reason").to_owned() } else { "" }
+    r.finish = finish_of(.OpenAiResponses, reason, called)
+    r.usage = usage_in(.OpenAiResponses, v, "usage")
+    r
+}
+
+priv fn reply_of_messages(v: std.json.Value) -> Reply fails { ProtocolError } {
+    let .Some(content) = present(v, "content") else { fail ProtocolError.Malformed("content") }
+    let r = Reply { id: str_of(v, "id").to_owned() }
+    for i in 0..content.len() {
+        let .Some(b) = content.at_view(i) else { continue }
+        match str_of(b, "type").to_owned() {
+            "text" => r.add_text(str_of(b, "text").to_owned())
+            "thinking" => r.add_thinking(str_of(b, "thinking").to_owned(), str_of(b, "signature").to_owned())
+            "tool_use" => r.blocks.push(.ToolCall {
+                id: str_of(b, "id").to_owned()
+                name: str_of(b, "name").to_owned()
+                arguments: if present(b, "input") is .Some(x) { x.encode() } else { "{}" }
+            })
+            _ => {}
+        }
+    }
+    r.finish = finish_of(.AnthropicMessages, str_of(v, "stop_reason").to_owned(), false)
+    r.usage = usage_in(.AnthropicMessages, v, "usage")
+    r
+}
+
+priv fn reply_of_gemini(v: std.json.Value) -> Reply fails { ProtocolError } {
+    let r = Reply { id: str_of(v, "responseId").to_owned(), usage: usage_in(.GoogleGenAi, v, "usageMetadata") }
+    let .Some(candidates) = present(v, "candidates") else {
+        // 入力が拒否されると候補が 1 つもない。
+        if present(v, "promptFeedback").is_none() { fail .Malformed("candidates") }
+        r.finish = .Filtered
+        return r
+    }
+    let .Some(first) = candidates.at_view(0) else { fail ProtocolError.Malformed("candidates") }
+    let calls: u64 = 0
+    if present(first, "content") is .Some(content) && present(content, "parts") is .Some(parts) {
+        for i in 0..parts.len() {
+            let .Some(p) = parts.at_view(i) else { continue }
+            if present(p, "functionCall") is .Some(f) {
+                calls += 1
+                r.blocks.push(gemini_call(f, r.id, calls))
+            }
+            else if is_true(p, "thought") { r.add_thinking(str_of(p, "text").to_owned(), "") }
+            else { r.add_text(str_of(p, "text").to_owned()) }
+        }
+    }
+    r.finish = finish_of(.GoogleGenAi, str_of(first, "finishReason").to_owned(), calls > 0)
+    r
+}
+
+/// ID がなければ応答の ID から作る。会話の中で重複しないようにするため。
+priv fn gemini_call(f: std.json.Value, reply_id: str, serial: u64) -> Block {
+    let given = str_of(f, "id").to_owned()
+    .ToolCall {
+        id: if given.is_empty() { "${local_id("call_", reply_id)}_$serial" } else { given }
+        name: str_of(f, "name").to_owned()
+        arguments: if present(f, "args") is .Some(a) { a.encode() } else { "{}" }
+    }
+}
+
+// ---- 書き出し ----
+
+/// 引数が空の呼び出しは、引数なしのオブジェクトとして渡す。
+priv fn arguments_or_empty(s: str) -> view str from { s } { if s.trim_view().is_empty() { "{}" } else { s } }
+
+priv fn Reply.text(r: Reply, thinking: bool) -> str {
+    let out = ""
+    for b in r.blocks {
+        if !thinking && b is .Text(s) { out.push(s) }
+        if thinking && b is .Thinking { text, .. } { out.push(text) }
+    }
+    out
+}
+
+priv fn put_chat_call(mut w: std.json.Writer, index: Option<u64>, id: str, name: str, arguments: str) {
+    w.object { mut w =>
+        if index is .Some(i) { w.field_u64("index", i) }
+        w.field_str("id", id)
+        w.field_str("type", "function")
+        w.field_object("function") { mut w =>
+            w.field_str("name", name)
+            w.field_str("arguments", arguments)
+        }
+    }
+}
+
+priv fn chat_of_reply(mut w: std.json.Writer, r: Reply, model: str, created: u64) {
+    w.object { mut w =>
+        w.field_str("id", local_id("chatcmpl-", r.id))
+        w.field_str("object", "chat.completion")
+        w.field_u64("created", created)
+        w.field_str("model", model)
+        w.field_array("choices") { mut w =>
+            w.object { mut w =>
+                w.field_u64("index", 0)
+                w.field_object("message") { mut w =>
+                    w.field_str("role", "assistant")
+                    let text = r.text(false)
+                    if text.is_empty() { w.field_null("content") } else { w.field_str("content", text) }
+                    let thought = r.text(true)
+                    if !thought.is_empty() { w.field_str("reasoning_content", thought) }
+                    if r.has_call() {
+                        w.field_array("tool_calls") { mut w =>
+                            for b in r.blocks {
+                                if b is .ToolCall { id, name, arguments } {
+                                    put_chat_call(mut w, .None, id, name, arguments_or_empty(arguments).to_owned())
+                                }
+                            }
+                        }
+                    }
+                }
+                w.field_str("finish_reason", finish_name(.OpenAiChat, r.finish))
+            }
+        }
+        if r.usage is .Some(u) {
+            w.key("usage")
+            put_usage(mut w, .OpenAiChat, u)
+        }
+    }
+}
+
+priv fn Reply.has_call(r: Reply) -> bool {
+    for b in r.blocks { if b is .ToolCall { .. } { return true } }
+    false
+}
+
+/// Responses の出力 1 件。`id` は出力の番号から作る。
+priv fn put_output_item(mut w: std.json.Writer, b: Block, id: str, done: bool) {
+    let status = if done { "completed" } else { "in_progress" }
+    w.object { mut w =>
+        w.field_str("id", id)
+        match b {
+            .Thinking { text, .. } => {
+                w.field_str("type", "reasoning")
+                w.field_array("summary") { mut w => if done { put_part(mut w, "summary_text", text) } }
+                if done { w.field_str("encrypted_content", UNSIGNED_REASONING) }
+            }
+            .ToolCall { id: call, name, arguments } => {
+                w.field_str("type", "function_call")
+                w.field_str("status", status)
+                w.field_str("call_id", call)
+                w.field_str("name", name)
+                w.field_str("arguments", if done { arguments_or_empty(arguments).to_owned() } else { "" })
+            }
+            .Text(text) => {
+                w.field_str("type", "message")
+                w.field_str("status", status)
+                w.field_str("role", "assistant")
+                w.field_array("content") { mut w => if done { put_part(mut w, "output_text", text) } }
+            }
+            .Media { .. } | .ImageUrl { .. } | .ToolResult { .. } => {}
+        }
+    }
+}
+
+priv fn put_part(mut w: std.json.Writer, kind: str, text: str) {
+    w.object { mut w =>
+        w.field_str("type", kind)
+        w.field_str("text", text)
+        if kind == "output_text" { w.field_array("annotations") { mut w => let _ = w.len() } }
+    }
+}
+
+priv fn output_item_id(b: Block, reply_id: str, index: u64) -> str {
+    let prefix = match b {
+        .Thinking { .. } => "rs_"
+        .ToolCall { .. } => "fc_"
+        _ => "msg_"
+    }
+    "${local_id(prefix, reply_id)}_$index"
+}
+
+/// `items` は書き出し済みの出力。
+priv fn put_responses(mut w: std.json.Writer, id: str, model: str, created: u64, finish: Option<Finish>, items: [str], usage: Option<TokenUsage>) {
+    w.object { mut w =>
+        w.field_str("id", local_id("resp_", id))
+        w.field_str("object", "response")
+        w.field_u64("created_at", created)
+        let reason = if finish is .Some(f) { finish_name(.OpenAiResponses, f) } else { "" }
+        w.field_str("status", if finish is .None { "in_progress" } else if reason.is_empty() { "completed" } else { "incomplete" })
+        if reason.is_empty() { w.field_null("incomplete_details") } else {
+            w.field_object("incomplete_details") { mut w => w.field_str("reason", reason) }
+        }
+        w.field_null("error")
+        w.field_str("model", model)
+        w.field_array("output") { mut w => for s in items { w.value(std.json.Value.parse(s) ?? .Null) } }
+        if usage is .Some(u) {
+            w.key("usage")
+            put_usage(mut w, .OpenAiResponses, u)
+        } else { w.field_null("usage") }
+    }
+}
+
+priv fn responses_of_reply(mut w: std.json.Writer, r: Reply, model: str, created: u64) {
+    let items: Vec<str> = []
+    for i in 0..r.blocks.len() {
+        let one = std.json.Writer.new()
+        put_output_item(mut one, r.blocks[i], output_item_id(r.blocks[i], r.id, i), true)
+        items.push(one.finish())
+    }
+    put_responses(mut w, r.id, model, created, .Some(r.finish), items, r.usage)
+}
+
+priv fn messages_of_reply(mut w: std.json.Writer, r: Reply, model: str) {
+    w.object { mut w =>
+        w.field_str("id", local_id("msg_", r.id))
+        w.field_str("type", "message")
+        w.field_str("role", "assistant")
+        w.field_str("model", model)
+        w.field_array("content") { mut w =>
+            for b in r.blocks {
+                w.object { mut w =>
+                    match b {
+                        .Text(text) => {
+                            w.field_str("type", "text")
+                            w.field_str("text", text)
+                        }
+                        .Thinking { text, .. } => {
+                            w.field_str("type", "thinking")
+                            w.field_str("thinking", text)
+                            w.field_str("signature", UNSIGNED_REASONING)
+                        }
+                        .ToolCall { id, name, arguments } => {
+                            w.field_str("type", "tool_use")
+                            w.field_str("id", claude_id(id))
+                            w.field_str("name", name)
+                            put_json(mut w, "input", arguments)
+                        }
+                        .Media { .. } | .ImageUrl { .. } | .ToolResult { .. } => {}
+                    }
+                }
+            }
+        }
+        w.field_str("stop_reason", finish_name(.AnthropicMessages, r.finish))
+        w.field_null("stop_sequence")
+        w.key("usage")
+        put_usage(mut w, .AnthropicMessages, r.usage ?? TokenUsage {})
+    }
+}
+
+priv fn put_gemini_part(mut w: std.json.Writer, b: Block) {
+    w.object { mut w =>
+        match b {
+            .Text(text) => w.field_str("text", text)
+            .Thinking { text, .. } => {
+                w.field_str("text", text)
+                w.field_bool("thought", true)
+            }
+            .ToolCall { id, name, arguments } => {
+                w.field_object("functionCall") { mut w =>
+                    w.field_str("id", id)
+                    w.field_str("name", name)
+                    put_json(mut w, "args", arguments)
+                }
+                // クライアントが履歴として Gemini に送り返しても、署名の検査を通るようにする。
+                w.field_str("thoughtSignature", FOREIGN_SIGNATURE)
+            }
+            .Media { .. } | .ImageUrl { .. } | .ToolResult { .. } => {}
+        }
+    }
+}
+
+priv fn put_gemini(mut w: std.json.Writer, id: str, model: str, blocks: [Block], finish: Option<Finish>, usage: Option<TokenUsage>) {
+    w.object { mut w =>
+        w.field_array("candidates") { mut w =>
+            w.object { mut w =>
+                w.field_object("content") { mut w =>
+                    w.field_str("role", "model")
+                    w.field_array("parts") { mut w => for b in blocks { put_gemini_part(mut w, b) } }
+                }
+                w.field_u64("index", 0)
+                if finish is .Some(f) { w.field_str("finishReason", finish_name(.GoogleGenAi, f)) }
+            }
+        }
+        if usage is .Some(u) {
+            w.key("usageMetadata")
+            put_usage(mut w, .GoogleGenAi, u)
+        }
+        w.field_str("modelVersion", model)
+        w.field_str("responseId", local_id("", id))
+    }
+}
+
+priv fn gemini_of_reply(mut w: std.json.Writer, r: Reply, model: str) { put_gemini(mut w, r.id, model, r.blocks, .Some(r.finish), r.usage) }
+
+// ---- エラー ----
+
+/// 残高や利用枠の不足を表す種別。待っても直らないので、通常のレート制限と区別する。
+priv const QUOTA_CODES: [str; 7] = [
+    "insufficient_quota", "billing_error", "billing_hard_limit_reached", "enforced_spend_limit_reached", "usage_limit_reached",
+    "credit_balance_exhausted", "payment_required",
+]
+
+/// 上流のエラー本文を読む。形が分からなければ空の値を返す。
+pub fn read_fault(body: [u8]) -> UpstreamFault {
+    let v = try { std.json.Value.parse_bytes(body)? } catch { std.json.Bad { .. } => .Null }
+    // Gemini はストリームの入口でのエラーを配列で返すことがある。
+    let root = if v.is_array() { v.at(0) ?? .Null } else { v }
+    let .Some(e) = present(root, "error") else { return UpstreamFault { message: clipped(str_of(root, "message")) } }
+    if e.as_str_view() is .Some(s) { return UpstreamFault { message: clipped(s) } }
+    let out = UpstreamFault { message: clipped(str_of(e, "message")) }
+    out.quota_exhausted = is_quota_code(str_of(e, "type")) || is_quota_code(str_of(e, "code"))
+    if count_of(e, "resets_in_seconds") is .Some(n) { out.retry_after_ms = .Some(n * 1_000) }
+    let .Some(details) = present(e, "details") else { return out }
+    if is_quota_code(str_of(details, "error_code")) { out.quota_exhausted = true }
+    for i in 0..details.len() {
+        if !details.is_array() { break }
+        if details.at_view(i) is .Some(d) && parse_seconds(str_of(d, "retryDelay")) is .Some(ms) { out.retry_after_ms = .Some(ms) }
+    }
+    out
+}
+
+priv fn is_quota_code(code: view str) -> bool {
+    for known in QUOTA_CODES { if code == known { return true } }
+    false
+}
+
+/// 文字の途中で切らない。
+priv fn clipped(s: view str) -> str {
+    if s.len() <= MAX_FAULT_TEXT { return s.to_owned() }
+    let end = MAX_FAULT_TEXT
+    while end > 0 && !s.is_char_boundary(end) { end -= 1 }
+    s[..end].clone()
+}
+
+/// クライアントの形式のエラー本文。
+pub fn error_body(client: WireProtocol, status: u16, message: str) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        match client {
+            .AnthropicMessages => {
+                w.field_str("type", "error")
+                w.field_object("error") { mut w =>
+                    w.field_str("type", claude_error_type(status))
+                    w.field_str("message", message)
+                }
+            }
+            .OpenAiChat | .OpenAiResponses => w.field_object("error") { mut w =>
+                w.field_str("message", message)
+                w.field_str("type", openai_error_type(status))
+                w.field_null("param")
+                w.field_null("code")
+            }
+            .GoogleGenAi => w.field_object("error") { mut w =>
+                w.field_u64("code", status.to_u64())
+                w.field_str("message", message)
+                w.field_str("status", google_error_status(status))
+            }
+        }
+    }
+    w.finish()
+}
+
+priv fn claude_error_type(status: u16) -> str {
+    match status {
+        401 => "authentication_error"
+        402 => "billing_error"
+        403 => "permission_error"
+        404 => "not_found_error"
+        413 => "request_too_large"
+        429 => "rate_limit_error"
+        503 | 529 => "overloaded_error"
+        _ => if status < 500 { "invalid_request_error" } else { "api_error" }
+    }
+}
+
+priv fn openai_error_type(status: u16) -> str {
+    match status {
+        401 => "authentication_error"
+        403 => "permission_error"
+        429 => "rate_limit_exceeded"
+        _ => if status < 500 { "invalid_request_error" } else { "server_error" }
+    }
+}
+
+priv fn google_error_status(status: u16) -> str {
+    match status {
+        401 => "UNAUTHENTICATED"
+        403 => "PERMISSION_DENIED"
+        404 => "NOT_FOUND"
+        429 => "RESOURCE_EXHAUSTED"
+        503 | 529 => "UNAVAILABLE"
+        504 => "DEADLINE_EXCEEDED"
+        _ => if status < 500 { "INVALID_ARGUMENT" } else { "INTERNAL" }
+    }
+}

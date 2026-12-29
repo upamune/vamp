@@ -1,0 +1,110 @@
+/// 上流のヘッダ解析のテスト。
+namespace vamp.core
+
+/// 2026-12-30T00:00:00Z。
+priv const HEADER_NOW: u64 = 1_798_588_800_000
+
+priv fn limits_of(pairs: [(str, str)]) -> UpstreamLimits {
+    let headers: Vec<HeaderField> = []
+    for (name, value) in pairs { headers.push(HeaderField { name: name.clone(), value: value.clone() }) }
+    read_limits(headers, HEADER_NOW)
+}
+
+test "retry-after accepts seconds and http dates" {
+    assert parse_retry_after("30", HEADER_NOW) == .Some(HEADER_NOW + 30_000)
+    assert parse_retry_after("0", HEADER_NOW) == .Some(HEADER_NOW)
+    assert parse_retry_after("Wed, 30 Dec 2026 00:01:00 GMT", HEADER_NOW) == .Some(HEADER_NOW + 60_000)
+    for bad in ["", "-1", "soon", "1e9", "99999999999999999999999", "Wed, 99 Dec 2026 00:01:00 GMT"] {
+        if parse_retry_after(bad, HEADER_NOW) is .Some(at) { assert at <= HEADER_NOW + MAX_RESET_HORIZON_MS }
+    }
+}
+
+test "header names are case-insensitive" {
+    assert limits_of([("Retry-After", "5")]).reset_at_ms == .Some(HEADER_NOW + 5_000)
+}
+
+test "openai reset durations apply to the exhausted limit" {
+    let l = limits_of([
+        ("x-ratelimit-remaining-requests", "10"), ("x-ratelimit-reset-requests", "6m0s"),
+        ("x-ratelimit-remaining-tokens", "0"), ("x-ratelimit-reset-tokens", "1.5s"),
+    ])
+    assert l.reset_at_ms == .Some(HEADER_NOW + 1_500)
+}
+
+test "anthropic resets are rfc 3339" {
+    let l = limits_of([
+        ("anthropic-ratelimit-requests-remaining", "0"), ("anthropic-ratelimit-requests-reset", "2026-12-30T00:00:20Z"),
+        ("anthropic-ratelimit-tokens-remaining", "500"), ("anthropic-ratelimit-tokens-reset", "2026-12-30T01:00:00Z"),
+    ])
+    assert l.reset_at_ms == .Some(HEADER_NOW + 20_000)
+    assert l.short_quota.is_none() && l.weekly_quota.is_none()
+}
+
+test "subscription windows are read as permille" {
+    let reset = HEADER_NOW / 1_000 + 600
+    let l = limits_of([
+        ("anthropic-ratelimit-unified-5h-utilization", "0.25"), ("anthropic-ratelimit-unified-5h-reset", "$reset"),
+        ("anthropic-ratelimit-unified-7d-utilization", "1.2"), ("anthropic-ratelimit-unified-7d-reset", "$reset"),
+    ])
+    assert l.short_quota == .Some(QuotaWindow { used_permille: 250, resets_at_ms: reset * 1_000 })
+    assert l.weekly_quota == .Some(QuotaWindow { used_permille: 1_000, resets_at_ms: reset * 1_000 })
+}
+
+test "codex windows are read as percent" {
+    let l = limits_of([
+        ("x-codex-primary-used-percent", "40"), ("x-codex-primary-window-minutes", "300"), ("x-codex-primary-reset-after-seconds", "60"),
+        ("x-codex-secondary-used-percent", "12.5"), ("x-codex-secondary-window-minutes", "10080"), ("x-codex-secondary-reset-after-seconds", "120"),
+    ])
+    assert l.short_quota == .Some(QuotaWindow { used_permille: 400, resets_at_ms: HEADER_NOW + 60_000 })
+    assert l.weekly_quota == .Some(QuotaWindow { used_permille: 125, resets_at_ms: HEADER_NOW + 120_000 })
+}
+
+test "unreadable values are ignored" {
+    let l = limits_of([
+        ("retry-after", "NaN"), ("anthropic-ratelimit-unified-5h-utilization", "NaN"), ("anthropic-ratelimit-unified-7d-utilization", "-1"),
+        ("x-ratelimit-reset-tokens", "5 parsecs"), ("x-ratelimit-remaining-tokens", "0"),
+    ])
+    assert l == UpstreamLimits { reset_at_ms: .None, short_quota: .None, weekly_quota: .None }
+}
+
+priv const HEADER_NAMES: [str; 11] = [
+    "retry-after", "retry-after-ms", "anthropic-ratelimit-unified-5h-utilization", "anthropic-ratelimit-unified-5h-reset",
+    "anthropic-ratelimit-tokens-remaining", "anthropic-ratelimit-tokens-reset", "x-ratelimit-remaining-tokens", "x-ratelimit-reset-tokens",
+    "x-ratelimit-reset", "x-codex-primary-used-percent", "x-codex-secondary-reset-after-seconds",
+]
+
+priv fn draw_header_value(mut t: std.Tape) -> str {
+    match t.pick(5) {
+        0 => "${t.draw<u64>()}"
+        1 => "${t.uint_span(0, 100)}.${t.uint_span(0, 999)}"
+        2 => "${t.uint_span(0, 99_999)}h${t.uint_span(0, 99)}m${t.uint_span(0, 99)}s"
+        3 => "${t.uint_span(0, 9_999)}-${t.uint_span(0, 15)}-${t.uint_span(0, 35)}T${t.uint_span(0, 30)}:00:00Z"
+        _ => t.ascii(24)
+    }
+}
+
+/// どんな値でも、解除時刻は停止期間の上限を超えず、使用率は 1000‰ を超えない。
+priv fn limits_are_bounded(mut t: std.Tape) -> bool {
+    let headers: Vec<HeaderField> = []
+    for _ in 0..t.uint_span(0, 8) {
+        headers.push(HeaderField { name: HEADER_NAMES[t.pick(HEADER_NAMES.len())].clone(), value: draw_header_value(mut t) })
+    }
+    let now = t.uint_span(0, HEADER_NOW * 2)
+    let l = read_limits(headers, now)
+    let horizon = now + MAX_RESET_HORIZON_MS
+    if l.reset_at_ms is .Some(at) && at > horizon { return false }
+    for q in [l.short_quota, l.weekly_quota] { if q is .Some(w) && (w.used_permille > 1_000 || w.resets_at_ms > horizon) { return false } }
+    true
+}
+
+/// PBT が見つけた反例。時計が大きく遅れていると、UNIX 時刻の解除時刻が上限を超えていた。
+test "an absolute reset time is capped even when the clock is far behind" {
+    let l = read_limits([HeaderField { name: "x-ratelimit-reset", value: "1000000000" }], 5)
+    assert l.reset_at_ms == .Some(5 + MAX_RESET_HORIZON_MS)
+}
+
+test "limits from arbitrary headers are bounded" (seed: u64, mut t: std.Tape) { assert limits_are_bounded(mut t) }
+
+test "limits from arbitrary headers are bounded (200 trials)" {
+    verify.property(seed: 3, trials: 200) { mut t => limits_are_bounded(mut t) }
+}

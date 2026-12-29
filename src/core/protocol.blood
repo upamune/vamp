@@ -1,0 +1,306 @@
+/// 4 つのワイヤープロトコルの入口。リクエストの検査、同一プロトコルの透過、変換の振り分け。
+///
+/// クライアントの本文から読むのは `RequestInfo` の 4 項目だけで、上流 URL・認証情報・接続名を表す項目はない。
+/// 透過で書き換えるのもモデル名だけなので、本文にどんな項目があってもゲートウェイの制御には影響しない。
+namespace vamp.core
+
+/// 出力の上限が指定されないときに、予約と変換で使う値。
+pub const DEFAULT_MAX_OUTPUT_TOKENS: u64 = 16_384
+
+/// 1 リクエストで扱うトークン数の上限。異常な値で計算を溢れさせないため。
+priv const MAX_TOKEN_COUNT: u64 = 1_000_000_000
+
+/// 画像などの 1 件あたりの見積もり。base64 の長さは実際のトークン数とほぼ関係がない。
+priv const MEDIA_TOKENS: u64 = 5_000
+
+/// 他社の応答から作った推論ブロックに付ける印。
+///
+/// 発行元の署名がないので、クライアントが履歴として送り返しても上流には渡さない。
+priv const UNSIGNED_REASONING: str = "vamp-unsigned"
+priv const UNSIGNED_BYTES: [u8; 13] = b"vamp-unsigned"
+
+/// 項目名は固定の文字列だけで、クライアントが送った値は入らない。
+@derive(Eq, Show)
+pub enum ProtocolError {
+    /// JSON として読めないか、項目の型や値がおかしい。
+    Malformed { field: str }
+    /// 送信先のプロトコルでは表せない。
+    Unsupported { field: str }
+}
+
+@derive(Eq, Show)
+pub struct RequestInfo {
+    pub model: str
+    pub stream: bool
+    /// 多めに見積もった値。予約だけに使い、精算には上流が返した使用量を使う。
+    pub input_tokens: u64
+    pub max_output_tokens: u64
+    /// Chat Completions のストリームの最後に使用量のイベントを求めている。
+    pub include_usage: bool = false
+}
+
+/// Gemini はモデル名とストリームの指定をパスに持つ。
+@derive(Eq, Show)
+pub struct GeminiTarget { pub model: str, pub stream: bool }
+
+/// `/v1beta/models/{model}:generateContent` か `:streamGenerateContent`。
+pub fn parse_gemini_path(path: str) -> Option<GeminiTarget> {
+    let prefix = "/v1beta/models/"
+    if !path.starts_with(prefix) { return .None }
+    let rest: view str = path[prefix.len()..]
+    let colon = rest.rfind(":") ?? return .None
+    let method: view str = rest[colon + 1..]
+    if method != "generateContent" && method != "streamGenerateContent" { return .None }
+    // `provider/model` の区切りをエスケープして送る SDK がある。
+    let model = rest[..colon].clone().replace("%2F", "/").replace("%2f", "/")
+    if !is_model_id(model) { return .None }
+    .Some(GeminiTarget { model, stream: method == "streamGenerateContent" })
+}
+
+/// 本文を最後まで検査し、経路選択に要る項目を取り出す。`gemini` は Gemini のときだけ渡す。
+pub fn inspect_request(protocol: WireProtocol, body: [u8], gemini: Option<GeminiTarget>) -> RequestInfo fails { ProtocolError } {
+    if !std.bytes.is_valid_utf8(body) { fail .Malformed("body") }
+    let found = try { scan_request(protocol, body)? } catch {
+        std.json.Bad { .. } => fail ProtocolError.Malformed("body")
+        ProtocolError.Malformed(field) => fail ProtocolError.Malformed(field)
+        ProtocolError.Unsupported(field) => fail ProtocolError.Unsupported(field)
+    }
+    let output = std.num.clamp(found.max_output ?? DEFAULT_MAX_OUTPUT_TOKENS, 1, MAX_TOKEN_COUNT)
+    let input = std.num.min(found.tally.tokens(), MAX_TOKEN_COUNT)
+    if gemini is .Some(g) {
+        return RequestInfo { model: g.model.clone(), stream: g.stream, input_tokens: input, max_output_tokens: output }
+    }
+    let .Some(model) = found.model else { fail .Malformed("model") }
+    if !is_model_id(model) { fail .Malformed("model") }
+    RequestInfo { model, stream: found.stream ?? false, input_tokens: input, max_output_tokens: output, include_usage: found.include_usage }
+}
+
+/// 上流に送る本文。同じプロトコルならモデル名だけを差し替え、違えば変換する。
+pub fn upstream_body(client: WireProtocol, upstream: WireProtocol, body: [u8], info: RequestInfo, upstream_model: str) -> std.bytes.Bytes fails { ProtocolError } {
+    try {
+        if client == upstream { passthrough_body(client, body, upstream_model)? } else {
+            convert_request(client, upstream, body, info, upstream_model)?
+        }
+    } catch {
+        std.json.Bad { .. } => fail ProtocolError.Malformed("body")
+        ProtocolError.Malformed(field) => fail ProtocolError.Malformed(field)
+        ProtocolError.Unsupported(field) => fail ProtocolError.Unsupported(field)
+    }
+}
+
+// ---- 検査 ----
+
+priv struct Scan {
+    priv model: Option<str> = .None
+    priv stream: Option<bool> = .None
+    priv max_output: Option<u64> = .None
+    priv include_usage: bool = false
+    priv tally: Tally = Tally {}
+}
+
+@derive(Copy)
+priv struct Tally { priv ascii: u64 = 0, priv wide: u64 = 0, priv fixed: u64 = 0 }
+
+/// 英文は約 4 バイト、日本語は約 3 バイトで 1 トークンなので、どちらも多めに数える。
+priv fn Tally.tokens(t: Tally) -> u64 { t.ascii / 3 + t.wide / 2 + t.fixed + 2 }
+
+/// 経路や予約に使う項目。
+priv const CONTROL_KEYS: [str; 6] = ["model", "stream", "max_tokens", "max_completion_tokens", "max_output_tokens", "generationConfig"]
+
+/// 同じ項目が 2 つあると、上流がゲートウェイと違う方を読むことがある。別のモデルを使われないように断る。
+priv fn scan_request(protocol: WireProtocol, body: [u8]) -> Scan fails { std.json.Bad, ProtocolError } {
+    let out = Scan {}
+    let seen: u64 = 0
+    let root = std.json.Cursor.new(body)
+    if !(root.kind()? is .Object) { fail ProtocolError.Malformed("body") }
+    let c = root
+    while c.next_field()? is .Some(f) {
+        let key = f.key_str()?
+        for i in 0..CONTROL_KEYS.len() {
+            if !key.eq_ignore_ascii_case(CONTROL_KEYS[i]) { continue }
+            // 大文字と小文字を区別しない上流もある。
+            if key != CONTROL_KEYS[i] || (seen >> i) & 1 == 1 { fail ProtocolError.Malformed(CONTROL_KEYS[i].clone()) }
+            seen |= 1u64 << i
+        }
+        if key == "model" && !(protocol is .GoogleGenAi) {
+            if !(f.value.kind()? is .Str) { fail ProtocolError.Malformed("model") }
+            out.model = .Some(f.value.as_str()?)
+        } else if key == "stream" {
+            if !(f.value.kind()? is .Null) { out.stream = .Some(control_bool(f.value)?) }
+        } else if protocol is .OpenAiChat && key == "stream_options" {
+            if f.value.kind()? is .Object && f.value.opt_field("include_usage")? is .Some(flag) {
+                if !(flag.kind()? is .Null) { out.include_usage = control_bool(flag)? }
+            }
+        } else if key == "max_tokens" || key == "max_completion_tokens" || key == "max_output_tokens" {
+            out.max_output = larger(out.max_output, control_count(f.value, "max_tokens")?)
+        } else if protocol is .GoogleGenAi && (key == "generationConfig" || key == "generation_config") {
+            if f.value.kind()? is .Object {
+                for name in ["maxOutputTokens", "max_output_tokens"] {
+                    if f.value.opt_field(name)? is .Some(n) { out.max_output = larger(out.max_output, control_count(n, "maxOutputTokens")?) }
+                }
+            }
+        }
+        out.tally.ascii += key.len()
+        tally_value(f.value, key, mut out.tally, 0)?
+    }
+    for b in body[c.offset()..] { if !(b == ' ' || b == '\t' || b == '\r' || b == '\n') { fail ProtocolError.Malformed("body") } }
+    out
+}
+
+priv fn control_bool(c: std.json.Cursor) -> bool fails { std.json.Bad, ProtocolError } {
+    if !(c.kind()? is .Bool) { fail ProtocolError.Malformed("stream") }
+    c.as_bool()?
+}
+
+priv fn control_count(c: std.json.Cursor, name: str) -> Option<u64> fails { std.json.Bad, ProtocolError } {
+    if c.kind()? is .Null { return .None }
+    try { .Some(c.as_u64()?) } catch { std.json.Bad { .. } => fail ProtocolError.Malformed(name.clone()) }
+}
+
+priv fn larger(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (.Some(x), .Some(y)) => .Some(std.num.max(x, y))
+        (.Some(x), .None) | (.None, .Some(x)) => .Some(x)
+        (.None, .None) => .None
+    }
+}
+
+priv fn tally_value(value: std.json.Cursor, key: str, mut t: Tally, depth: u64) fails { std.json.Bad, ProtocolError } {
+    if depth >= std.json.MAX_DEPTH { fail ProtocolError.Malformed("body") }
+    match value.kind()? {
+        .Str => tally_text(value.as_str_raw()?, key, mut t)
+        .Object => {
+            let c = value
+            while c.next_field()? is .Some(f) {
+                let name = f.key_str()?
+                t.ascii += name.len()
+                tally_value(f.value, name, mut t, depth + 1)?
+            }
+        }
+        .Array => {
+            let c = value
+            while c.next_elem()? is .Some(item) { tally_value(item, key, mut t, depth + 1)? }
+        }
+        .Null | .Bool | .Number => t.ascii += value.raw()?.len()
+    }
+}
+
+priv fn tally_text(s: [u8], key: str, mut t: Tally) {
+    if key == "data" || key == "file_data" || std.bytes.starts_with(s, b"data:") {
+        t.fixed += std.num.min(s.len() / 3 + 1, MEDIA_TOKENS + s.len() / 256)
+        return
+    }
+    let wide: u64 = 0
+    for b in s { if b >= 128 { wide += 1 } }
+    t.wide += wide
+    t.ascii += s.len() - wide
+}
+
+// ---- 透過 ----
+
+/// モデル名の値だけを差し替え、ほかのバイトはすべてそのまま写す。
+priv fn passthrough_body(protocol: WireProtocol, body: [u8], upstream_model: str) -> std.bytes.Bytes fails { std.json.Bad } {
+    if contains_bytes(body, UNSIGNED_BYTES) { return without_unsigned(protocol, body, upstream_model)? }
+    let out = std.bytes.Bytes.with_capacity(body.len() + upstream_model.len())
+    let c = std.json.Cursor.new(body)
+    let copied: u64 = 0
+    while c.next_field()? is .Some(f) {
+        if !f.key_eq("model") { continue }
+        // 項目を読んだ直後の位置は、値の終わり。
+        let end = c.offset()
+        out.push_bytes(body[copied..end - f.value.raw()?.len()])
+        out.push_str(std.json.encode(body_model(protocol, upstream_model)))
+        copied = end
+    }
+    out.push_bytes(body[copied..])
+    out
+}
+
+/// Gemini のモデル名はパスで決まるが、本文にもあれば揃える。
+priv fn body_model(protocol: WireProtocol, upstream_model: str) -> str {
+    if protocol is .GoogleGenAi { "models/$upstream_model" } else { upstream_model.clone() }
+}
+
+/// ゲートウェイが作った署名のない推論ブロックを、履歴から取り除く。
+priv fn without_unsigned(protocol: WireProtocol, body: [u8], upstream_model: str) -> std.bytes.Bytes fails { std.json.Bad } {
+    let root = std.json.Value.parse_bytes(body)?
+    let w = std.json.Writer.with_capacity(body.len())
+    let history = if protocol is .OpenAiResponses { "input" } else { "messages" }
+    w.begin_object()
+    if root is .Object { keys, values } {
+        for i in 0..std.buf.len(keys) {
+            let key = std.buf.get(keys, i)
+            let value = std.buf.get(values, i)
+            if key == "model" { w.field_str(key, body_model(protocol, upstream_model)) }
+            else if key == history && value.is_array() { w.field(key, prune_history(value)) }
+            else { w.field(key, value) }
+        }
+    }
+    w.end_object()
+    w.finish_bytes()
+}
+
+priv fn prune_history(items: std.json.Value) -> std.json.Value {
+    let kept: buf<std.json.Value> = std.buf.new()
+    for i in 0..items.len() {
+        let .Some(item) = items.at_view(i) else { continue }
+        if is_unsigned(item) { continue }
+        let .Some(content) = item.get_view("content") else {
+            std.buf.push(mut kept, item.to_owned())
+            continue
+        }
+        if !content.is_array() {
+            std.buf.push(mut kept, item.to_owned())
+            continue
+        }
+        let blocks: buf<std.json.Value> = std.buf.new()
+        for k in 0..content.len() { if content.at_view(k) is .Some(b) && !is_unsigned(b) { std.buf.push(mut blocks, b.to_owned()) } }
+        if std.buf.len(blocks) == 0 && content.len() > 0 { continue }
+        std.buf.push(mut kept, with_field(item, "content", .List(blocks)))
+    }
+    .List(kept)
+}
+
+priv fn is_unsigned(v: std.json.Value) -> bool {
+    str_of(v, "signature") == UNSIGNED_REASONING || str_of(v, "encrypted_content") == UNSIGNED_REASONING
+}
+
+priv fn with_field(v: std.json.Value, name: str, move replacement: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    if v is .Object { keys, values } {
+        for i in 0..std.buf.len(keys) {
+            let key = std.buf.get(keys, i)
+            if key != name { out.push(key, std.buf.get(values, i).clone()) }
+        }
+    }
+    out.push(name, replacement)
+    out.finish()
+}
+
+priv fn contains_bytes(haystack: [u8], needle: [u8]) -> bool {
+    let n = needle.len()
+    if haystack.len() < n { return false }
+    let first = needle[0]
+    for i in 0..haystack.len() - n + 1 {
+        if haystack[i] == first && std.bytes.eq(haystack[i..i + n], needle) { return true }
+    }
+    false
+}
+
+// ---- JSON の読み取り ----
+
+/// 文字列の項目。ないか型が違えば空。
+priv fn str_of(v: std.json.Value, key: str) -> view str from { v } {
+    if v.get_view(key) is .Some(x) && x.as_str_view() is .Some(s) { s } else { "" }
+}
+
+priv fn count_of(v: std.json.Value, key: str) -> Option<u64> {
+    if v.get_view(key) is .Some(x) && x.as_u64() is .Some(n) { .Some(std.num.min(n, MAX_TOKEN_COUNT)) } else { .None }
+}
+
+/// `null` とない項目を区別しない。
+priv fn present(v: std.json.Value, key: str) -> Option<view std.json.Value> from { v } {
+    if v.get_view(key) is .Some(x) && !x.is_null() { .Some(x) } else { .None }
+}
+
+priv fn is_true(v: std.json.Value, key: str) -> bool { v.get_view(key) is .Some(x) && x.as_bool() == .Some(true) }

@@ -1,0 +1,278 @@
+/// HTTP データプレーン。ループバックでだけ待ち受け、1 接続を 1 ワーカーが最後まで受け持つ。
+///
+/// ワーカーの数が同時に処理するリクエスト数の上限になる。あふれた接続はカーネルの待ち行列で待つ。
+namespace vamp.proxy
+
+pub struct ServerConfig {
+    /// ループバックアドレスか `localhost`。
+    pub addr: str = "127.0.0.1"
+    /// 0 なら空いているポートを使う。
+    pub port: u16 = 0
+    /// 同時に処理するリクエストの数。
+    pub workers: u64 = 32
+    pub max_body: u64 = 33_554_432
+    /// リクエスト全体を受け取るまでの時間。
+    pub receive_ms: u64 = 120_000
+    pub timeouts: Timeouts = Timeouts {}
+}
+
+@derive(Copy, Eq, Show)
+pub enum BindError {
+    /// ループバック以外のアドレス。未監査の暗号を使うため、外部には公開しない。
+    NotLoopback
+    InvalidConfig
+    Io { kind: std.sys.IoKind }
+}
+
+/// 待ち受け中のサーバー。別のタスクから止めるため `linear` にはできないので、`run` の後に忘れずに `close` する。
+pub struct Server {
+    priv listener: std.os.Fd
+    priv addr: std.sys.SocketAddr
+    priv config: ServerConfig
+    priv stopping: std.sync.Atomic<bool>
+}
+
+/// `/mcp` の処理。管理用トークンはサーバーが確かめてから渡す。応答はすべてここで書く。
+pub shareable service McpEndpoint {
+    fn serve(req: http.Request, mut socket: http.Socket);
+}
+
+/// MCP を提供しない。
+pub layer McpEndpoint.Absent: McpEndpoint needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    fn serve(_req: http.Request, mut socket: http.Socket) { let _ = send_error_reply(mut socket, .OpenAiChat, 404, "MCP is not available.", RouteHeaders {}) }
+}
+
+/// 待ち受けてよいアドレス。ループバックでなければ `.None`。
+priv fn loopback_addr(addr: str, port: u16) -> Option<std.sys.SocketAddr> {
+    let ip = http.parse_ip(if addr == "localhost" { "127.0.0.1" } else { addr }) ?? return .None
+    match ip {
+        .V4(bits) => if bits >> 24 == 127 { .Some(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(bits), port)) } else { .None }
+        .V6 { hi, lo } => if hi == 0 && lo == 1 { .Some(std.sys.SocketAddr.v6(std.sys.Ipv6Addr { hi, lo }, port)) } else { .None }
+    }
+}
+
+pub fn Server.bind(move config: ServerConfig) -> Server needs { std.sys.Net } fails { BindError } {
+    let .Some(addr) = loopback_addr(config.addr, config.port) else { fail .NotLoopback }
+    if config.workers == 0 || config.workers > MAX_WORKERS || config.max_body == 0 || config.max_body > MAX_BODY_LIMIT
+        || config.receive_ms == 0 || config.receive_ms > MAX_TIMEOUT_MS || !config.timeouts.is_valid() { fail .InvalidConfig }
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 128 }) catch { std.sys.IoError { kind, .. } => fail .Io(kind) }
+    errdefer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener) catch { std.sys.IoError { kind, .. } => fail .Io(kind) }
+    let bound = loopback_addr(config.addr, port) ?? fail BindError.NotLoopback
+    Server { listener: move listener, addr: bound, config, stopping: std.sync.Atomic.new(false) }
+}
+
+priv const MAX_WORKERS: u64 = 256
+priv const MAX_BODY_LIMIT: u64 = 268_435_456
+
+pub fn Server.port(s: Server) -> u16 { s.addr.port() }
+
+pub fn Server.close(move s: Server) needs { std.sys.Net } {
+    let Server { listener, .. } = move s
+    std.sys.Net.close_quiet(move listener)
+}
+
+/// 新しい接続の受け付けをやめさせる。`run` は処理中のリクエストが終わってから戻る。
+pub fn Server.stop(s: Server) needs { std.sys.Net } {
+    s.stopping.store(true, std.sync.Ordering.Release)
+    // `accept` で待っているタスクを起こす。
+    let woken = try std.sys.Net.connect(s.addr, .Some(std.os.Timespec { sec: 1, nsec: 0 }))
+    if move woken is .Ok(fd) { std.sys.Net.close_quiet(move fd) }
+}
+
+/// `stop` が呼ばれるか、呼び出し元のスコープが取り消されるまで動かす。取り消しは処理中のリクエストも打ち切る。
+///
+/// `Vault` は `linear` でそのままでは共有できないので、`Mutex` に入れて渡す。
+pub fn Server.run(s: Server, hub: vamp.store.Hub, vault: std.sync.Mutex<vamp.store.Vault>, tokens: vamp.store.AuthTokens)
+    needs { sql.Db, McpEndpoint, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    let accepted: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(1)
+    scope {
+        let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..s.config.workers { workers.push_linear(fork { run_worker(accepted, s.config, hub, vault, tokens) }) }
+        s.accept_until_stopped(accepted)
+        std.sync.Channel.close(accepted)
+        Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(move workers) { move worker => std.tasks.Task.join_ok(move worker) }
+    }
+    std.sync.Channel.close_drain(move accepted) { move fd => std.sys.Net.close_quiet(move fd) }
+}
+
+/// 記述子が足りないときに、受け付けをやり直すまでの時間。
+priv const ACCEPT_BACKOFF_MS: i64 = 100
+
+priv fn Server.accept_until_stopped(s: Server, accepted: std.sync.Channel<std.os.Fd>) needs { std.sys.Net, std.sys.Clock } {
+    loop {
+        let next = try std.sys.Net.accept(s.listener)
+        if s.stopping.load(std.sync.Ordering.Acquire) || std.tasks.scope_cancelled() {
+            if move next is .Ok(fd) { std.sys.Net.close_quiet(move fd) }
+            return
+        }
+        match move next {
+            .Ok(fd) => {
+                let sent = accepted.send(move fd)
+                match move sent {
+                    .Ok(_) => {}
+                    .Err(.Full { item }) | .Err(.Closed { item }) => std.sys.Net.close_quiet(move item)
+                }
+            }
+            .Err(_) => std.sys.Clock.sleep(std.time.millis(ACCEPT_BACKOFF_MS))
+        }
+    }
+}
+
+priv fn run_worker(accepted: std.sync.Channel<std.os.Fd>, config: ServerConfig, hub: vamp.store.Hub, vault: std.sync.Mutex<vamp.store.Vault>, tokens: vamp.store.AuthTokens)
+    needs { sql.Db, McpEndpoint, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    provide { http.tls.Live, AuthProvider.Stored(vault) } {
+        loop {
+            let next = try accepted.recv()
+            let .Ok(fd) = move next else { break }
+            let opened = try http.Socket.from_fd(move fd)
+            if move opened is .Ok(socket) {
+                serve_connection(mut socket, config, hub, tokens)
+                socket.close()
+            }
+        }
+    }
+}
+
+/// 受け取ったリクエスト。
+priv enum Received {
+    Ready { req: http.Request }
+    Refused { status: u16 }
+    Gone
+}
+
+priv const READ_CHUNK: u64 = 65_536
+
+priv fn receive(mut socket: http.Socket, config: ServerConfig) -> Received needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + config.receive_ms * 1_000_000
+    // Claude Code や Codex は多くのヘッダを送る。
+    let limits = http.ConnLimits { max_head: 65_536, max_headers: 100, max_body: config.max_body }
+    let rx = std.bytes.Bytes.new()
+    let scanned: u64 = 0
+    loop {
+        match http.next_request_with_limits(rx.view_of(), mut scanned, limits) {
+            .Whole(wire) => return .Ready(http.Request.from_wire(wire, move rx))
+            .Refused { status, .. } => return .Refused(status)
+            .More => {}
+        }
+        let got: Option<u64> = try socket.read(mut rx, READ_CHUNK, deadline)
+        if (got ?? 0) == 0 { return .Gone }
+    }
+}
+
+priv fn serve_connection(mut socket: http.Socket, config: ServerConfig, hub: vamp.store.Hub, tokens: vamp.store.AuthTokens)
+    needs { AuthProvider, McpEndpoint, http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    match move receive(mut socket, config) {
+        .Ready(req) => serve_request(mut socket, req, config, hub, tokens)
+        .Refused(status) => { let _ = send_error_reply(mut socket, .OpenAiChat, status, "The HTTP request could not be accepted.", RouteHeaders {}) }
+        .Gone => {}
+    }
+}
+
+/// 経路。
+@derive(Eq, Show)
+priv enum Endpoint {
+    Infer { protocol: vamp.core.WireProtocol, gemini: Option<vamp.core.GeminiTarget> }
+    Models
+    Health
+    Mcp
+    Missing
+    WrongMethod
+}
+
+priv fn endpoint_of(method: http.Method, path: str) -> Endpoint {
+    let post = method is .Post
+    let get = method is .Get
+    let fixed: Option<vamp.core.WireProtocol> = match path {
+        "/v1/chat/completions" => .Some(.OpenAiChat)
+        "/v1/responses" => .Some(.OpenAiResponses)
+        "/v1/messages" => .Some(.AnthropicMessages)
+        _ => .None
+    }
+    if fixed is .Some(protocol) { return if post { .Infer { protocol, gemini: .None } } else { .WrongMethod } }
+    if vamp.core.parse_gemini_path(path) is .Some(g) { return if post { .Infer { protocol: .GoogleGenAi, gemini: .Some(g) } } else { .WrongMethod } }
+    match path {
+        "/v1/models" => if get { .Models } else { .WrongMethod }
+        "/healthz" => if get { .Health } else { .WrongMethod }
+        "/mcp" => .Mcp
+        _ => .Missing
+    }
+}
+
+priv fn serve_request(mut socket: http.Socket, req: http.Request, config: ServerConfig, hub: vamp.store.Hub, tokens: vamp.store.AuthTokens)
+    needs { AuthProvider, McpEndpoint, http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let endpoint = endpoint_of(req.method(), std.text.from_utf8_slice(req.path()) ?? "")
+    // エラーの形は、呼び出したプロトコルに合わせる。
+    let protocol: vamp.core.WireProtocol = if endpoint is .Infer { protocol, .. } { protocol } else { .OpenAiChat }
+    let refusal: Option<(u16, str)> = match endpoint {
+        .Health => .None
+        .Missing => .Some((404, "Unknown path."))
+        .WrongMethod => .Some((405, "This method is not allowed here."))
+        .Mcp => if has_admin_token(req, tokens) { .None } else { .Some((401, "A valid admin token is required.")) }
+        .Infer { gemini, .. } => if !has_client_token(req, tokens) { .Some((401, "A valid client token is required.")) }
+            else if gemini is .Some(g) && g.stream && !wants_sse(req) { .Some((400, "Streaming requires `alt=sse`.")) }
+            else { .None }
+        .Models => if has_client_token(req, tokens) { .None } else { .Some((401, "A valid client token is required.")) }
+    }
+    if refusal is .Some((status, message)) {
+        let _ = send_error_reply(mut socket, protocol, status, message, RouteHeaders {})
+        return
+    }
+    match endpoint {
+        .Infer { protocol: p, gemini } => execute(hub, mut socket, req, Inference { protocol: p, gemini: gemini.clone() }, config.timeouts)
+        .Models => { let _ = send_body(mut socket, 200, "application/json", models_body(hub), RouteHeaders {}) }
+        .Health => { let _ = send_body(mut socket, 200, "application/json", "{\"status\":\"ok\"}", RouteHeaders {}) }
+        .Mcp => McpEndpoint.serve(req, mut socket)
+        .Missing | .WrongMethod => {}
+    }
+}
+
+/// 各 SDK が使うヘッダのどれかに推論用トークンがあるか。クエリの `key` は、URL が記録に残りやすいので受け付けない。
+priv fn has_client_token(req: http.Request, tokens: vamp.store.AuthTokens) -> bool {
+    let found = false
+    if req.bearer() is .Some(t) && tokens.is_client(t) { found = true }
+    for name in ["x-api-key", "x-goog-api-key"] { if req.header(name) is .Some(t) && tokens.is_client(t) { found = true } }
+    found
+}
+
+priv fn has_admin_token(req: http.Request, tokens: vamp.store.AuthTokens) -> bool { req.bearer() is .Some(t) && tokens.is_admin(t) }
+
+priv fn wants_sse(req: http.Request) -> bool {
+    let query = std.text.from_utf8_slice(req.query()) ?? ""
+    for part in query.split("&") { if part == "alt=sse" { return true } }
+    false
+}
+
+/// 経路のあるモデルの一覧。OpenAI と Anthropic のどちらの SDK でも読める。
+priv fn models_body(hub: vamp.store.Hub) -> str {
+    let s = hub.snapshot()
+    let ids: Vec<str> = s.with { snap => [r.model.clone() for r in snap.table.build_routing_graph()] }
+    std.sync.Shared.release(move s)
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("object", "list")
+        w.field_array("data") { mut w =>
+            for id in ids {
+                let slash = id.find("/") ?? 0
+                w.object { mut w =>
+                    w.field_str("id", id)
+                    w.field_str("object", "model")
+                    w.field_str("type", "model")
+                    w.field_str("display_name", id)
+                    w.field_u64("created", 0)
+                    w.field_str("created_at", "1970-01-01T00:00:00Z")
+                    w.field_str("owned_by", id[..slash])
+                }
+            }
+        }
+        w.field_bool("has_more", false)
+        if ids.is_empty() {
+            w.field_null("first_id")
+            w.field_null("last_id")
+        } else {
+            w.field_str("first_id", ids[0])
+            w.field_str("last_id", ids[ids.len() - 1])
+        }
+    }
+    w.finish()
+}

@@ -88,6 +88,14 @@ pub linear enum AfterFailure {
     Finish
 }
 
+/// OAuth トークンの更新が必要なら、続けて使う予約を取り出す。`.None` なら予約は精算済み。
+pub fn AfterFailure.refresh_ticket(move a: AfterFailure) -> Option<Ticket> {
+    match move a {
+        .RefreshAuth(ticket) => .Some(move ticket)
+        .TryNext | .Finish => .None
+    }
+}
+
 /// 接続の状態の一覧用。
 @derive(Eq, Show)
 pub struct AccountView {

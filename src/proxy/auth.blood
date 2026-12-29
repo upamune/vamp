@@ -1,0 +1,83 @@
+/// 上流の認証。接続の種類ごとの違いを `AuthProvider` の後ろに隠す。
+///
+/// 既定の `AuthProvider.Stored` は、保存済みの API キーと OAuth トークンを復号して渡す。
+/// トークンの更新やサブスクリプションの CLI を使う認証は、別の layer として追加する。
+namespace vamp.proxy
+
+@derive(Copy, Eq, Show)
+pub enum AuthError {
+    /// 認証情報がない・復号できない・送信先が違う。この接続は再設定するまで使えない。
+    Unusable
+    /// 一時的に読めない。
+    Unavailable
+}
+
+/// 認証情報の送り方。
+@derive(Copy, Eq, Show)
+pub enum AuthScheme {
+    Bearer
+    /// プロトコルごとの API キーのヘッダ。
+    ApiKey
+}
+
+/// 1 回の送信に使う認証。`open_upstream` に渡すか `finish` で消す。
+pub linear struct Grant {
+    priv secret: Option<std.crypto.Secret<std.bytes.Bytes>>
+    pub scheme: AuthScheme
+    /// 認証に伴うヘッダ（アカウント ID など）。秘密値は入れない。
+    pub headers: Vec<vamp.core.HeaderField>
+    /// 上流のプロトコルを話す接続済みのソケット。あれば DNS と TLS を通さずにここへ送る。
+    priv channel: Option<std.os.Fd>
+}
+
+pub fn Grant.none() -> Grant { Grant { secret: .None, scheme: .Bearer, headers: [], channel: .None } }
+
+pub fn Grant.with_secret(move secret: std.crypto.Secret<std.bytes.Bytes>, scheme: AuthScheme, move headers: Vec<vamp.core.HeaderField>) -> Grant {
+    Grant { secret: .Some(move secret), scheme, headers, channel: .None }
+}
+
+/// 手元で動かす CLI など、すでにつながっている相手に送る。
+pub fn Grant.over(move channel: std.os.Fd, move headers: Vec<vamp.core.HeaderField>) -> Grant {
+    Grant { secret: .None, scheme: .Bearer, headers, channel: .Some(move channel) }
+}
+
+pub fn Grant.has_channel(g: Grant) -> bool { g.channel is .Some(_) }
+
+/// 秘密値を消し、残ったソケットを返す。
+pub fn Grant.finish(move g: Grant) -> Option<std.os.Fd> {
+    let Grant { secret, channel, .. } = move g
+    if move secret is .Some(s) { std.crypto.Secret.wipe(move s) }
+    move channel
+}
+
+pub service AuthProvider {
+    /// 送信のたびに呼ばれる。
+    fn grant(target: vamp.store.Target) -> Grant fails { AuthError };
+    /// 上流に 401 で断られた OAuth の接続について、トークンを更新する。更新できたら `true`。
+    fn refresh(target: vamp.store.Target) -> bool;
+}
+
+/// 保存済みの認証情報を使う。OAuth の更新はできない。
+pub layer AuthProvider.Stored(vault: view std.sync.Mutex<vamp.store.Vault>): AuthProvider needs { sql.Db } {
+    fn grant(target: vamp.store.Target) -> Grant fails { AuthError } { vault.with { mut v => stored_grant(v, target)? } }
+    fn refresh(_target: vamp.store.Target) -> bool { false }
+}
+
+pub fn stored_grant(vault: vamp.store.Vault, target: vamp.store.Target) -> Grant needs { sql.Db } fails { AuthError } {
+    let .Some(ref_id) = target.credential_ref else { return Grant.none() }
+    try {
+        if target.auth is .ApiKey {
+            Grant.with_secret(vamp.store.open_credential(vault, ref_id, target.base_url)?, .ApiKey, [])
+        } else {
+            let tokens = vamp.store.open_oauth_tokens(vault, ref_id, target.base_url)?
+            let copy = std.bytes.Bytes.new()
+            copy.push_bytes(tokens.access_token())
+            tokens.wipe()
+            Grant.with_secret(std.crypto.Secret.new(copy), .Bearer, [])
+        }
+    } catch {
+        vamp.store.RepoError.NotFound | vamp.store.RepoError.InvalidUrl => fail AuthError.Unusable
+        vamp.store.VaultError.Rejected => fail AuthError.Unusable
+        _ => fail AuthError.Unavailable
+    }
+}

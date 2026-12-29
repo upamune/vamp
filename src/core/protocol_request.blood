@@ -1,0 +1,1385 @@
+/// リクエストの変換。4 つの形式を共通の `Chat` に読み取り、送信先の形式で書き出す。
+///
+/// - 意味が変わる項目（会話の続きの参照、複数候補など）は `Unsupported` で断る。
+/// - 提供元が実行するツールは、渡さなければ使われないだけなので落とす。キャッシュ指定などのヒントも落とす。
+/// - 推論ブロックは発行元しか検証できないので、他社には送らない。
+namespace vamp.core
+
+@derive(Copy, Eq, Show)
+priv enum Speaker { User, Assistant }
+
+@derive(Eq, Show)
+priv enum Block {
+    Text { text: str }
+    /// 画像か PDF。`data` は base64。
+    Media { media_type: str, data: str }
+    ImageUrl { url: str }
+    /// `signature` は空なら発行元の署名がない。
+    Thinking { text: str, signature: str }
+    /// `arguments` は JSON のオブジェクト。
+    ToolCall { id: str, name: str, arguments: str }
+    ToolResult { id: str, name: str, content: str, is_error: bool }
+}
+
+@derive(Eq, Show)
+priv struct Turn { priv speaker: Speaker, priv blocks: Vec<Block> }
+
+priv struct ToolSpec {
+    priv name: str
+    priv description: str
+    priv schema: Option<std.json.Value>
+    priv strict: Option<bool>
+}
+
+@derive(Eq, Show)
+priv enum ToolChoice { Auto, Never, Required, Named { name: str } }
+
+/// 各社の段階の和集合。表せない送信先では近い段階に寄せる。
+@derive(Copy, Eq, Ord, Show)
+pub enum Effort { Off, Minimal, Low, Medium, High, ExtraHigh, Max }
+
+priv enum OutputFormat {
+    Text
+    JsonObject
+    Schema { name: str, schema: std.json.Value, strict: Option<bool> }
+}
+
+priv struct Chat {
+    priv system: Vec<str> = []
+    priv turns: Vec<Turn> = []
+    priv tools: Vec<ToolSpec> = []
+    priv choice: Option<ToolChoice> = .None
+    priv parallel: Option<bool> = .None
+    priv max_output: Option<u64> = .None
+    /// 数値の丸めを避けるため、JSON の表記のまま持つ。
+    priv temperature: Option<std.json.Value> = .None
+    priv top_p: Option<std.json.Value> = .None
+    priv stop: Vec<str> = []
+    priv effort: Option<Effort> = .None
+    priv format: OutputFormat = .Text
+}
+
+priv fn convert_request(client: WireProtocol, upstream: WireProtocol, body: [u8], info: RequestInfo, model: str) -> std.bytes.Bytes fails { std.json.Bad, ProtocolError } {
+    let v = std.json.Value.parse_bytes(body)?
+    let chat = match client {
+        .OpenAiChat => read_chat(v)?
+        .OpenAiResponses => read_responses(v)?
+        .AnthropicMessages => read_messages(v)?
+        .GoogleGenAi => read_gemini(v)?
+    }
+    if chat.turns.is_empty() { fail ProtocolError.Malformed("messages") }
+    chat.check_choice()?
+    let w = std.json.Writer.with_capacity(body.len() + 256)
+    match upstream {
+        .OpenAiChat => write_chat(mut w, chat, model, info.stream)
+        .OpenAiResponses => write_responses(mut w, chat, model, info.stream)?
+        .AnthropicMessages => write_messages(mut w, chat, model, info.stream)?
+        .GoogleGenAi => write_gemini(mut w, chat, model)?
+    }
+    w.finish_bytes()
+}
+
+// ---- 共通 ----
+
+/// 同じ話者が続けば 1 つのターンにまとめる。ツールの結果は、呼び出しの直後のターンに揃っている必要がある。
+priv fn Chat.add(mut c: Chat, speaker: Speaker, move block: Block) {
+    if block is .Text(text) && text.is_empty() { return }
+    let n = c.turns.len()
+    if n > 0 && c.turns[n - 1].speaker == speaker {
+        c.turns[n - 1].blocks.push(block)
+    } else {
+        c.turns.push(Turn { speaker, blocks: [block] })
+    }
+}
+
+priv fn Chat.add_system(mut c: Chat, text: view str) { if !text.is_empty() { c.system.push(text.to_owned()) } }
+
+/// 落としたツールの使用を強制されていたら、変換後の意味が変わる。
+priv fn Chat.check_choice(c: Chat) fails { ProtocolError } {
+    let ok = match c.choice {
+        .Some(.Required) => !c.tools.is_empty()
+        .Some(.Named(name)) => {
+            let found = false
+            for t in c.tools { if t.name == name { found = true } }
+            found
+        }
+        _ => true
+    }
+    if !ok { fail .Unsupported("tool_choice") }
+}
+
+/// 履歴から、呼び出し ID に対応するツール名を引く。
+priv fn Chat.tool_name(c: Chat, id: str) -> Option<view str> from { c } {
+    for t in c.turns {
+        for b in t.blocks { if b is .ToolCall { id: call, name, .. } && call == id { return .Some(name) } }
+    }
+    .None
+}
+
+/// 本文が文字列か、`text` を持つ部品の配列。
+priv fn plain_text(v: std.json.Value, field: str) -> str fails { ProtocolError } {
+    if v.as_str_view() is .Some(s) { return s.to_owned() }
+    if v.is_null() { return "" }
+    if !v.is_array() { fail .Malformed(field.clone()) }
+    let out = ""
+    for i in 0..v.len() {
+        let .Some(part) = v.at_view(i) else { continue }
+        if part.as_str_view() is .Some(s) { out.push(s) } else { out.push(str_of(part, "text")) }
+    }
+    out
+}
+
+/// 引数は JSON のオブジェクトでなければならない。空なら引数なし。
+priv fn object_text(s: view str, field: str) -> str fails { ProtocolError } {
+    if s.trim_view().is_empty() { return "{}" }
+    let v = std.json.Value.parse(s.to_owned()) ?? .Null
+    if !v.is_object() { fail .Malformed(field.clone()) }
+    v.encode()
+}
+
+/// `data:` URL なら中身を取り出し、それ以外は URL のまま渡す。
+priv fn media_block(url: view str, field: str) -> Block fails { ProtocolError } {
+    if !url.starts_with("data:") {
+        if !url.starts_with("https://") { fail .Unsupported(field.clone()) }
+        return .ImageUrl(url.to_owned())
+    }
+    let comma = url.find(",") ?? fail ProtocolError.Malformed(field.clone())
+    let head: view str = url[5..comma]
+    if !head.ends_with(";base64") { fail .Unsupported(field.clone()) }
+    inline_media(head[..head.len() - 7], url[comma + 1..], field)?
+}
+
+priv fn inline_media(media_type: view str, data: view str, field: str) -> Block fails { ProtocolError } {
+    if !media_type.starts_with("image/") && media_type != "application/pdf" { fail .Unsupported(field.clone()) }
+    .Media { media_type: media_type.to_owned(), data: data.to_owned() }
+}
+
+priv fn number_of(v: std.json.Value, key: str) -> Option<std.json.Value> fails { ProtocolError } {
+    let .Some(x) = present(v, key) else { return .None }
+    if !x.is_number() { fail .Malformed(key.clone()) }
+    .Some(x.to_owned())
+}
+
+priv fn stop_words(v: std.json.Value, key: str) -> Vec<str> fails { ProtocolError } {
+    let .Some(x) = present(v, key) else { return [] }
+    if x.as_str_view() is .Some(s) { return [s.to_owned()] }
+    let out: Vec<str> = []
+    for i in 0..x.len() {
+        let .Some(item) = x.at_view(i) else { continue }
+        let .Some(s) = item.as_str_view() else { fail ProtocolError.Malformed(key.clone()) }
+        out.push(s.to_owned())
+    }
+    out
+}
+
+priv fn refuse(v: std.json.Value, keys: [str]) fails { ProtocolError } {
+    for key in keys { if present(v, key).is_some() { fail .Unsupported(key.clone()) } }
+}
+
+pub fn parse_effort(s: str) -> Option<Effort> {
+    match s {
+        "none" => .Some(.Off)
+        "minimal" => .Some(.Minimal)
+        "low" => .Some(.Low)
+        "medium" => .Some(.Medium)
+        "high" => .Some(.High)
+        "xhigh" => .Some(.ExtraHigh)
+        "max" => .Some(.Max)
+        _ => .None
+    }
+}
+
+priv fn effort_at(v: std.json.Value, key: str) -> Option<Effort> fails { ProtocolError } {
+    let .Some(x) = present(v, key) else { return .None }
+    let e = parse_effort(x.as_str() ?? "")
+    if e is .None { fail .Malformed(key.clone()) }
+    e
+}
+
+/// 推論に使えるトークン数の指定を段階に直す。
+priv fn effort_of_budget(budget: u64) -> Effort {
+    if budget == 0 { .Off }
+    else if budget < 2_048 { .Minimal }
+    else if budget <= 4_096 { .Low }
+    else if budget <= 12_288 { .Medium }
+    else if budget <= 24_576 { .High }
+    else { .ExtraHigh }
+}
+
+/// モデルごとの上限に収まる範囲の値。
+priv fn budget_of_effort(e: Effort) -> u64 {
+    match e {
+        .Off => 0
+        .Minimal => 1_024
+        .Low => 2_048
+        .Medium => 8_192
+        .High => 16_384
+        .ExtraHigh | .Max => 24_576
+    }
+}
+
+// ---- 読み取り: OpenAI Chat Completions ----
+
+priv fn read_chat(v: std.json.Value) -> Chat fails { ProtocolError } {
+    refuse(v, ["functions", "function_call", "audio", "prediction"])?
+    if (count_of(v, "n") ?? 1) != 1 { fail .Unsupported("n") }
+    if is_true(v, "logprobs") { fail .Unsupported("logprobs") }
+    let c = Chat {}
+    let .Some(messages) = v.get_view("messages") else { fail ProtocolError.Malformed("messages") }
+    if !messages.is_array() { fail .Malformed("messages") }
+    for i in 0..messages.len() {
+        let .Some(m) = messages.at_view(i) else { continue }
+        let content = present(m, "content")
+        match str_of(m, "role").to_owned() {
+            "system" | "developer" => if content is .Some(x) { c.add_system(plain_text(x, "messages")?) }
+            "user" => if content is .Some(x) { read_chat_parts(mut c, .User, x)? }
+            "assistant" => {
+                if content is .Some(x) { read_chat_parts(mut c, .Assistant, x)? }
+                if present(m, "tool_calls") is .Some(calls) {
+                    for k in 0..calls.len() {
+                        let .Some(call) = calls.at_view(k) else { continue }
+                        let .Some(f) = present(call, "function") else { fail ProtocolError.Unsupported("tool_calls") }
+                        c.add(.Assistant, .ToolCall {
+                            id: str_of(call, "id").to_owned()
+                            name: str_of(f, "name").to_owned()
+                            arguments: object_text(str_of(f, "arguments"), "tool_calls")?
+                        })
+                    }
+                }
+            }
+            "tool" => {
+                let id = str_of(m, "tool_call_id").to_owned()
+                let name = if c.tool_name(id) is .Some(s) { s.to_owned() } else { "" }
+                let text = if content is .Some(x) { plain_text(x, "messages")? } else { "" }
+                c.add(.User, .ToolResult { id, name, content: text, is_error: false })
+            }
+            _ => fail ProtocolError.Malformed("role")
+        }
+    }
+    if present(v, "tools") is .Some(tools) {
+        for i in 0..tools.len() {
+            let .Some(t) = tools.at_view(i) else { continue }
+            if str_of(t, "type") != "function" { continue }
+            let .Some(f) = present(t, "function") else { fail ProtocolError.Malformed("tools") }
+            c.tools.push(read_tool(f, "parameters")?)
+        }
+    }
+    c.choice = read_openai_choice(v)?
+    c.parallel = if v.get_view("parallel_tool_calls") is .Some(x) { x.as_bool() } else { .None }
+    c.max_output = larger(count_of(v, "max_completion_tokens"), count_of(v, "max_tokens"))
+    c.temperature = number_of(v, "temperature")?
+    c.top_p = number_of(v, "top_p")?
+    c.stop = stop_words(v, "stop")?
+    c.effort = effort_at(v, "reasoning_effort")?
+    if present(v, "response_format") is .Some(f) {
+        c.format = read_format(f, if present(f, "json_schema") is .Some(s) { s } else { f })?
+    }
+    c
+}
+
+priv fn read_chat_parts(mut c: Chat, speaker: Speaker, content: std.json.Value) fails { ProtocolError } {
+    if content.as_str_view() is .Some(s) {
+        c.add(speaker, .Text(s.to_owned()))
+        return
+    }
+    if !content.is_array() { fail .Malformed("content") }
+    for i in 0..content.len() {
+        let .Some(p) = content.at_view(i) else { continue }
+        match str_of(p, "type").to_owned() {
+            "text" => c.add(speaker, .Text(str_of(p, "text").to_owned()))
+            "refusal" => c.add(speaker, .Text(str_of(p, "refusal").to_owned()))
+            "image_url" => {
+                let .Some(image) = present(p, "image_url") else { fail ProtocolError.Malformed("image_url") }
+                c.add(speaker, media_block(str_of(image, "url"), "image_url")?)
+            }
+            "file" => {
+                let .Some(file) = present(p, "file") else { fail ProtocolError.Malformed("file") }
+                if present(file, "file_data").is_none() { fail .Unsupported("file") }
+                c.add(speaker, media_block(str_of(file, "file_data"), "file")?)
+            }
+            _ => fail ProtocolError.Unsupported("content")
+        }
+    }
+}
+
+priv fn read_tool(f: std.json.Value, schema: str) -> ToolSpec fails { ProtocolError } {
+    let name = str_of(f, "name").to_owned()
+    if name.is_empty() { fail .Malformed("tools") }
+    ToolSpec {
+        name
+        description: str_of(f, "description").to_owned()
+        schema: if present(f, schema) is .Some(s) { .Some(s.to_owned()) } else { .None }
+        strict: if f.get_view("strict") is .Some(x) { x.as_bool() } else { .None }
+    }
+}
+
+priv fn read_openai_choice(v: std.json.Value) -> Option<ToolChoice> fails { ProtocolError } {
+    let .Some(x) = present(v, "tool_choice") else { return .None }
+    if x.as_str() is .Some(s) {
+        return match s {
+            "auto" => .Some(.Auto)
+            "none" => .Some(.Never)
+            "required" => .Some(.Required)
+            _ => fail ProtocolError.Malformed("tool_choice")
+        }
+    }
+    if str_of(x, "type") != "function" { fail .Unsupported("tool_choice") }
+    // Chat は `function` の中、Responses は直下に名前を置く。
+    let name = if present(x, "function") is .Some(f) { str_of(f, "name").to_owned() } else { str_of(x, "name").to_owned() }
+    .Some(.Named(name))
+}
+
+priv fn read_format(kind: std.json.Value, spec: std.json.Value) -> OutputFormat fails { ProtocolError } {
+    match str_of(kind, "type").to_owned() {
+        "text" | "" => .Text
+        "json_object" => .JsonObject
+        "json_schema" => {
+            let .Some(schema) = present(spec, "schema") else { fail ProtocolError.Malformed("response_format") }
+            let name = str_of(spec, "name").to_owned()
+            .Schema {
+                name: if name.is_empty() { "output" } else { name }
+                schema: schema.to_owned()
+                strict: if spec.get_view("strict") is .Some(x) { x.as_bool() } else { .None }
+            }
+        }
+        _ => fail ProtocolError.Unsupported("response_format")
+    }
+}
+
+// ---- 読み取り: OpenAI Responses ----
+
+priv fn read_responses(v: std.json.Value) -> Chat fails { ProtocolError } {
+    refuse(v, ["previous_response_id", "conversation", "prompt"])?
+    if is_true(v, "background") { fail .Unsupported("background") }
+    let c = Chat {}
+    c.add_system(str_of(v, "instructions"))
+    let .Some(input) = present(v, "input") else { fail ProtocolError.Malformed("input") }
+    if input.as_str_view() is .Some(s) { c.add(.User, .Text(s.to_owned())) } else {
+        if !input.is_array() { fail .Malformed("input") }
+        for i in 0..input.len() { if input.at_view(i) is .Some(item) { read_responses_item(mut c, item)? } }
+    }
+    if present(v, "tools") is .Some(tools) {
+        for i in 0..tools.len() {
+            if tools.at_view(i) is .Some(t) && str_of(t, "type") == "function" { c.tools.push(read_tool(t, "parameters")?) }
+        }
+    }
+    c.choice = read_openai_choice(v)?
+    c.parallel = if v.get_view("parallel_tool_calls") is .Some(x) { x.as_bool() } else { .None }
+    c.max_output = count_of(v, "max_output_tokens")
+    c.temperature = number_of(v, "temperature")?
+    c.top_p = number_of(v, "top_p")?
+    if present(v, "reasoning") is .Some(r) { c.effort = effort_at(r, "effort")? }
+    if present(v, "text") is .Some(t) && present(t, "format") is .Some(f) { c.format = read_format(f, f)? }
+    c
+}
+
+priv fn read_responses_item(mut c: Chat, item: std.json.Value) fails { ProtocolError } {
+    let kind = str_of(item, "type").to_owned()
+    match kind {
+        "message" | "" => {
+            let role = str_of(item, "role").to_owned()
+            let .Some(content) = present(item, "content") else { fail ProtocolError.Malformed("input") }
+            if role == "system" || role == "developer" {
+                c.add_system(plain_text(content, "input")?)
+                return
+            }
+            if role != "user" && role != "assistant" { fail .Malformed("role") }
+            let speaker: Speaker = if role == "user" { .User } else { .Assistant }
+            read_responses_parts(mut c, speaker, content)?
+        }
+        "function_call" => c.add(.Assistant, .ToolCall {
+            id: str_of(item, "call_id").to_owned()
+            name: str_of(item, "name").to_owned()
+            arguments: object_text(str_of(item, "arguments"), "arguments")?
+        })
+        // 自由形式のツールは、同じ文字列を引数 1 つの呼び出しとして履歴に残す。
+        "custom_tool_call" => {
+            let args = std.json.object()
+            args.push("input", .Str(str_of(item, "input").to_owned()))
+            c.add(.Assistant, .ToolCall {
+                id: str_of(item, "call_id").to_owned(), name: str_of(item, "name").to_owned(), arguments: args.finish().encode()
+            })
+        }
+        "function_call_output" | "custom_tool_call_output" => {
+            let id = str_of(item, "call_id").to_owned()
+            let name = if c.tool_name(id) is .Some(s) { s.to_owned() } else { "" }
+            let text = if present(item, "output") is .Some(x) { plain_text(x, "output")? } else { "" }
+            c.add(.User, .ToolResult { id, name, content: text, is_error: false })
+        }
+        "reasoning" | "web_search_call" | "file_search_call" | "code_interpreter_call" | "image_generation_call" => {}
+        _ => fail ProtocolError.Unsupported("input")
+    }
+}
+
+priv fn read_responses_parts(mut c: Chat, speaker: Speaker, content: std.json.Value) fails { ProtocolError } {
+    if content.as_str_view() is .Some(s) {
+        c.add(speaker, .Text(s.to_owned()))
+        return
+    }
+    if !content.is_array() { fail .Malformed("content") }
+    for i in 0..content.len() {
+        let .Some(p) = content.at_view(i) else { continue }
+        match str_of(p, "type").to_owned() {
+            "input_text" | "output_text" | "text" => c.add(speaker, .Text(str_of(p, "text").to_owned()))
+            "refusal" => c.add(speaker, .Text(str_of(p, "refusal").to_owned()))
+            "input_image" => {
+                if present(p, "image_url").is_none() { fail .Unsupported("input_image") }
+                c.add(speaker, media_block(str_of(p, "image_url"), "input_image")?)
+            }
+            "input_file" => {
+                if present(p, "file_data").is_none() { fail .Unsupported("input_file") }
+                c.add(speaker, media_block(str_of(p, "file_data"), "input_file")?)
+            }
+            _ => fail ProtocolError.Unsupported("content")
+        }
+    }
+}
+
+// ---- 読み取り: Anthropic Messages ----
+
+priv fn read_messages(v: std.json.Value) -> Chat fails { ProtocolError } {
+    refuse(v, ["container", "mcp_servers", "thread"])?
+    let c = Chat {}
+    if present(v, "system") is .Some(s) { read_system(mut c, s)? }
+    let .Some(messages) = v.get_view("messages") else { fail ProtocolError.Malformed("messages") }
+    if !messages.is_array() { fail .Malformed("messages") }
+    for i in 0..messages.len() {
+        let .Some(m) = messages.at_view(i) else { continue }
+        let .Some(content) = present(m, "content") else { fail ProtocolError.Malformed("content") }
+        match str_of(m, "role").to_owned() {
+            "system" => read_system(mut c, content)?
+            "user" => read_messages_blocks(mut c, .User, content)?
+            "assistant" => read_messages_blocks(mut c, .Assistant, content)?
+            _ => fail ProtocolError.Malformed("role")
+        }
+    }
+    if present(v, "tools") is .Some(tools) {
+        for i in 0..tools.len() {
+            let .Some(t) = tools.at_view(i) else { continue }
+            let kind = str_of(t, "type")
+            if kind.is_empty() || kind == "custom" { c.tools.push(read_tool(t, "input_schema")?) }
+        }
+    }
+    if present(v, "tool_choice") is .Some(x) {
+        c.choice = match str_of(x, "type").to_owned() {
+            "auto" => .Some(.Auto)
+            "any" => .Some(.Required)
+            "none" => .Some(.Never)
+            "tool" => .Some(.Named(str_of(x, "name").to_owned()))
+            _ => fail ProtocolError.Malformed("tool_choice")
+        }
+        if is_true(x, "disable_parallel_tool_use") { c.parallel = .Some(false) }
+    }
+    c.max_output = count_of(v, "max_tokens")
+    c.temperature = number_of(v, "temperature")?
+    c.top_p = number_of(v, "top_p")?
+    c.stop = stop_words(v, "stop_sequences")?
+    if present(v, "thinking") is .Some(t) && str_of(t, "type") == "enabled" {
+        c.effort = .Some(effort_of_budget(count_of(t, "budget_tokens") ?? 0))
+    }
+    if present(v, "output_config") is .Some(o) {
+        if effort_at(o, "effort")? is .Some(e) { c.effort = .Some(e) }
+        if present(o, "format") is .Some(f) { c.format = read_format(f, f)? }
+    }
+    c
+}
+
+/// ブロックごとに分ける。キャッシュ指定のために区切られていることが多い。
+priv fn read_system(mut c: Chat, v: std.json.Value) fails { ProtocolError } {
+    if v.as_str_view() is .Some(s) {
+        c.add_system(s)
+        return
+    }
+    if !v.is_array() { fail .Malformed("system") }
+    for i in 0..v.len() { if v.at_view(i) is .Some(b) { c.add_system(str_of(b, "text")) } }
+}
+
+priv fn read_messages_blocks(mut c: Chat, speaker: Speaker, content: std.json.Value) fails { ProtocolError } {
+    if content.as_str_view() is .Some(s) {
+        c.add(speaker, .Text(s.to_owned()))
+        return
+    }
+    if !content.is_array() { fail .Malformed("content") }
+    for i in 0..content.len() {
+        let .Some(b) = content.at_view(i) else { continue }
+        match str_of(b, "type").to_owned() {
+            "text" => c.add(speaker, .Text(str_of(b, "text").to_owned()))
+            "image" | "document" => c.add(speaker, read_messages_media(b)?)
+            "tool_use" => {
+                let input = if present(b, "input") is .Some(x) { x.to_owned() } else { std.json.object().finish() }
+                if !input.is_object() { fail .Malformed("input") }
+                c.add(speaker, .ToolCall { id: str_of(b, "id").to_owned(), name: str_of(b, "name").to_owned(), arguments: input.encode() })
+            }
+            "tool_result" => read_tool_result(mut c, b)?
+            "thinking" | "redacted_thinking" | "server_tool_use" | "web_search_tool_result" | "web_fetch_tool_result" => {}
+            _ => fail ProtocolError.Unsupported("content")
+        }
+    }
+}
+
+priv fn read_messages_media(b: std.json.Value) -> Block fails { ProtocolError } {
+    let .Some(source) = present(b, "source") else { fail ProtocolError.Malformed("source") }
+    match str_of(source, "type").to_owned() {
+        "base64" => inline_media(str_of(source, "media_type"), str_of(source, "data"), "source")?
+        "url" => {
+            if str_of(b, "type") != "image" { fail .Unsupported("source") }
+            media_block(str_of(source, "url"), "source")?
+        }
+        "text" => .Text(str_of(source, "data").to_owned())
+        _ => fail ProtocolError.Unsupported("source")
+    }
+}
+
+/// 結果の中の画像を置けない形式が多いので、結果の直後に並べる。
+priv fn read_tool_result(mut c: Chat, b: std.json.Value) fails { ProtocolError } {
+    let id = str_of(b, "tool_use_id").to_owned()
+    let name = if c.tool_name(id) is .Some(s) { s.to_owned() } else { "" }
+    let text = ""
+    let media: Vec<Block> = []
+    if present(b, "content") is .Some(content) {
+        if content.as_str_view() is .Some(s) { text.push(s) } else {
+            for i in 0..content.len() {
+                let .Some(p) = content.at_view(i) else { continue }
+                match str_of(p, "type").to_owned() {
+                    "text" => text.push(str_of(p, "text"))
+                    "image" | "document" => media.push(read_messages_media(p)?)
+                    _ => fail ProtocolError.Unsupported("tool_result")
+                }
+            }
+        }
+    }
+    c.add(.User, .ToolResult { id, name, content: text, is_error: is_true(b, "is_error") })
+    for m in move media { c.add(.User, m) }
+}
+
+// ---- 読み取り: Google Gen AI ----
+
+/// proto3 の JSON は camelCase と snake_case の両方を受け付ける。
+priv fn either(v: std.json.Value, camel: str, snake: str) -> Option<view std.json.Value> from { v } {
+    if present(v, camel) is .Some(x) { .Some(x) } else { present(v, snake) }
+}
+
+priv fn read_gemini(v: std.json.Value) -> Chat fails { ProtocolError } {
+    refuse(v, ["cachedContent", "cached_content"])?
+    let c = Chat {}
+    if either(v, "systemInstruction", "system_instruction") is .Some(s) && present(s, "parts") is .Some(parts) {
+        for i in 0..parts.len() { if parts.at_view(i) is .Some(p) { c.add_system(str_of(p, "text")) } }
+    }
+    let .Some(contents) = v.get_view("contents") else { fail ProtocolError.Malformed("contents") }
+    if !contents.is_array() { fail .Malformed("contents") }
+    // Gemini の呼び出しには ID がないことがある。順に番号を振り、結果は同じ名前の古い呼び出しから対応させる。
+    let waiting: Vec<(str, str)> = []
+    let serial: u64 = 0
+    for i in 0..contents.len() {
+        let .Some(turn) = contents.at_view(i) else { continue }
+        let speaker: Speaker = if str_of(turn, "role") == "model" { .Assistant } else { .User }
+        let .Some(parts) = present(turn, "parts") else { continue }
+        for k in 0..parts.len() {
+            let .Some(p) = parts.at_view(k) else { continue }
+            if is_true(p, "thought") { continue }
+            if present(p, "text").is_some() { c.add(speaker, .Text(str_of(p, "text").to_owned())) }
+            else if either(p, "inlineData", "inline_data") is .Some(d) {
+                let kind = if present(d, "mimeType").is_some() { "mimeType" } else { "mime_type" }
+                c.add(speaker, inline_media(str_of(d, kind), str_of(d, "data"), "inlineData")?)
+            }
+            else if either(p, "functionCall", "function_call") is .Some(f) {
+                serial += 1
+                let name = str_of(f, "name").to_owned()
+                let given = str_of(f, "id").to_owned()
+                let id = if given.is_empty() { "call_$serial" } else { given }
+                let args = if present(f, "args") is .Some(a) { a.encode() } else { "{}" }
+                waiting.push((name.clone(), id.clone()))
+                c.add(.Assistant, .ToolCall { id, name, arguments: object_text(args, "args")? })
+            }
+            else if either(p, "functionResponse", "function_response") is .Some(r) {
+                let name = str_of(r, "name").to_owned()
+                let id = str_of(r, "id").to_owned()
+                let at = waiting.find_index({ w => if id.is_empty() { w.0 == name } else { w.1 == id } })
+                if at is .Some(n) {
+                    let (_, call) = waiting.remove(n) ?? fail ProtocolError.Malformed("functionResponse")
+                    id = call
+                }
+                if id.is_empty() { fail .Malformed("functionResponse") }
+                let text = if present(r, "response") is .Some(x) { x.encode() } else { "" }
+                c.add(.User, .ToolResult { id, name, content: text, is_error: false })
+            }
+            else if present(p, "executableCode").is_some() || present(p, "codeExecutionResult").is_some() {}
+            else { fail ProtocolError.Unsupported("parts") }
+        }
+    }
+    if present(v, "tools") is .Some(tools) {
+        for i in 0..tools.len() {
+            let .Some(t) = tools.at_view(i) else { continue }
+            let .Some(list) = either(t, "functionDeclarations", "function_declarations") else { continue }
+            for k in 0..list.len() { if list.at_view(k) is .Some(f) { c.tools.push(read_gemini_tool(f)?) } }
+        }
+    }
+    if either(v, "toolConfig", "tool_config") is .Some(t) && either(t, "functionCallingConfig", "function_calling_config") is .Some(f) {
+        c.choice = read_gemini_choice(f)
+    }
+    if either(v, "generationConfig", "generation_config") is .Some(g) { read_generation(mut c, g)? }
+    c
+}
+
+priv fn read_gemini_tool(f: std.json.Value) -> ToolSpec fails { ProtocolError } {
+    let t = read_tool(f, "parametersJsonSchema")?
+    if t.schema is .None && present(f, "parameters") is .Some(s) { t.schema = .Some(json_schema(s, 0)) }
+    t
+}
+
+/// Gemini の型名は大文字。JSON Schema の小文字に直す。
+priv fn json_schema(v: std.json.Value, depth: u64) -> std.json.Value {
+    if depth >= std.json.MAX_DEPTH { return .Null }
+    match v {
+        .Object { keys, values } => {
+            let out = std.json.object()
+            for i in 0..std.buf.len(keys) {
+                let key = std.buf.get(keys, i)
+                let value = std.buf.get(values, i)
+                if key == "type" && value.as_str() is .Some(s) { out.push(key, .Str(s.ascii_lower_str())) }
+                else { out.push(key, json_schema(value, depth + 1)) }
+            }
+            out.finish()
+        }
+        .List(items) => {
+            let out: buf<std.json.Value> = std.buf.new()
+            for i in 0..std.buf.len(items) { std.buf.push(mut out, json_schema(std.buf.get(items, i), depth + 1)) }
+            .List(out)
+        }
+        _ => v.clone()
+    }
+}
+
+priv fn read_gemini_choice(f: std.json.Value) -> Option<ToolChoice> {
+    match str_of(f, "mode").to_owned() {
+        "NONE" => .Some(.Never)
+        "ANY" => {
+            let allowed = either(f, "allowedFunctionNames", "allowed_function_names")
+            if allowed is .Some(names) && names.len() == 1 && names.at_view(0) is .Some(n) { .Some(.Named(n.as_str() ?? "")) } else { .Some(.Required) }
+        }
+        "AUTO" => .Some(.Auto)
+        _ => .None
+    }
+}
+
+priv fn read_generation(mut c: Chat, g: std.json.Value) fails { ProtocolError } {
+    if (larger(count_of(g, "candidateCount"), count_of(g, "candidate_count")) ?? 1) != 1 { fail .Unsupported("candidateCount") }
+    c.max_output = larger(count_of(g, "maxOutputTokens"), count_of(g, "max_output_tokens"))
+    c.temperature = number_of(g, "temperature")?
+    c.top_p = number_of(g, if present(g, "topP").is_some() { "topP" } else { "top_p" })?
+    c.stop = stop_words(g, if present(g, "stopSequences").is_some() { "stopSequences" } else { "stop_sequences" })?
+    if either(g, "thinkingConfig", "thinking_config") is .Some(t) {
+        if either(t, "thinkingLevel", "thinking_level") is .Some(level) {
+            c.effort = parse_effort((level.as_str() ?? "").ascii_lower_str())
+        } else if larger(count_of(t, "thinkingBudget"), count_of(t, "thinking_budget")) is .Some(n) {
+            c.effort = .Some(effort_of_budget(n))
+        }
+    }
+    let mime = if either(g, "responseMimeType", "response_mime_type") is .Some(x) { x.as_str() ?? "" } else { "" }
+    if mime != "application/json" { return }
+    c.format = .JsonObject
+    if present(g, "responseJsonSchema") is .Some(s) { c.format = .Schema { name: "output", schema: s.to_owned(), strict: .None } }
+    else if either(g, "responseSchema", "response_schema") is .Some(s) {
+        c.format = .Schema { name: "output", schema: json_schema(s, 0), strict: .None }
+    }
+}
+
+// ---- 書き出し: OpenAI Chat Completions ----
+
+priv fn write_chat(mut w: std.json.Writer, c: Chat, model: str, stream: bool) {
+    w.begin_object()
+    w.field_str("model", model)
+    w.key("messages")
+    w.begin_array()
+    if !c.system.is_empty() {
+        w.begin_object()
+        w.field_str("role", "system")
+        w.field_str("content", std.text.join(c.system, "\n\n"))
+        w.end_object()
+    }
+    for t in c.turns {
+        if t.speaker is .Assistant { write_chat_assistant(mut w, t.blocks) } else { write_chat_user(mut w, t.blocks) }
+    }
+    w.end_array()
+    if !c.tools.is_empty() {
+        w.key("tools")
+        w.begin_array()
+        for t in c.tools {
+            w.begin_object()
+            w.field_str("type", "function")
+            w.key("function")
+            w.begin_object()
+            write_function(mut w, t, "parameters")
+            if t.strict is .Some(b) { w.field_bool("strict", b) }
+            w.end_object()
+            w.end_object()
+        }
+        w.end_array()
+        write_openai_choice(mut w, c.choice, true)
+        if c.parallel is .Some(b) { w.field_bool("parallel_tool_calls", b) }
+    }
+    if c.max_output is .Some(n) { w.field_u64(if is_openai_model(model) { "max_completion_tokens" } else { "max_tokens" }, n) }
+    if c.temperature is .Some(x) { w.field("temperature", x) }
+    if c.top_p is .Some(x) { w.field("top_p", x) }
+    write_strings(mut w, "stop", c.stop)
+    if c.effort is .Some(e) { w.field_str("reasoning_effort", openai_effort(e)) }
+    match c.format {
+        .Text => {}
+        .JsonObject => {
+            w.key("response_format")
+            w.begin_object()
+            w.field_str("type", "json_object")
+            w.end_object()
+        }
+        .Schema { name, schema, strict } => {
+            w.key("response_format")
+            w.begin_object()
+            w.field_str("type", "json_schema")
+            w.key("json_schema")
+            w.begin_object()
+            w.field_str("name", name)
+            w.field("schema", schema)
+            if strict is .Some(b) { w.field_bool("strict", b) }
+            w.end_object()
+            w.end_object()
+        }
+    }
+    if stream {
+        w.field_bool("stream", true)
+        // 精算に使うので、使用量を必ず送らせる。
+        w.key("stream_options")
+        w.begin_object()
+        w.field_bool("include_usage", true)
+        w.end_object()
+    }
+    w.end_object()
+}
+
+/// OpenAI の推論モデルは `max_tokens` を断り、互換サーバーの多くは `max_completion_tokens` を知らない。
+priv fn is_openai_model(model: str) -> bool {
+    let name = base_name(model)
+    for p in ["gpt-", "chatgpt-", "o1", "o3", "o4", "codex-"] { if name.starts_with(p) { return true } }
+    false
+}
+
+/// `provider/model` のモデル部分。
+priv fn base_name(model: str) -> view str from { model } {
+    if (try model.rfind("/")) is .Ok(at) { model[at + 1..] } else { model }
+}
+
+priv fn write_chat_assistant(mut w: std.json.Writer, blocks: [Block]) {
+    let text = ""
+    let calls: u64 = 0
+    for b in blocks {
+        if b is .Text(s) { text.push(s) }
+        if b is .ToolCall { .. } { calls += 1 }
+    }
+    if text.is_empty() && calls == 0 { return }
+    w.begin_object()
+    w.field_str("role", "assistant")
+    if text.is_empty() { w.field_null("content") } else { w.field_str("content", text) }
+    if calls > 0 {
+        w.key("tool_calls")
+        w.begin_array()
+        for b in blocks {
+            let .ToolCall { id, name, arguments } = b else { continue }
+            w.begin_object()
+            w.field_str("id", id)
+            w.field_str("type", "function")
+            w.key("function")
+            w.begin_object()
+            w.field_str("name", name)
+            w.field_str("arguments", arguments)
+            w.end_object()
+            w.end_object()
+        }
+        w.end_array()
+    }
+    w.end_object()
+}
+
+/// ツールの結果は独立したメッセージになり、呼び出しの直後に続く必要がある。
+priv fn write_chat_user(mut w: std.json.Writer, blocks: [Block]) {
+    let rest: u64 = 0
+    for b in blocks {
+        let .ToolResult { id, content, is_error, .. } = b else {
+            rest += 1
+            continue
+        }
+        w.begin_object()
+        w.field_str("role", "tool")
+        w.field_str("tool_call_id", id)
+        w.field_str("content", result_text(content, is_error))
+        w.end_object()
+    }
+    if rest == 0 { return }
+    w.begin_object()
+    w.field_str("role", "user")
+    w.key("content")
+    w.begin_array()
+    for b in blocks {
+        match b {
+            .Text(text) => {
+                w.begin_object()
+                w.field_str("type", "text")
+                w.field_str("text", text)
+                w.end_object()
+            }
+            .Media { media_type, data } => {
+                w.begin_object()
+                if media_type == "application/pdf" {
+                    w.field_str("type", "file")
+                    w.key("file")
+                    w.begin_object()
+                    w.field_str("filename", "document.pdf")
+                    w.field_str("file_data", "data:$media_type;base64,$data")
+                } else {
+                    w.field_str("type", "image_url")
+                    w.key("image_url")
+                    w.begin_object()
+                    w.field_str("url", "data:$media_type;base64,$data")
+                }
+                w.end_object()
+                w.end_object()
+            }
+            .ImageUrl(url) => {
+                w.begin_object()
+                w.field_str("type", "image_url")
+                w.key("image_url")
+                w.begin_object()
+                w.field_str("url", url)
+                w.end_object()
+                w.end_object()
+            }
+            .Thinking { .. } | .ToolCall { .. } | .ToolResult { .. } => {}
+        }
+    }
+    w.end_array()
+    w.end_object()
+}
+
+/// 失敗を表す項目がない形式では、本文で伝える。
+priv fn result_text(content: str, is_error: bool) -> str { if is_error { "Error: $content" } else { content.clone() } }
+
+priv fn write_function(mut w: std.json.Writer, t: ToolSpec, schema: str) {
+    w.field_str("name", t.name)
+    if !t.description.is_empty() { w.field_str("description", t.description) }
+    w.key(schema)
+    if t.schema is .Some(s) { w.value(s) } else {
+        w.begin_object()
+        w.field_str("type", "object")
+        w.key("properties")
+        w.begin_object()
+        w.end_object()
+        w.end_object()
+    }
+}
+
+/// `nested` は Chat の形。
+priv fn write_openai_choice(mut w: std.json.Writer, choice: Option<ToolChoice>, nested: bool) {
+    match choice {
+        .None => {}
+        .Some(.Auto) => w.field_str("tool_choice", "auto")
+        .Some(.Never) => w.field_str("tool_choice", "none")
+        .Some(.Required) => w.field_str("tool_choice", "required")
+        .Some(.Named(name)) => {
+            w.key("tool_choice")
+            w.begin_object()
+            w.field_str("type", "function")
+            if nested {
+                w.key("function")
+                w.begin_object()
+                w.field_str("name", name)
+                w.end_object()
+            } else { w.field_str("name", name) }
+            w.end_object()
+        }
+    }
+}
+
+priv fn write_strings(mut w: std.json.Writer, key: str, items: [str]) {
+    if items.len() == 0 { return }
+    w.key(key)
+    w.begin_array()
+    for s in items { w.str(s) }
+    w.end_array()
+}
+
+priv fn openai_effort(e: Effort) -> str {
+    match e {
+        .Off => "none"
+        .Minimal => "minimal"
+        .Low => "low"
+        .Medium => "medium"
+        .High => "high"
+        .ExtraHigh | .Max => "xhigh"
+    }
+}
+
+// ---- 書き出し: OpenAI Responses ----
+
+priv fn write_responses(mut w: std.json.Writer, c: Chat, model: str, stream: bool) fails { ProtocolError } {
+    // Responses には停止語がない。黙って落とすと出力が変わる。
+    if !c.stop.is_empty() { fail .Unsupported("stop") }
+    w.begin_object()
+    w.field_str("model", model)
+    // 会話を提供元に保存させない。
+    w.field_bool("store", false)
+    if !c.system.is_empty() { w.field_str("instructions", std.text.join(c.system, "\n\n")) }
+    w.key("input")
+    w.begin_array()
+    for t in c.turns { write_responses_turn(mut w, t) }
+    w.end_array()
+    if !c.tools.is_empty() {
+        w.key("tools")
+        w.begin_array()
+        for t in c.tools {
+            w.begin_object()
+            w.field_str("type", "function")
+            write_function(mut w, t, "parameters")
+            // 省略すると厳格な検査になり、ほかの形式で書いたスキーマの多くが断られる。
+            w.field_bool("strict", t.strict ?? false)
+            w.end_object()
+        }
+        w.end_array()
+        write_openai_choice(mut w, c.choice, false)
+        if c.parallel is .Some(b) { w.field_bool("parallel_tool_calls", b) }
+    }
+    if c.max_output is .Some(n) { w.field_u64("max_output_tokens", n) }
+    if c.temperature is .Some(x) { w.field("temperature", x) }
+    if c.top_p is .Some(x) { w.field("top_p", x) }
+    if c.effort is .Some(e) {
+        w.key("reasoning")
+        w.begin_object()
+        w.field_str("effort", openai_effort(e))
+        w.end_object()
+    }
+    if !(c.format is .Text) {
+        w.key("text")
+        w.begin_object()
+        w.key("format")
+        w.begin_object()
+        if c.format is .Schema { name, schema, strict } {
+            w.field_str("type", "json_schema")
+            w.field_str("name", name)
+            w.field("schema", schema)
+            w.field_bool("strict", strict ?? false)
+        } else { w.field_str("type", "json_object") }
+        w.end_object()
+        w.end_object()
+    }
+    if stream { w.field_bool("stream", true) }
+    w.end_object()
+}
+
+priv fn write_responses_turn(mut w: std.json.Writer, t: Turn) {
+    let is_user = t.speaker is .User
+    let open = false
+    for b in t.blocks {
+        if b is .Thinking { .. } { continue }
+        let is_content = !(b is .ToolCall { .. } | .ToolResult { .. })
+        if is_content && !open {
+            w.begin_object()
+            w.field_str("type", "message")
+            w.field_str("role", if is_user { "user" } else { "assistant" })
+            w.key("content")
+            w.begin_array()
+            open = true
+        } else if !is_content && open {
+            w.end_array()
+            w.end_object()
+            open = false
+        }
+        match b {
+            .Text(text) => {
+                w.begin_object()
+                w.field_str("type", if is_user { "input_text" } else { "output_text" })
+                w.field_str("text", text)
+                w.end_object()
+            }
+            .Media { media_type, data } => {
+                w.begin_object()
+                if media_type == "application/pdf" {
+                    w.field_str("type", "input_file")
+                    w.field_str("filename", "document.pdf")
+                    w.field_str("file_data", "data:$media_type;base64,$data")
+                } else {
+                    w.field_str("type", "input_image")
+                    w.field_str("image_url", "data:$media_type;base64,$data")
+                }
+                w.end_object()
+            }
+            .ImageUrl(url) => {
+                w.begin_object()
+                w.field_str("type", "input_image")
+                w.field_str("image_url", url)
+                w.end_object()
+            }
+            .ToolCall { id, name, arguments } => {
+                w.begin_object()
+                w.field_str("type", "function_call")
+                w.field_str("call_id", id)
+                w.field_str("name", name)
+                w.field_str("arguments", arguments)
+                w.end_object()
+            }
+            .ToolResult { id, content, is_error, .. } => {
+                w.begin_object()
+                w.field_str("type", "function_call_output")
+                w.field_str("call_id", id)
+                w.field_str("output", result_text(content, is_error))
+                w.end_object()
+            }
+            .Thinking { .. } => {}
+        }
+    }
+    if open {
+        w.end_array()
+        w.end_object()
+    }
+}
+
+// ---- 書き出し: Anthropic Messages ----
+
+/// Claude の世代で変わる指定。
+@derive(Copy, Eq, Show)
+priv struct ClaudeRules {
+    /// `effort` と適応的な推論を使う。そうでなければトークン数で指定する。
+    priv adaptive: bool
+    priv extra_high: bool
+    /// `temperature` と `top_p` を受け付ける。
+    priv sampling: bool
+}
+
+/// 4.6 で適応的な推論に変わり、4.7 でサンプリングの指定が断られるようになった。Claude でない互換モデルは古い形で送る。
+priv fn claude_rules(model: str) -> ClaudeRules {
+    let version = claude_version(base_name(model).to_owned())
+    ClaudeRules { adaptive: version >= 406, extra_high: version >= 407, sampling: version < 407 }
+}
+
+/// `claude-opus-4-6` は 406。日付は版と見なさない。Claude でなければ 0。
+priv fn claude_version(name: str) -> u64 {
+    if !name.starts_with("claude-") { return 0 }
+    let major: Option<u64> = .None
+    for part in name.replace(".", "-").split("-") {
+        if part.len() > 2 || part.is_empty() { continue }
+        let n = part.parse_u64() ?? continue
+        if major is .Some(m) { return m * 100 + n }
+        major = .Some(n)
+    }
+    if major is .Some(m) { m * 100 } else { 0 }
+}
+
+priv fn write_messages(mut w: std.json.Writer, c: Chat, model: str, stream: bool) fails { ProtocolError } {
+    // 構造化出力はスキーマが必須で、スキーマのない JSON モードに当たるものがない。
+    if c.format is .JsonObject { fail .Unsupported("response_format") }
+    let rules = claude_rules(model)
+    let max = std.num.max(c.max_output ?? DEFAULT_MAX_OUTPUT_TOKENS, 1)
+    w.begin_object()
+    w.field_str("model", model)
+    w.field_u64("max_tokens", max)
+    if !c.system.is_empty() {
+        w.key("system")
+        w.begin_array()
+        for s in c.system {
+            w.begin_object()
+            w.field_str("type", "text")
+            w.field_str("text", s)
+            w.end_object()
+        }
+        w.end_array()
+    }
+    w.key("messages")
+    w.begin_array()
+    for t in c.turns { write_messages_turn(mut w, t) }
+    w.end_array()
+    if !c.tools.is_empty() {
+        w.key("tools")
+        w.begin_array()
+        for t in c.tools {
+            w.begin_object()
+            write_function(mut w, t, "input_schema")
+            if t.strict == .Some(true) { w.field_bool("strict", true) }
+            w.end_object()
+        }
+        w.end_array()
+        if c.choice.is_some() || c.parallel == .Some(false) {
+            w.key("tool_choice")
+            w.begin_object()
+            match c.choice {
+                .None | .Some(.Auto) => w.field_str("type", "auto")
+                .Some(.Never) => w.field_str("type", "none")
+                .Some(.Required) => w.field_str("type", "any")
+                .Some(.Named(name)) => {
+                    w.field_str("type", "tool")
+                    w.field_str("name", name)
+                }
+            }
+            if c.parallel == .Some(false) && !(c.choice is .Some(.Never)) { w.field_bool("disable_parallel_tool_use", true) }
+            w.end_object()
+        }
+    }
+    let thinks = write_claude_effort(mut w, c, rules, max)
+    // 推論と併用できず、`temperature` と `top_p` も同時には指定できない世代がある。
+    if rules.sampling && !thinks {
+        if c.temperature is .Some(x) { w.field("temperature", x) } else if c.top_p is .Some(x) { w.field("top_p", x) }
+    }
+    write_strings(mut w, "stop_sequences", c.stop)
+    if stream { w.field_bool("stream", true) }
+    w.end_object()
+}
+
+/// 推論を有効にしたら `true`。
+priv fn write_claude_effort(mut w: std.json.Writer, c: Chat, rules: ClaudeRules, max: u64) -> bool {
+    let effort: Option<str> = .None
+    let thinks = false
+    if c.effort is .Some(e) && rules.adaptive {
+        // 推論を止められない世代があるので、`none` は最も低い段階で代える。
+        effort = .Some(match e {
+            .Off | .Minimal | .Low => "low"
+            .Medium => "medium"
+            .High => "high"
+            .ExtraHigh => if rules.extra_high { "xhigh" } else { "high" }
+            .Max => "max"
+        })
+        if !(e is .Off) {
+            w.key("thinking")
+            w.begin_object()
+            w.field_str("type", "adaptive")
+            w.field_str("display", "summarized")
+            w.end_object()
+            thinks = true
+        }
+    } else if c.effort is .Some(e) && !c.ends_with_result() {
+        let budget = std.num.min(budget_of_effort(e), max / 2)
+        if budget >= 1_024 {
+            w.key("thinking")
+            w.begin_object()
+            w.field_str("type", "enabled")
+            w.field_u64("budget_tokens", budget)
+            w.end_object()
+            thinks = true
+        }
+    }
+    if effort.is_none() && !(c.format is .Schema { .. }) { return thinks }
+    w.key("output_config")
+    w.begin_object()
+    if effort is .Some(s) { w.field_str("effort", s) }
+    if c.format is .Schema { schema, .. } {
+        w.key("format")
+        w.begin_object()
+        w.field_str("type", "json_schema")
+        w.field("schema", schema)
+        w.end_object()
+    }
+    w.end_object()
+    thinks
+}
+
+/// トークン数で指定する世代は、ツールの結果を送るとき直前の推論ブロックを求める。変換では渡せないので推論を使わない。
+priv fn Chat.ends_with_result(c: Chat) -> bool {
+    let n = c.turns.len()
+    if n == 0 { return false }
+    for b in c.turns[n - 1].blocks { if b is .ToolResult { .. } { return true } }
+    false
+}
+
+priv fn write_messages_turn(mut w: std.json.Writer, t: Turn) {
+    w.begin_object()
+    w.field_str("role", if t.speaker is .User { "user" } else { "assistant" })
+    w.key("content")
+    w.begin_array()
+    for b in t.blocks {
+        if b is .Thinking { .. } { continue }
+        w.begin_object()
+        match b {
+            .Text(text) => {
+                w.field_str("type", "text")
+                w.field_str("text", text)
+            }
+            .Media { media_type, data } => {
+                w.field_str("type", if media_type == "application/pdf" { "document" } else { "image" })
+                w.key("source")
+                w.begin_object()
+                w.field_str("type", "base64")
+                w.field_str("media_type", media_type)
+                w.field_str("data", data)
+                w.end_object()
+            }
+            .ImageUrl(url) => {
+                w.field_str("type", "image")
+                w.key("source")
+                w.begin_object()
+                w.field_str("type", "url")
+                w.field_str("url", url)
+                w.end_object()
+            }
+            .ToolCall { id, name, arguments } => {
+                w.field_str("type", "tool_use")
+                w.field_str("id", claude_id(id))
+                w.field_str("name", name)
+                put_json(mut w, "input", arguments)
+            }
+            .ToolResult { id, content, is_error, .. } => {
+                w.field_str("type", "tool_result")
+                w.field_str("tool_use_id", claude_id(id))
+                w.field_str("content", content)
+                if is_error { w.field_bool("is_error", true) }
+            }
+            .Thinking { .. } => {}
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+}
+
+/// Anthropic が受け付ける ID は英数字と `_`・`-` だけ。
+priv fn claude_id(id: str) -> str {
+    let out = ""
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if std.text.is_ascii_alnum(b) || b == 95 || b == 45 { out.push_byte(b) } else { out.push("_") }
+    }
+    if out.is_empty() { "call" } else { out }
+}
+
+/// `json` は検査済みか、自分で書き出した値。
+priv fn put_json(mut w: std.json.Writer, key: str, json: str) {
+    let v = std.json.Value.parse(json) ?? std.json.object().finish()
+    w.field(key, v)
+}
+
+// ---- 書き出し: Google Gen AI ----
+
+/// Gemini 3 以降は、履歴の呼び出しに自分の署名を求める。ほかのモデルの履歴にはこの値を付ける。
+priv const FOREIGN_SIGNATURE: str = "skip_thought_signature_validator"
+
+priv fn write_gemini(mut w: std.json.Writer, c: Chat, model: str) fails { ProtocolError } {
+    w.begin_object()
+    if !c.system.is_empty() {
+        w.key("systemInstruction")
+        w.begin_object()
+        w.key("parts")
+        w.begin_array()
+        for s in c.system {
+            w.begin_object()
+            w.field_str("text", s)
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.key("contents")
+    w.begin_array()
+    for t in c.turns { write_gemini_turn(mut w, t)? }
+    w.end_array()
+    if !c.tools.is_empty() {
+        w.key("tools")
+        w.begin_array()
+        w.begin_object()
+        w.key("functionDeclarations")
+        w.begin_array()
+        for t in c.tools {
+            w.begin_object()
+            write_function(mut w, t, "parametersJsonSchema")
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+        w.end_array()
+        if c.choice is .Some(choice) {
+            w.key("toolConfig")
+            w.begin_object()
+            w.key("functionCallingConfig")
+            w.begin_object()
+            w.field_str("mode", match choice {
+                .Auto => "AUTO"
+                .Never => "NONE"
+                .Required | .Named(_) => "ANY"
+            })
+            if choice is .Named(name) { write_strings(mut w, "allowedFunctionNames", [name.clone()]) }
+            w.end_object()
+            w.end_object()
+        }
+    }
+    w.key("generationConfig")
+    w.begin_object()
+    if c.max_output is .Some(n) { w.field_u64("maxOutputTokens", n) }
+    if c.temperature is .Some(x) { w.field("temperature", x) }
+    if c.top_p is .Some(x) { w.field("topP", x) }
+    write_strings(mut w, "stopSequences", c.stop)
+    if c.effort is .Some(e) { write_gemini_effort(mut w, e, base_name(model).to_owned()) }
+    if !(c.format is .Text) { w.field_str("responseMimeType", "application/json") }
+    if c.format is .Schema { schema, .. } { w.field("responseJsonSchema", schema) }
+    w.end_object()
+    w.end_object()
+}
+
+/// 2.x はトークン数、3 以降は段階で指定する。すべてのモデルにあるのは `low` と `high` だけ。
+priv fn write_gemini_effort(mut w: std.json.Writer, e: Effort, name: str) {
+    w.key("thinkingConfig")
+    w.begin_object()
+    if name.starts_with("gemini-2") {
+        // Pro は推論を止められない。
+        let least: u64 = if name.contains("pro") { 128 } else { 0 }
+        w.field_u64("thinkingBudget", std.num.max(budget_of_effort(e), least))
+    } else {
+        w.field_str("thinkingLevel", match e {
+            .Off | .Minimal | .Low => "low"
+            .Medium => "medium"
+            .High | .ExtraHigh | .Max => "high"
+        })
+    }
+    if !(e is .Off) { w.field_bool("includeThoughts", true) }
+    w.end_object()
+}
+
+priv fn write_gemini_turn(mut w: std.json.Writer, t: Turn) fails { ProtocolError } {
+    w.begin_object()
+    w.field_str("role", if t.speaker is .User { "user" } else { "model" })
+    w.key("parts")
+    w.begin_array()
+    for b in t.blocks {
+        if b is .Thinking { .. } { continue }
+        w.begin_object()
+        match b {
+            .Text(text) => w.field_str("text", text)
+            .Media { media_type, data } => {
+                w.key("inlineData")
+                w.begin_object()
+                w.field_str("mimeType", media_type)
+                w.field_str("data", data)
+                w.end_object()
+            }
+            .ImageUrl(_) => fail ProtocolError.Unsupported("image_url")
+            .ToolCall { name, arguments, .. } => {
+                w.key("functionCall")
+                w.begin_object()
+                w.field_str("name", name)
+                put_json(mut w, "args", arguments)
+                w.end_object()
+                w.field_str("thoughtSignature", FOREIGN_SIGNATURE)
+            }
+            .ToolResult { name, content, is_error, .. } => {
+                // 名前で対応させるので、呼び出しのない結果は送れない。
+                if name.is_empty() { fail ProtocolError.Malformed("tool_call_id") }
+                w.key("functionResponse")
+                w.begin_object()
+                w.field_str("name", name)
+                w.key("response")
+                let parsed = std.json.Value.parse(content) ?? .Null
+                if parsed.is_object() && !is_error { w.value(parsed) } else {
+                    w.begin_object()
+                    w.field_str(if is_error { "error" } else { "result" }, content)
+                    w.end_object()
+                }
+                w.end_object()
+            }
+            .Thinking { .. } => {}
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+}

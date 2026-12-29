@@ -1,0 +1,174 @@
+/// 境界付きの増分 SSE 中継。
+///
+/// 上流のバイト列を受け取り、クライアントへ送るバイト列を溜める。ソケットには触れない。
+/// 同じプロトコルなら、イベントが 1 つ揃うたびに元のバイト列をそのまま渡す。違えば変換して書き直す。
+/// どちらの場合も途中で切れたイベントは渡さないので、障害のときも次に読めるイベントを続けて送れる。
+namespace vamp.proxy
+
+/// 揃うのを待つイベントの大きさの上限。生成した画像を 1 行で送る上流がある。
+pub const MAX_PENDING_EVENT: u64 = 33_554_432
+
+pub struct Relay {
+    priv parser: http.SseParser
+    priv converter: vamp.core.StreamConverter
+    /// まだ揃っていないイベント。
+    priv pending: std.bytes.Bytes
+    /// `pending` のうち、区切りを探し終えた長さ。
+    priv scanned: u64 = 0
+    /// 走査中の行にまだ何も書かれていない。
+    priv blank: bool = true
+    priv out: std.bytes.Bytes
+    priv events: Vec<vamp.core.WireEvent> = []
+    /// 受け取ったイベントの数。
+    priv seen: u64 = 0
+    /// 上流のエラーイベントを、そのまま `out` に入れた。
+    priv passed_error: bool = false
+}
+
+pub fn Relay.new(move converter: vamp.core.StreamConverter) -> Relay {
+    Relay { parser: http.SseParser.new(), converter, pending: std.bytes.Bytes.new(), out: std.bytes.Bytes.new() }
+}
+
+/// 上流から届いたバイト列を読む。どこで切れていてもよい。
+pub fn Relay.push(mut r: Relay, chunk: [u8]) {
+    if r.is_over() { return }
+    r.pending.push_bytes(chunk)
+    let start: u64 = 0
+    while !r.is_over() {
+        let .Some(end) = r.next_boundary(false) else { break }
+        r.take_event(start, end)
+        start = end
+    }
+    r.pending.consume(start)
+    r.scanned -= start
+    if r.pending.len() > MAX_PENDING_EVENT { r.converter.break_off(.Malformed) }
+}
+
+/// 上流が正常に接続を閉じた。最後の空行を省く上流があるので、残りが読めればイベントとして扱う。
+pub fn Relay.end(mut r: Relay) {
+    if r.is_over() { return }
+    if r.next_boundary(true) is .Some(end) {
+        r.take_event(0, end)
+        r.pending.consume(end)
+    }
+    if !r.is_over() && r.has_whole_tail() {
+        r.pending.push_str("\n\n")
+        r.take_event(0, r.pending.len())
+    }
+    r.converter.end_of_input(mut r.events)
+    r.write_events()
+}
+
+/// 接続の障害で中継を打ち切る。
+pub fn Relay.break_off(mut r: Relay, fault: vamp.core.StreamFault) { r.converter.break_off(fault) }
+
+/// 応答を始めてよいか。コメントだけでは始めない。変換では、中身が 1 つ以上できるまで待つ。
+pub fn Relay.has_output(r: Relay) -> bool { r.has_event() && r.out.len() > 0 && r.fault().is_none() }
+
+/// 上流のイベントが 1 つでも届いたか。
+pub fn Relay.has_event(r: Relay) -> bool { r.seen > 0 }
+
+pub fn Relay.output(r: Relay) -> [u8] from { r } { r.out.view_of() }
+
+pub fn Relay.clear_output(mut r: Relay) { r.out.clear() }
+
+pub fn Relay.is_over(r: Relay) -> bool { r.converter.is_over() }
+
+pub fn Relay.fault(r: Relay) -> Option<vamp.core.StreamFault> { r.converter.fault() }
+
+pub fn Relay.usage(r: Relay) -> Option<vamp.core.TokenUsage> { r.converter.usage() }
+
+/// クライアントがまだ障害を知らされていなければ、エラーイベントを書く。
+pub fn Relay.write_error(mut r: Relay) {
+    if r.passed_error { return }
+    r.passed_error = true
+    let e = r.converter.error_event()
+    http.sse_event(mut r.out, e.event, "", e.data)
+}
+
+/// `pending` の次のイベントの終わり。区切りは空行で、改行は CR・LF・CRLF のどれでもよい。
+priv fn Relay.next_boundary(mut r: Relay, at_end: bool) -> Option<u64> {
+    let bytes = r.pending.view_of()
+    let i = r.scanned
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b != '\n' && b != '\r' {
+            r.blank = false
+            i += 1
+            continue
+        }
+        let next = i + 1
+        if b == '\r' {
+            // 後ろに LF が続くかは、次のバイトを見るまで分からない。
+            if next == bytes.len() && !at_end { break }
+            if next < bytes.len() && bytes[next] == '\n' { next += 1 }
+        }
+        i = next
+        if r.blank {
+            r.scanned = i
+            return .Some(i)
+        }
+        r.blank = true
+    }
+    r.scanned = i
+    .None
+}
+
+/// `pending[from..to]` の 1 イベントを読み、出力に加える。
+priv fn Relay.take_event(mut r: Relay, from: u64, to: u64) {
+    let at: u64 = 0
+    loop {
+        let step = try r.parser.step(r.pending.view_range(from, to), mut at)
+        match move step {
+            .Ok(.Some(e)) => {
+                r.seen += 1
+                r.converter.feed(e.event, e.data, mut r.events)
+            }
+            .Ok(.None) => break
+            .Err(_) => {
+                // 行長の上限を超えたイベント。すでに全体が手元にあるので、自分で読む。
+                r.parser = http.SseParser.new()
+                r.seen += 1
+                if data_lines(r.pending.view_range(from, to)) is .Some(data) { r.converter.feed("", data, mut r.events) }
+                else if !r.converter.is_passthrough() { r.converter.break_off(.Malformed) }
+                break
+            }
+        }
+    }
+    if r.converter.is_passthrough() {
+        r.out.push_bytes(r.pending.view_range(from, to))
+        if r.fault().is_some() { r.passed_error = true }
+    } else { r.write_events() }
+}
+
+/// 1 イベントの `data` を改行でつないだもの。UTF-8 でなければ `.None`。
+priv fn data_lines(event: [u8]) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(event.len())
+    let start: u64 = 0
+    for i in 0..event.len() + 1 {
+        if i < event.len() && event[i] != '\n' && event[i] != '\r' { continue }
+        if i > start && std.bytes.starts_with(event[start..i], b"data:") {
+            let from = if start + 5 < i && event[start + 5] == ' ' { start + 6 } else { start + 5 }
+            if out.len() > 0 { out.push_str("\n") }
+            out.push_bytes(event[from..i])
+        }
+        start = i + 1
+    }
+    try out.into_str()
+}
+
+priv fn Relay.write_events(mut r: Relay) {
+    for e in r.events { http.sse_event(mut r.out, e.event, "", e.data) }
+    r.events.clear()
+}
+
+/// 空行で終わっていない残りが、途中で切れていないイベントか。
+priv fn Relay.has_whole_tail(r: Relay) -> bool {
+    if r.pending.is_empty() { return false }
+    let probe = http.SseParser.new()
+    let tail = r.pending.clone()
+    tail.push_str("\n\n")
+    let at: u64 = 0
+    let step = try probe.step(tail.view_of(), mut at)
+    if step is .Ok(.Some(e)) { e.data.trim_view() == "[DONE]" || (try std.json.Value.parse(e.data)).is_ok() } else { false }
+}

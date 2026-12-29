@@ -1,0 +1,272 @@
+/// ゲートウェイ全体のテスト。モック上流に対して、実際のソケットで通信する。
+namespace vamp.proxy
+
+priv const CHAT_REPLY: str = r#"{"id":"c1","object":"chat.completion","model":"up-a","choices":[{"index":0,"message":{"role":"assistant","content":"pong"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5}}"#
+priv const CHAT_BODY: str = r#"{"model":"test/m1","messages":[{"role":"user","content":"private-prompt"}]}"#
+priv const CHAT_STREAM_BODY: str = r#"{"model":"test/m1","stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"private-prompt"}]}"#
+priv const CHAT_EVENTS: str = "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"po\"}}]}\n\ndata: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ng\"},\"finish_reason\":\"stop\"}]}\n\ndata: {\"id\":\"c1\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\ndata: [DONE]\n\n"
+
+priv fn chat_peers(ids: [str]) -> Vec<Peer> { [Peer { id: id.clone(), protocol: .OpenAiChat } for id in ids] }
+
+/// 記録の要点。`接続 状態 フォールバック回数 エラー`。
+priv fn gist(e: vamp.store.UsageEvent) -> str {
+    let error = if e.error is .Some(k) { "$k" } else { "-" }
+    "${e.connection_id} ${e.status_code} ${e.fallback_count} $error"
+}
+
+priv fn gists(events: [vamp.store.UsageEvent]) -> str {
+    let out: Vec<str> = []
+    for e in events { out.push(gist(e)) }
+    std.text.join(out, "; ")
+}
+
+priv fn count_of(text: str, part: str) -> u64 { text.split(part).len() - 1 }
+
+test "a chat request is relayed with route headers and recorded without content" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let o = play(Scenario { peers: chat_peers(["a"]), replies: [reply(200, CHAT_REPLY)], requests: [post("/v1/chat/completions", CHAT_BODY)] })?
+        let answer = o.answers[0].clone()
+        assert status_of(answer) == "200"
+        assert body_of(answer) == CHAT_REPLY
+        assert header_of(answer, "x-vamp-connection") == "a"
+        assert header_of(answer, "x-vamp-model") == "test/m1"
+        assert header_of(answer, "x-vamp-fallback-count") == "0"
+        assert !answer.contains("x-vamp-cost")
+        assert o.received[0].starts_with("POST /v1/chat/completions HTTP/1.1\r\n")
+        assert body_of(o.received[0]) == CHAT_BODY.replace("test/m1", "up-a")
+        assert o.events.len() == 1
+        assert gists(o.events) == "a 200 0 -"
+        let e = o.events[0].clone()
+        assert !"$e".contains("private-prompt") && !"$e".contains("pong")
+        assert e.model == "test/m1"
+        assert e.upstream_model == "up-a"
+        assert e.tokens == vamp.core.TokenUsage { input: 10, output: 5 }
+        assert e.cost_micros == .Some(0) && e.ttft_ms.is_none()
+    }
+}
+
+test "a stream is passed through byte for byte with usage and ttft recorded" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let o = play(Scenario { peers: chat_peers(["a"]), replies: [stream_reply(CHAT_EVENTS)], requests: [post("/v1/chat/completions", CHAT_STREAM_BODY)] })?
+        assert header_of(o.answers[0], "content-type").starts_with("text/event-stream")
+        assert header_of(o.answers[0], "x-vamp-connection") == "a"
+        assert body_of(o.answers[0]) == CHAT_EVENTS
+        assert gists(o.events) == "a 200 0 -"
+        assert o.events[0].tokens == vamp.core.TokenUsage { input: 10, output: 5 }
+        assert o.events[0].ttft_ms.is_some()
+    }
+}
+
+test "credentials use the header of each protocol and never the client token" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let cases: Vec<(vamp.core.WireProtocol, str, str, str, str)> = [
+            (.OpenAiChat, "/v1/chat/completions", CHAT_BODY, "authorization", "Bearer dummy-upstream-key"),
+            (.OpenAiResponses, "/v1/responses", r#"{"model":"test/m1","input":"q"}"#, "authorization", "Bearer dummy-upstream-key"),
+            (.AnthropicMessages, "/v1/messages", r#"{"model":"test/m1","max_tokens":5,"messages":[]}"#, "x-api-key", "dummy-upstream-key"),
+            (.GoogleGenAi, "/v1beta/models/test/m1:generateContent", r#"{"contents":[]}"#, "x-goog-api-key", "dummy-upstream-key"),
+        ]
+        for (protocol, path, body, header, value) in cases {
+            let sent = post_with(path, body, "anthropic-beta: b1\r\nopenai-organization: org\r\ncookie: c=1\r\n")
+            let o = play(Scenario { peers: [Peer { id: "a", protocol, key: "dummy-upstream-key" }], replies: [reply(200, "{}")], requests: [sent] })?
+            assert status_of(o.answers[0]) == "200"
+            assert header_of(o.received[0], header) == value
+            assert o.received[0].starts_with("POST ${path.replace("test/m1", "up-a")} HTTP/1.1\r\n")
+            assert !o.received[0].contains(CLIENT_TOKEN)
+            assert header_of(o.received[0], "openai-organization") == "" && header_of(o.received[0], "cookie") == ""
+            assert header_of(o.received[0], "anthropic-beta") == "b1"
+            assert !o.answers[0].contains("dummy-upstream-key")
+        }
+    }
+}
+
+test "a chat client can use a messages connection, whole and streamed" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let whole = r#"{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"tool_use","id":"tu_1","name":"f","input":{"a":1}}],"stop_reason":"tool_use","usage":{"input_tokens":3,"output_tokens":4}}"#
+        let events = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"pong\"}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":4}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+        let o = play(Scenario {
+            peers: [Peer { id: "a", protocol: .AnthropicMessages }], replies: [reply(200, whole), stream_reply(events)]
+            requests: [post("/v1/chat/completions", CHAT_BODY), post("/v1/chat/completions", CHAT_STREAM_BODY)]
+        })?
+        assert o.received[0].starts_with("POST /v1/messages HTTP/1.1\r\n")
+        assert header_of(o.received[0], "anthropic-version") == "2023-06-01"
+        assert body_of(o.answers[0]).contains("\"tool_calls\"") && body_of(o.answers[0]).contains("\"model\":\"test/m1\"")
+        assert body_of(o.answers[1]).contains("\"content\":\"pong\"") && body_of(o.answers[1]).ends_with("data: [DONE]\n\n")
+        assert gists(o.events) == "a 200 0 -; a 200 0 -"
+        for e in o.events { assert e.tokens == vamp.core.TokenUsage { input: 3, output: 4 } }
+    }
+}
+
+test "a 429 moves on at once and stops the connection for later requests" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let o = play(Scenario {
+            peers: chat_peers(["a", "b"]), replies: [reply_with(429, r#"{"error":{"message":"slow"}}"#, "retry-after: 60\r\n"), reply(200, CHAT_REPLY), reply(200, CHAT_REPLY)]
+            requests: [post("/v1/chat/completions", CHAT_BODY), post("/v1/chat/completions", CHAT_BODY)]
+        })?
+        assert gists(o.events) == "b 200 1 -; b 200 0 -"
+        assert header_of(o.answers[0], "x-vamp-connection") == "b"
+        assert header_of(o.answers[0], "x-vamp-fallback-count") == "1"
+        assert o.accounts[0].cooldowns.len() == 1 && o.accounts[1].cooldowns.is_empty()
+    }
+}
+
+test "server errors, drops and timeouts fall back and trip only after the allowed failures" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let ok = reply(200, CHAT_REPLY)
+        let request = post("/v1/chat/completions", CHAT_BODY)
+        let o = play(Scenario {
+            peers: chat_peers(["a", "b"]), replies: [reply(500, "{}"), ok.clone(), "DROP", ok.clone(), "HANG", ok.clone(), ok.clone(), ok.clone()]
+            requests: [request.clone(), request.clone(), request.clone(), request.clone(), request.clone()]
+        })?
+        assert gists(o.events) == "b 200 1 -; b 200 1 -; b 200 1 -; b 200 0 -; b 200 0 -"
+    }
+}
+
+test "a 400 is returned as is without trying another connection" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let refused = r#"{"error":{"message":"bad tool","type":"invalid_request_error"}}"#
+        let o = play(Scenario { peers: chat_peers(["a", "b"]), replies: [reply(400, refused)], requests: [post("/v1/chat/completions", CHAT_BODY), post("/v1/chat/completions", "{")] })?
+        assert status_of(o.answers[0]) == "400" && body_of(o.answers[0]) == refused
+        assert status_of(o.answers[1]) == "400"
+        assert o.received.len() == 1
+        assert gists(o.events) == "a 400 0 ErrorKind.BadRequest;  400 0 ErrorKind.BadRequest"
+        assert o.accounts[0].cooldowns.is_empty()
+    }
+}
+
+test "a rejected api key is not shown to the client as its own failure" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let o = play(Scenario { peers: chat_peers(["a"]), replies: [reply(401, r#"{"error":{"message":"key sk-xxxx"}}"#)], requests: [post("/v1/chat/completions", CHAT_BODY)] })?
+        assert status_of(o.answers[0]) == "502" && !o.answers[0].contains("sk-xxxx")
+        assert gists(o.events) == "a 502 0 ErrorKind.Unauthorized"
+        assert o.accounts[0].auth_error
+    }
+}
+
+test "at most four connections are tried" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let bad = reply(500, "{}")
+        let o = play(Scenario { peers: chat_peers(["a", "b", "c", "d", "e"]), replies: [bad.clone(), bad.clone(), bad.clone(), bad.clone()], requests: [post("/v1/chat/completions", CHAT_BODY)] })?
+        assert status_of(o.answers[0]) == "502"
+        assert o.received.len() == 4
+        assert gists(o.events) == "d 502 3 ErrorKind.Upstream"
+    }
+}
+
+test "a subscription never falls back to a paid connection" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let o = play(Scenario {
+            peers: [Peer { id: "sub", protocol: .OpenAiChat, billing: .Subscription }, Peer { id: "paid", protocol: .OpenAiChat, billing: .Paid }]
+            replies: [reply(429, "{}")], requests: [post("/v1/chat/completions", CHAT_BODY), post("/v1/chat/completions", CHAT_BODY)]
+        })?
+        assert status_of(o.answers[0]) == "429" && status_of(o.answers[1]) == "503"
+        assert o.received.len() == 1
+        assert gists(o.events) == "sub 429 0 ErrorKind.RateLimited;  503 0 ErrorKind.NoneEligible"
+    }
+}
+
+test "a connection over its budget is skipped" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tight = vamp.core.AccountLimits { budget: vamp.core.BudgetLimits { daily_micros: .Some(1) } }
+        let o = play(Scenario {
+            peers: [Peer { id: "a", protocol: .OpenAiChat, billing: .Paid, limits: tight }, Peer { id: "b", protocol: .OpenAiChat, billing: .Paid }]
+            replies: [reply(200, CHAT_REPLY)], requests: [post("/v1/chat/completions", CHAT_BODY)]
+        })?
+        assert o.events[0].connection_id == "b"
+        assert o.events[0].cost_micros == .Some(20)
+        assert o.accounts[1].spent.daily_micros == 20
+    }
+}
+
+test "a failure before the first event of a stream still falls back" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        for broken in [
+            stream_reply("data: {\"error\":{\"code\":503,\"message\":\"m\"}}\n\n"), stream_reply(""), stream_reply(": wait\n\ndata: {\"cho"),
+            "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: 2\r\n\r\nhi", stream_reply("HANG"),
+        ] {
+            let o = play(Scenario { peers: chat_peers(["a", "b"]), replies: [broken.clone(), stream_reply(CHAT_EVENTS)], requests: [post("/v1/chat/completions", CHAT_STREAM_BODY)] })?
+            assert body_of(o.answers[0]) == CHAT_EVENTS
+            assert gists(o.events) == "b 200 1 -"
+        }
+    }
+}
+
+test "nothing is retried once a stream has started" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let first = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}}\n\n"
+        let overloaded = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n"
+        let body = r#"{"model":"test/m1","max_tokens":5,"stream":true,"messages":[{"role":"user","content":"q"}]}"#
+        for (tail, wanted) in [(overloaded.clone(), overloaded.clone()), ("event: content_block_start\ndata: {\"ty", "upstream stream ended early"), ("HANG", "upstream stream ended early")] {
+            let o = play(Scenario {
+                peers: [Peer { id: "a", protocol: .AnthropicMessages }, Peer { id: "b", protocol: .AnthropicMessages }]
+                replies: [stream_reply("${first}PAUSE$tail"), stream_reply(first)], requests: [post("/v1/messages", body)]
+            })?
+            assert o.received.len() == 1
+            let text = body_of(o.answers[0])
+            assert text.starts_with(first) && text.contains(wanted)
+            assert count_of(text, "event: error\n") == 1
+            assert !text.contains("{\"ty\n")
+            assert gists(o.events) == "a 200 0 ErrorKind.StreamInterrupted"
+            assert o.events[0].tokens.input == 3
+        }
+    }
+}
+
+test "health, models and unknown paths" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let o = play(Scenario {
+            peers: chat_peers(["a", "b"]), replies: []
+            requests: [
+                "GET /healthz HTTP/1.1\r\nhost: x\r\n\r\n", get("/v1/models"), get("/v1/chat/completions"), get("/nope"),
+                post("/v1/chat/completions", CHAT_BODY.replace("test/m1", "test/unknown")), post("/v1beta/models/test/m1:streamGenerateContent", "{}"), "garbage\r\n\r\n",
+            ]
+        })?
+        assert body_of(o.answers[0]) == "{\"status\":\"ok\"}"
+        assert body_of(o.answers[1]).contains("\"id\":\"test/m1\"") && count_of(body_of(o.answers[1]), "\"object\":\"model\"") == 1
+        let codes: Vec<str> = []
+        for a in o.answers { codes.push(status_of(a)) }
+        assert std.text.join(codes, " ") == "200 200 405 404 404 400 400"
+        assert gists(o.events) == " 404 0 ErrorKind.NoRoute"
+    }
+}
+
+test "only the client token opens the inference api and only the admin token opens mcp" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let requests: Vec<str> = []
+        for header in ["x-none: 1", "authorization: Bearer $ADMIN_TOKEN", "x-api-key: $ADMIN_TOKEN", "x-goog-api-key: $ADMIN_TOKEN", "authorization: Bearer wrong", "x-api-key: $CLIENT_TOKEN", "x-goog-api-key: $CLIENT_TOKEN"] {
+            requests.push("GET /v1/models HTTP/1.1\r\nhost: x\r\n$header\r\n\r\n")
+        }
+        requests.push("GET /v1/models?key=$CLIENT_TOKEN HTTP/1.1\r\nhost: x\r\n\r\n")
+        requests.push(post("/mcp", "{}"))
+        requests.push(post("/mcp", "{}").replace(CLIENT_TOKEN, ADMIN_TOKEN))
+        requests.push(post("/v1/chat/completions", CHAT_BODY).replace(CLIENT_TOKEN, ADMIN_TOKEN))
+        let o = play(Scenario { peers: chat_peers(["a"]), replies: [], requests })?
+        let codes: Vec<str> = []
+        for a in o.answers { codes.push(status_of(a)) }
+        assert std.text.join(codes, " ") == "401 401 401 401 401 200 200 401 401 404 401"
+        assert o.received.is_empty() && o.events.is_empty()
+    }
+}
+
+test "the server binds only to loopback addresses" {
+    provide { std.sys.Host } {
+        for addr in ["0.0.0.0", "192.168.0.1", "::", "8.8.8.8", "example.com", "", "::ffff:127.0.0.1"] {
+            let bound = try Server.bind(ServerConfig { addr: addr.clone() })
+            match move bound {
+                .Ok(s) => {
+                    s.close()
+                    assert false
+                }
+                .Err(e) => assert e == .NotLoopback
+            }
+        }
+        for addr in ["127.0.0.1", "127.0.0.2", "localhost"] { Server.bind(ServerConfig { addr: addr.clone() })?.close() }
+        let bad = try Server.bind(ServerConfig { workers: 0 })
+        match move bad {
+            .Ok(s) => {
+                s.close()
+                assert false
+            }
+            .Err(e) => assert e == .InvalidConfig
+        }
+    }
+}
