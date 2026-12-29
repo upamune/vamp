@@ -1,0 +1,201 @@
+{
+  "skills": {
+    "agentic-actions-auditor": {
+      "commit": "e4e90fa45fe02182528a2067e7b38c47a49e7aa8",
+      "computedHash": "db2bb441d13e1bb977320396ba5409fe045311a72b3dbb39223ba35e699313d2",
+      "skillPath": "skills/external/agentic-actions-auditor/SKILL.md",
+      "source": "upamune/skills",
+      "sourceType": "github"
+    },
+    "animate": {
+      "commit": "e4e90fa45fe02182528a2067e7b38c47a49e7aa8",
+      "computedHash": "03ee9519fdb2d18e6e869cf4b61543f05a7ea3714c77e498942f3936801a805f",
+      "skillPath": "skills/external/animate/SKILL.md",
+      "source": "upamune/skills",
+      "sourceType": "github"
+    },
+    "animation-performance": {
+      "commit": "e4e90fa45fe02182528a2067e7b38c47a49e7aa8",
+      "computedHash": "283568e6778e633cdaa9cf9b9544ad68d11d374f414bb507955f38c5473f588e",
+      "skillPath": "skills/external/animation-performance/SKILL.md",
+      "source": "upamune/skills",
+      "sourceType": "github"
+    },
+    "apple-design": {
+      "commit": "e4e90fa45fe02182528a2067e7b38c47a49e7aa8",
+      "computedHash": "98c582c342cac9fd6da3caadb29506e0d4f51a26bd1d6c5e14ae15aaeac40541",
+      "skillPath": "skills/external/apple-design/SKILL.md",
+      "source": "upamune/skills",
+      "sourceType": "github"
+    },
+    "ask-emil": {
+      "commit": "e4e90fa45fe02182528a2067e7b38c47a49e7aa8",
+      "computedHash": "bd938772351f25c7b2976345935e4980ab4ed882416f3be23eb4c250b702a99c",
+      "skillPath": "skills/external/ask-emil/SKILL.md",
+      "source": "upamune/skills",
+      "sourceType": "github"
+    },
+    "break-ui": {
+      "commit": "e4e90fa45fe02182528a2067e7b38c47a49e7aa8",
+      "computedHash": "30f58b965f73085590ad14ae189768fe245366d7a42bcaa990c0bc598d7e0396",
+      "skillPath": "skills/external/break-ui/SKILL.md",
+      "source": "upamune/skills",
+      "sourceType": "github"
+    },
+    "choreograph": {
+      "commit": "e4e90fa45fe02182528a2067e7b38c47a49e7aa8",
+      "computedHash": "e3c7f4a8d11fe7c0d8e6d319b60b2bc4854b7045b41de1f052b6641e17bd46fc",
+      "skillPath": "skills/external/choreograph/SKILL.md",
+      "source": "upamune/skills",
+      "sourceType": "github"
+    },
+    "create-formal-verification-skill": {
+      "commit": "e4e90fa45fe02182528a2067e7b38c47a49e7aa8",
+      "computedHash": "c968cb41c00203d7818089ff9356126f0e25aa0d5cb35031206f2558208ddcee",
+      "skillPath": "skills/external/create-formal-verification-skill/SKILL.md",
+      "source": "upamune/skills",
+      "sourceType": "github"
+    },
+    "differential-review": {
+      "commit": "e4e90fa45fe02182528a2067e7b38c47a49e7aa8",
+      "computedHash": "a3fcf3af643d3583766df710d8daa39d6e64bb0ed7e6e5d8a67009f15a5f5475",
+      "skillPath": "skills/external/differential-review/SKILL.md",
+      "source": "upamune/skills",
+      "sourceType": "github"
+    },
+    "emil-design-eng": {
+      "commit": "e4e90fa45fe02182528a2067e7b38c47a49e7aa8",
+      "computedHash": "329833f03105d18792697208c3c822ea74f04bbfb093ea012ce0c79bfb9011ab",
+      "skillPath": "skills/external/emil-design-eng/SKILL.md",
+      "source": "upamune/skills",
+      "sourceType": "github"
+    },
+    "emil-prototype": {
+      "commit": "e4e90fa45fe02182528a2067e7b38c47a49e7aa8",
+      "computedHash": "92c1e13e28b6c3e81e264fccaa94937d9759317351274d8e0ed3b5f9755a1164",
+      "skillPath": "skills/external/emil-prototype/SKILL.md",
+      "source": "upamune/skills",
+      "sourceType": "github"
+    },
+    "fix-layout-shift": {
+      "commit": "e4e90fa45fe02182528a2067e7b38c47a49e7aa8",
+      "computedHash": "a46702fe885fb3ebaeb5149dff733a50c29de0f7a1ed7a0add5e6cc799b33e71",
+      "skillPath": "skills/external/fix-layout-shift/SKILL.md",
+      "source": "upamune/skills",
+      "sourceType": "github"
+    },
+    "impeccable": {
+      "commit": "e4e90fa45fe02182528a2067e7b38c47a49e7aa8",
+      "computedHash": "93a8873b7faa97f1de107cc51809afccccba2287245be9ade18257f148316c39",
+      "skillPath": "skills/external/impeccable/SKILL.md",
+      "source": "upamune/skills",
+      "sourceType": "github"
+    },
+    "improve-animations": {
+      "commit": "e4e90fa45fe02182528a2067e7b38c47a49e7aa8",
+      "computedHash": "c0c55895d9dc663bbf2bb138dc4306958ef2498bfa1d652f296b50d0ebde1c1b",
+      "skillPath": "skills/external/improve-animations/SKILL.md",
+      "source": "upamune/skills",
+      "sourceType": "github"
+    },
+    "maintain-formal-verification-skill": {
+      "commit": "e4e90fa45fe02182528a2067e7b38c47a49e7aa8",
+      "computedHash": "10c850aa0b1db151e2b196428c0166bebbb0ae307032d71bf1cadc82eb93e669",
+      "skillPath": "skills/external/maintain-formal-verification-skill/SKILL.md",
+      "source": "upamune/skills",
+      "sourceType": "github"
+    },
+    "mobile-native": {
+      "commit": "e4e90fa45fe02182528a2067e7b38c47a49e7aa8",
+      "computedHash": "ddd65a95120fafb13fe666405974a08c3e7a0bc6b4ec4c895f29af9d72e7c4c6",
+      "skillPath": "skills/external/mobile-native/SKILL.md",
+      "source": "upamune/skills",
+      "sourceType": "github"
+    },
+    "mutation-testing": {
+      "commit": "e4e90fa45fe02182528a2067e7b38c47a49e7aa8",
+      "computedHash": "1e358604760ca630138f1ee8d45ba981013a98bdb451cd044f0f0cec7ed896e5",
+      "skillPath": "skills/external/mutation-testing/SKILL.md",
+      "source": "upamune/skills",
+      "sourceType": "github"
+    },
+    "pick-ui-library": {
+      "commit": "e4e90fa45fe02182528a2067e7b38c47a49e7aa8",
+      "computedHash": "655293d7c6b075816f5dd877ff06c5b2a717fea90bed418087d269a78887e6a9",
+      "skillPath": "skills/external/pick-ui-library/SKILL.md",
+      "source": "upamune/skills",
+      "sourceType": "github"
+    },
+    "property-based-testing": {
+      "commit": "e4e90fa45fe02182528a2067e7b38c47a49e7aa8",
+      "computedHash": "bdad5c3d6000dd1f10a45423f0172d3c9353be5f1c3119180787de6f899d990f",
+      "skillPath": "skills/external/property-based-testing/SKILL.md",
+      "source": "upamune/skills",
+      "sourceType": "github"
+    },
+    "quint-execute-spec": {
+      "commit": "e4e90fa45fe02182528a2067e7b38c47a49e7aa8",
+      "computedHash": "ed601f98747605b1f23506c3748254c250d0fc3456bcb04b81643af67a56d21a",
+      "skillPath": "skills/external/quint-execute-spec/SKILL.md",
+      "source": "upamune/skills",
+      "sourceType": "github"
+    },
+    "quint-lang": {
+      "commit": "e4e90fa45fe02182528a2067e7b38c47a49e7aa8",
+      "computedHash": "b866d8222024dbc54fcbd808acb0eabb59dd88115749b8267bee61f326041c90",
+      "skillPath": "skills/external/quint-lang/SKILL.md",
+      "source": "upamune/skills",
+      "sourceType": "github"
+    },
+    "quint-modeling": {
+      "commit": "e4e90fa45fe02182528a2067e7b38c47a49e7aa8",
+      "computedHash": "4cd6abd4a5c1967a6eb27c3989d27c6111efc084c988fa838463c7f58e37c728",
+      "skillPath": "skills/external/quint-modeling/SKILL.md",
+      "source": "upamune/skills",
+      "sourceType": "github"
+    },
+    "quint-verification": {
+      "commit": "e4e90fa45fe02182528a2067e7b38c47a49e7aa8",
+      "computedHash": "1f259f194737b2456a1e61ff1b713c7a2e29efc7e4c4653575d3d6741cec49c4",
+      "skillPath": "skills/external/quint-verification/SKILL.md",
+      "source": "upamune/skills",
+      "sourceType": "github"
+    },
+    "review-animations": {
+      "commit": "e4e90fa45fe02182528a2067e7b38c47a49e7aa8",
+      "computedHash": "bf3cc8e4cab2e424fee21e9a60498e1e92af0ba0325ad8617c8caa922d993735",
+      "skillPath": "skills/external/review-animations/SKILL.md",
+      "source": "upamune/skills",
+      "sourceType": "github"
+    },
+    "sharp-edges": {
+      "commit": "e4e90fa45fe02182528a2067e7b38c47a49e7aa8",
+      "computedHash": "d3413d0d91c33504c5d49d7e8bd794f833580ddc17e7a2b7e8555123b7b11901",
+      "skillPath": "skills/external/sharp-edges/SKILL.md",
+      "source": "upamune/skills",
+      "sourceType": "github"
+    },
+    "spec-to-code-compliance": {
+      "commit": "e4e90fa45fe02182528a2067e7b38c47a49e7aa8",
+      "computedHash": "f04b09446bab6baebb76bfc6befe974a88bb114b9cc00fd0411f97b669354636",
+      "skillPath": "skills/external/spec-to-code-compliance/SKILL.md",
+      "source": "upamune/skills",
+      "sourceType": "github"
+    },
+    "supply-chain-risk-auditor": {
+      "commit": "e4e90fa45fe02182528a2067e7b38c47a49e7aa8",
+      "computedHash": "cfbb8e2ec25277221f688f9e044443ffcd68d3d7ed924598e06d3ea0517c0401",
+      "skillPath": "skills/external/supply-chain-risk-auditor/SKILL.md",
+      "source": "upamune/skills",
+      "sourceType": "github"
+    },
+    "writing-lean-proofs": {
+      "commit": "e4e90fa45fe02182528a2067e7b38c47a49e7aa8",
+      "computedHash": "899126f4340280a6a7e855dbd2477a1acd384a71f7014d0f4ad1e624a67d07b7",
+      "skillPath": "skills/external/writing-lean-proofs/SKILL.md",
+      "source": "upamune/skills",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}

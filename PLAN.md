@@ -1,8 +1,17 @@
-# `vamp` 設計・実装計画書（確定版）
+# `vamp` 設計・実装計画書（実験プロジェクト）
 
 **100% Blood言語 × Blood組み込みSQLite (`bsqlite` / `sql.sqlite`) × Amp風ルーティング（APIキー＋主要サブスクリプション） × 最新MCP Streamable HTTP (`2026-07-28` / `2025-11-25`)** による、個人用・超軽量・高パフォーマンス LLM ゲートウェイ（Linux AMD64 専用）の設計・実装計画です。
 
 ---
+
+## 開発方針
+
+本体、テスト、形式検証、ベンチマークはすべてBloodで記述する。公式の純Bloodパッケージを使い、FFIを有効にしない。LeanとQuintは参考用のスキルだけを置き、ビルド・検証には導入しない。スキルに同梱された補助ツールは製品の依存に含めない。
+
+- **形式検証**　[公式の `pkg/verify`](https://github.com/anomalyco/blood/tree/v0.0.26/pkg/verify) をテスト専用依存にする。有限モデルから本体の純粋関数を呼び、状態・遷移の範囲を記録する。全探索の合格条件は `Proved`。探索打ち切りやサンプリングは区別し、ガードを外した変異で意図した反例が出ることも確かめる。
+- **PBT**　`std.Tape` と `blood test --fuzz` で課金、予算境界、モデル変換、分割されたSSE入力を検査する。失敗時は最小化した入力を回帰テストに残す。通常テストとリリースビルドのテストも別に実行する。
+- **性能**　`blood bench` でルーティング・予算予約・SSE中継を個別に測る。課金判定と予約計算はヒープ確保・バッファコピーともに0を目標とする。Linux AMD64の同一環境で、入力・並列度を揃えて中央値、p95、ピークRSSを比較する。ゲートウェイ全体では初回トークンまでの追加遅延と転送速度も測る。
+- **実験範囲**　[純BloodのTLS](https://github.com/anomalyco/blood/tree/v0.0.26/pkg/tls) と [`std.crypto`](https://github.com/anomalyco/blood/blob/v0.0.26/pkg/README.md) は未監査。ローカル実験に限定し、テストではモック上流とダミー認証情報を使う。証明書・ホスト名・有効期限の検証に失敗したら接続を中止する。
 
 ## 1. コンセプトとスコープ
 
@@ -33,7 +42,7 @@
 | 本体言語 | **Blood** (`anomalyco/blood` v0.0.26+) | GCなし・ライフタイム注釈なしのネイティブLinux AMD64バイナリ。`needs` エフェクトで純粋コアとI/Oをコンパイル時分離。Property-based test と `verify` モデル検査を標準搭載。 |
 | 組み込みDB | **Blood組み込み SQLite** (`pkg/sql` + `pkg/sql/sqlite` / `pkg/bsqlite`) | Blood製ネイティブSQLite。WAL＋並行WALリーダー・プール＋FIFOライタ調停＋`StmtCache.Lru`＋`sql.migrate`＋`sql"..."` パラメータ化クエリを単一言語・ゼロFFIで完結。 |
 | HTTP / SSE | Blood公式 `pkg/http` | HTTP/1.1・HTTP/2、境界付き増分 `http.SseParser`（UTF-8・行上限安全）、`http.sse_writer` を標準搭載。 |
-| 上流TLS | Blood公式 `pkg/tls/openssl` (OpenSSL 3) | 未監査の純Blood製TLSを避け、Linux専用の `tls.openssl`（OpenSSL 3 TLS 1.3）で上流HTTPSを安全に処理。 |
+| 上流TLS | Blood公式 `pkg/tls` | 純BloodのTLS 1.3とX.509検証を使用。平文への自動降格は禁止。 |
 | MCPサーバー | Blood公式 `pkg/mcp` | `2026-07-28`（Modern 世代）と `2025-11-25` / `2025-06-18`（Handshake 世代）のデュアル仕様を標準サポート。これに `2026-07-28` 準拠の Streamable HTTP トランスポート層（ヘッダ検証・SSE進捗・Origin検査）を載せる。 |
 | 暗号化 | Blood `std.crypto` + `std.Redacted` | 保存APIキー・OAuthリフレッシュトークンの AES-256-GCM 暗号化、定数時間比較、メモリ自動ゼロ化。 |
 
@@ -50,7 +59,7 @@ flowchart LR
         IN["Ingress + Allowlist検証\n/v1/chat/completions\n/v1/responses\n/v1/messages\n/v1beta/models/..."]
         SNAP["インメモリ設定スナップショット\n(Connections / Mappings / Cooldown状態)"]
         CORE["Pure Core (I/Oなし)\nAmpルーティング / LiteLLMクールダウン\nMagpie選択モード / プロトコル変換"]
-        OUT["Upstream Adapter (tls.openssl TLS 1.3)\nAPI Key / OAuth Refresh / CLI Bridge"]
+        OUT["Upstream Adapter (tls TLS 1.3)\nAPI Key / OAuth Refresh / CLI Bridge"]
     end
 
     subgraph ControlPlane["Control Plane (非同期 / 管理経路)"]
@@ -149,16 +158,17 @@ LiteLLM Router の実績ある `allowed_fails` / `cooldown_time` ルールを `(
 
 | 発生事象 | LiteLLM準拠のクールダウン動作 | フォールバック動作 |
 | :--- | :--- | :--- |
-| **`429 RateLimit` / `402 Quota` / ローカル予算上限到達** | `allowed_fails` を待たず **即時クールダウン**。`Retry-After` または `x-ratelimit-reset-*` / `anthropic-ratelimit-*` のリセット時刻まで正確に停止（ヘッダ欠落時は短期60秒 / クォータ系60分）。 | 次の適格アカウントへ自動フォールバック（リトライ履歴は上限4件のフラット配列）。 |
-| **`5xx` (500/502/503/504/529)・タイムアウト・SSE途中 `overloaded_error`** | 60秒スライディング窓で失敗数をカウントし、**`allowed_fails`（既定: 3回）到達で `cooldown_time`（既定: 60秒、連続時指数延長）クールダウンへ移行**。 | SSE開始前なら別アカウントへ即フォールバック。SSE送信開始後の途中エラーは部分出力を破棄して失敗計上し明示エラー返却。 |
+| **`429 RateLimit` / `402 Quota`** | `allowed_fails` を待たず **即時クールダウン**。`Retry-After` または `x-ratelimit-reset-*` / `anthropic-ratelimit-*` のリセット時刻まで正確に停止（ヘッダ欠落時は短期60秒 / クォータ系60分）。 | 次の適格アカウントへ自動フォールバック（リトライ履歴は上限4件のフラット配列）。 |
+| **`5xx` (500/502/503/504/529)・タイムアウト・SSE途中 `overloaded_error`** | 60秒スライディング窓で失敗数をカウントし、**`allowed_fails`（既定: 3回）到達で `cooldown_time`（既定: 60秒、連続時指数延長）クールダウンへ移行**。 | SSE開始前なら別アカウントへ即フォールバック。SSE送信開始後の障害は再試行せず、失敗を記録しエラーイベントまたは切断で終了。 |
 | **`401` / `403` 認証エラー** | OAuthなら1回だけ `SingleFlight` リフレッシュ試行。それでも失敗なら **即時クールダウン＋`auth_error` 状態マーク**。 | 次アカウントへフォールバック（ログ・MCPステータスで再認証を通知）。 |
 | **`400 BadRequest`** | クールダウン対象外（クライアント誤りのため）。 | フォールバックせず即座にクライアントへ返却。 |
 | **クールダウン復帰** | `cooldown_until` 経過で自動復帰（Half-Open 1リクエスト成功で正常化）。 | — |
 
 #### ④ コスト暴走ガード（Amp Precedence 保護ルール）
 - 各 Connection に `billing_kind`（`subscription` | `credits` | `free` | `paid`）と `allow_paid_fallback`（既定: `false`）を持たせます。
-- **Amp 準拠の安全ルール**: `subscription` / `free` / `credits` が上限到達した場合、同種（定額・無料・クレジット枠）の次アカウントへは自動で切り替えますが、**`allow_paid_fallback: true` を明示しない限り、勝手に従量課金 `paid` APIキーへはフォールバックしない**（意図しない課金を防止）。従量APIキー同士のフォールバック時は `max_cost_multiplier` 上限でガード可能。
-- 応答ヘッダに `x-vamp-connection`, `x-vamp-model`, `x-vamp-fallback-count`, `x-vamp-cost-usd` を付与。
+- **定額保護**　稼働状態やStickyで候補を絞る前に、設定上の主経路から課金許可を確定する。主経路が定額・無料・クレジットなら明示許可がない限り従量課金を全試行で除外する。429、5xx、認証失敗、既にクールダウン中の場合も同じ。従量経路間では `max_cost_multiplier` を適用する。
+- 日次・月次予算は全モデルで共有する。アカウント単位で上限確認と予約を不可分に行い、使用量の確定後に精算する。予算を使い切った場合は対象期間の更新まで停止する。
+- 応答ヘッダに `x-vamp-connection`, `x-vamp-model`, `x-vamp-fallback-count` を付与。費用は確定後に `get_usage` で参照する。
 
 ---
 
@@ -180,7 +190,7 @@ MCP トランスポートは **Streamable HTTP (`POST /mcp`)** に一本化し�
   - Claude Code / Cursor / Amp など既存 MCP クライアントが `initialize` を送ってきた場合は `2025-11-25` をネゴシエートし、暗号論的に安全な `MCP-Session-Id` 発行・検証、`notifications/initialized` 等への `202 Accepted`、`DELETE /mcp` でのセッション終了、`GET /mcp` への `405 Method Not Allowed` を仕様どおり処理。
 - **トランスポートセキュリティ（仕様 MUST 要件）**:
   - 全リクエストで `Origin` ヘッダを検証し、不正な `Origin` は HTTP `403 Forbidden` で拒否（DNSリバインディング防御）。
-  - デフォルト `127.0.0.1` のみ待受＋オプションで `Authorization: Bearer <VAMP_ADMIN_TOKEN>` 認証。
+  - `127.0.0.1` のみで待ち受け、すべての管理操作で `Authorization: Bearer <VAMP_ADMIN_TOKEN>` を必須とする。
 
 ### 5.2 提供 MCP ツール & リソース
 すべてのツールに厳格な `inputSchema` / `outputSchema`（`structuredContent`）を定義し、設定変更系ツールは SQLite 更新と同時にデータプレーンのインメモリ・スナップショットを即座にアトミック更新します。
@@ -188,8 +198,8 @@ MCP トランスポートは **Streamable HTTP (`POST /mcp`)** に一本化し�
 | カテゴリ | ツール名 | 役割 |
 | :--- | :--- | :--- |
 | アカウント管理 | `list_connections` | 全アカウント（APIキー＋サブスク）を優先度順・状態・クールダウン・マスク済みキー・当月Usage付きで一覧取得 |
-| アカウント管理 | `add_connection` | APIキー／Custom URL アカウント登録（`api_key_env` 参照 or 直接 `api_key` 指定） |
-| アカウント管理 | `update_connection` | マッピング・優先度・ヘッダ・課金種別・フォールバック方針・認証情報の更新 |
+| アカウント管理 | `add_connection` | ローカルで事前登録した認証情報の参照IDと許可済みの送信先を組にして指定。MCPから任意の環境変数や秘密値を渡せないようにする。 |
+| アカウント管理 | `update_connection` | マッピング・優先度・課金種別・フォールバック方針の更新。認証情報と送信先の制約は登録時と同じ。認証ヘッダの上書きは禁止。 |
 | アカウント管理 | `remove_connection` | アカウント削除 |
 | サブスク連携 | `import_cli_subscriptions` | ローカルの `~/.codex/auth.json` / `~/.claude/.credentials.json` / `~/.gemini/oauth_creds.json` 等を検出して安全にインポート |
 | サブスク連携 | `start_subscription_login` / `complete_subscription_login` | ChatGPT / Claude / Gemini の OAuth / Device-Code ログインURL発行と完了登録 |
@@ -217,7 +227,7 @@ MCP トランスポートは **Streamable HTTP (`POST /mcp`)** に一本化し�
 - 主要テーブル: `connections`, `oauth_tokens`（暗号化済み access/refresh token・有効期限・アカウント識別子）, `account_limits`, `account_runtime_state`, `usage_events`, `model_catalog`, `routing_settings`, `audit_log`。
 
 ### セキュリティ（個人用 Credential Vault）
-- 既定 `127.0.0.1:8787` バインド（外部公開時は任意の `VAMP_CLIENT_TOKEN` / `VAMP_ADMIN_TOKEN` を `std.crypto.ct_eq` で検証）。
+- ループバック限定。推論には `VAMP_CLIENT_TOKEN`、管理には `VAMP_ADMIN_TOKEN` を必須とする。未設定、空文字、同一値なら起動しない。各経路は対応するトークンだけを定数時間比較で検証する。
 - APIキー・OAuthトークンは `VAMP_MASTER_KEY` または `0600` 鍵ファイル（`~/.config/vamp/master.key`）で AES-256-GCM 暗号化（Fail-Closed）。
 - 厳格な Allowlist JSON パース（ユーザーリクエストから上流URL/認証/ログ先の上書き不可）。
 - Egress ホワイトリスト（プライベートIP・クラウドメタデータIP `169.254.169.254` 等を既定ブロック、ローカル推論のみ `allow_private_host: true` で許可）。
@@ -229,7 +239,7 @@ MCP トランスポートは **Streamable HTTP (`POST /mcp`)** に一本化し�
 
 ```text
 upamune/vamp/
-├── package.blood                 # Blood パッケージ定義 (http, tls.openssl, sql, sql.sqlite, mcp, crypto)
+├── package.blood                 # Blood パッケージ定義 (http, tls, sql, sql.sqlite, mcp, std.crypto)
 ├── Makefile                      # blood check / test / lint / build ショートカット
 └── src/
     ├── main.blood                # CLI (serve / login / import / status / usage / graph / check)
@@ -253,7 +263,7 @@ upamune/vamp/
     │   └── gemini_sub.blood      # Gemini サブスク (Code Assist OAuth + ~/.gemini/oauth_creds.json)
     ├── proxy/                    # HTTP データプレーン
     │   ├── server.blood          # BoundServer (/v1/*, /v1beta/*, /mcp, /healthz)
-    │   ├── upstream.blood        # tls.openssl (TLS 1.3) 上流クライアント + Egress検証 + LLMタイムアウト
+    │   ├── upstream.blood        # tls (TLS 1.3) 上流クライアント + Egress検証 + LLMタイムアウト
     │   ├── sse.blood             # http.SseParser / sse_writer 中継 + usage抽出 + overloaded_error検知
     │   └── executor.blood        # フォールバック実行ループ・レート制限ヘッダ解析・自動クールダウン
     └── mcp/                      # 組み込み Streamable HTTP MCP サーバー (pkg/mcp)
@@ -269,14 +279,14 @@ upamune/vamp/
 各フェーズごとに `blood check` / `blood test` / `blood build` 通過を確認し、動作する垂直スライスを `main` へプッシュしていきます。
 
 1. **Phase 0: Blood 環境構築 & プロジェクト雛形**
-   - Linux AMD64 環境へ Blood `v0.0.26` を導入し、`http`, `tls.openssl`, `sql`, `sql.sqlite`, `mcp`, `crypto` がすべてビルド＆テスト通過する雛形を作成・プッシュ。
+   - Linux AMD64 環境へ Blood `v0.0.26` を導入し、`http`, `tls`, `sql`, `sql.sqlite`, `mcp`, `std.crypto` がすべてビルド＆テスト通過する雛形を作成・プッシュ。
 2. **Phase 1: Pure Core（Ampルーティング・LiteLLMクールダウン・Magpie選択モード）**
    - Ampモデルマッピング DSL、優先度・Sticky・`order`/`smart`/`least-used` 選択、LiteLLM式 `allowed_fails` / `cooldown_time`、RPM/TPM トークンバケットを純粋コアとして実装。
    - Property-Based Testing（`--fuzz`）と `verify` モデル検査で、定額保護・クールダウン遷移・優先度不変条件を検証。
 3. **Phase 2: `bsqlite` 永続化・Vault暗号化・ホットリロード基盤**
    - `sql.sqlite`（WAL + Reader Pool）スキーママイグレーション、AES-256-GCM 暗号化（APIキー＆OAuthトークン）、ロックフリー設定スナップショット＆非同期バッチ Usage ライターを実装。
 4. **Phase 3: HTTP データプレーン & APIキー系マルチプロトコル中継・自動フォールバック**
-   - `/v1/chat/completions`, `/v1/responses`, `/v1/messages`, `/v1beta/models/...`, `/v1/models` の受付、同一プロトコル透過＆異種プロトコル変換、`tls.openssl` 上流クライアント、SSE中継（`usage` 抽出・`overloaded_error` 検知）、429/5xx/予算上限の自動クールダウン＆フォールバックを実装。
+   - `/v1/chat/completions`, `/v1/responses`, `/v1/messages`, `/v1beta/models/...`, `/v1/models` の受付、同一プロトコル透過＆異種プロトコル変換、`tls` 上流クライアント、SSE中継（`usage` 抽出・`overloaded_error` 検知）、429/5xx/予算上限の自動クールダウン＆フォールバックを実装。
 5. **Phase 4: サブスクリプション認証バックエンド（ChatGPT / Claude / Gemini）**
    - 共通 OAuth PKCE / Device Code / `SingleFlight` リフレッシュ基盤を実装。
    - ChatGPT (`codex_sub`: OAuth + `~/.codex/auth.json` インポート + 5h/週次枠追跡)、Claude (`claude_sub`: `setup-token` / `.credentials.json` + T3 Code/Magpie式 `claude` CLI ブリッジ)、Gemini (`gemini_sub`: AI Credits キー対応 + Code Assist OAuth / `~/.gemini/oauth_creds.json` インポート) を実装。
