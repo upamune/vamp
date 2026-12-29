@@ -1,0 +1,288 @@
+# `vamp` 設計・実装計画書（確定版）
+
+**100% Blood言語 × Blood組み込みSQLite (`bsqlite` / `sql.sqlite`) × Amp風ルーティング（APIキー＋主要サブスクリプション） × 最新MCP Streamable HTTP (`2026-07-28` / `2025-11-25`)** による、個人用・超軽量・高パフォーマンス LLM ゲートウェイ（Linux AMD64 専用）の設計・実装計画です。
+
+---
+
+## 1. コンセプトとスコープ
+
+### 目指す体験
+1. **1つのエンドポイントで全モデル利用**: Claude Code / Codex / T3 Code / Cursor / Amp / 各種SDK を `http://127.0.0.1:8787` に向けるだけで、登録済みの全プロバイダー・全アカウントのモデルを透過的に利用可能。
+2. **APIキー中心 ＋ ChatGPT / Claude / Gemini サブスクリプション対応**:
+   - メイン軸は各社 **APIキー**（Anthropic / OpenAI / Gemini AI Studio / OpenRouter / Custom URL 等、同一プロバイダーの複数アカウント登録可）。
+   - さらに **Amp / T3 Code / Magpie / CLIProxyAPI** の手法を取り入れ、**ChatGPT (Codex) / Claude / Gemini のサブスクリプションアカウント**も複数登録してAPIキーと統一的にルーティング・フェイルオーバー可能にする。
+3. **Amp風の直感的なルーティング**: 優先度リスト（上から順に `0, 1, 2...`）＋ 1行1ルールのモデルマッピング（`*/*`, `-exclude`, `-> remap`、最後のマッチが勝つ）＋ ルーティンググラフによる可視化。
+4. **実績ある標準フォールバック＆アカウント選択ロジック**: **Amp（優先順位・Sticky・定額保護）＋ LiteLLM Router（`allowed_fails` / `cooldown_time` / 429即時クールダウン）＋ Magpie（`order` / `smart` / `least-used`）** の組み合わせを採用。
+5. **最新仕様準拠の組み込み Streamable HTTP MCP サーバー**: ゲートウェイ自身の `POST /mcp` が **MCP `2026-07-28`（Modern ステートレス）および `2025-11-25`（現行クライアント互換）の Streamable HTTP** を実装し、AIエージェント自身がアカウント登録・設定・疎通確認・Usage分析を完結可能。
+
+### 個人用だからこそ切るもの（Non-Goals）
+- マルチテナント RBAC / SSO・SCIM / 組織課金 / 管理用Web UI（操作は **Streamable HTTP MCP + CLI** に集約）
+- Stdio MCP モード（Streamable HTTP `POST /mcp` に一本化）
+- Kubernetes CRD / Envoy `ext_proc` / Redis・PostgreSQL 等の外部ミドルウェア
+- セマンティックキャッシュ（埋め込み・ベクトルDB）・ONNX分類器・Presidio NER・LLM-as-a-Judge
+- macOS / Windows / ARM64 対応（**Linux x86_64 専用**）
+- 動的コード評価（`eval` 相当 — CVE-2026-40217 クラスの構造的排除）
+
+---
+
+## 2. 技術スタックと全体アーキテクチャ
+
+### 採用技術（100% Pure Blood + 公式パッケージ）
+| レイヤー | 採用技術 | 選定理由 |
+| :--- | :--- | :--- |
+| 本体言語 | **Blood** (`anomalyco/blood` v0.0.26+) | GCなし・ライフタイム注釈なしのネイティブLinux AMD64バイナリ。`needs` エフェクトで純粋コアとI/Oをコンパイル時分離。Property-based test と `verify` モデル検査を標準搭載。 |
+| 組み込みDB | **Blood組み込み SQLite** (`pkg/sql` + `pkg/sql/sqlite` / `pkg/bsqlite`) | Blood製ネイティブSQLite。WAL＋並行WALリーダー・プール＋FIFOライタ調停＋`StmtCache.Lru`＋`sql.migrate`＋`sql"..."` パラメータ化クエリを単一言語・ゼロFFIで完結。 |
+| HTTP / SSE | Blood公式 `pkg/http` | HTTP/1.1・HTTP/2、境界付き増分 `http.SseParser`（UTF-8・行上限安全）、`http.sse_writer` を標準搭載。 |
+| 上流TLS | Blood公式 `pkg/tls/openssl` (OpenSSL 3) | 未監査の純Blood製TLSを避け、Linux専用の `tls.openssl`（OpenSSL 3 TLS 1.3）で上流HTTPSを安全に処理。 |
+| MCPサーバー | Blood公式 `pkg/mcp` | `2026-07-28`（Modern 世代）と `2025-11-25` / `2025-06-18`（Handshake 世代）のデュアル仕様を標準サポート。これに `2026-07-28` 準拠の Streamable HTTP トランスポート層（ヘッダ検証・SSE進捗・Origin検査）を載せる。 |
+| 暗号化 | Blood `std.crypto` + `std.Redacted` | 保存APIキー・OAuthリフレッシュトークンの AES-256-GCM 暗号化、定数時間比較、メモリ自動ゼロ化。 |
+
+### システム構成図（Data Plane / Control Plane 分離）
+
+```mermaid
+flowchart LR
+    subgraph Clients["クライアント / AIエージェント"]
+        C1["Claude Code / Codex / T3 Code / Amp / SDK"]
+        C2["AI Agent (MCP Streamable HTTP Client)"]
+    end
+
+    subgraph DataPlane["Data Plane (Blood HTTP Reactor - ホットパス)"]
+        IN["Ingress + Allowlist検証\n/v1/chat/completions\n/v1/responses\n/v1/messages\n/v1beta/models/..."]
+        SNAP["インメモリ設定スナップショット\n(Connections / Mappings / Cooldown状態)"]
+        CORE["Pure Core (I/Oなし)\nAmpルーティング / LiteLLMクールダウン\nMagpie選択モード / プロトコル変換"]
+        OUT["Upstream Adapter (tls.openssl TLS 1.3)\nAPI Key / OAuth Refresh / CLI Bridge"]
+    end
+
+    subgraph ControlPlane["Control Plane (非同期 / 管理経路)"]
+        MCP["組み込み MCP サーバー (POST /mcp)\nStreamable HTTP 2026-07-28 & 2025-11-25"]
+        CLI["vamp CLI\nserve / login / import / status / usage / graph"]
+        FLUSH["非同期Usageバッチライター\n(Channel -> sql.batch / tx)"]
+    end
+
+    subgraph Store["Persistence (Blood組み込み bsqlite / sql.sqlite)"]
+        DB["sql.sqlite.Open (WAL + Reader Pool)\nconnections / oauth_tokens\nusage_events / account_state / audit_log"]
+        VAULT["Master Key (env / 0600 keyfile)\nAES-256-GCM (Fail-Closed)"]
+    end
+
+    subgraph Upstreams["上流プロバイダー (APIキー + サブスク複数アカウント)"]
+        U1["API Key群\nAnthropic / OpenAI / Gemini / OpenRouter / Custom"]
+        U2["ChatGPT Sub (Codex OAuth)\nAccount A / B"]
+        U3["Claude Sub (OAuth / Local CLI Bridge)\nAccount A / B"]
+        U4["Gemini Sub (AI Credits Key / Code Assist OAuth)\nAccount A / B"]
+    end
+
+    C1 --> IN
+    IN --> CORE
+    SNAP -.-> CORE
+    CORE --> OUT
+    OUT --> U1
+    OUT --> U2
+    OUT --> U3
+    OUT --> U4
+    OUT -. "usage / ratelimitヘッダ通知" .-> FLUSH
+
+    C2 --> MCP
+    MCP --> DB
+    CLI --> DB
+    MCP -. "設定変更 -> アトミックReload" .-> SNAP
+    FLUSH --> DB
+    VAULT -.-> DB
+```
+
+---
+
+## 3. プロバイダー認証設計（APIキー中心 ＋ サブスクリプション対応）
+
+すべてのアカウントを統一的な `Connection` として扱い、認証・転送方式をプラガブルな `AuthBackend` として分離します。
+
+### 3.1 APIキー系（ファーストクラス・コア）
+| 種別 | ワイヤー形式 | 複数アカウント | 備考 |
+| :--- | :--- | :--- | :--- |
+| `anthropic` | `anthropic-messages` (`/v1/messages`) | 何個でも可 | Prompt Caching・Extended Thinking・Tool Use をゼロロス透過 |
+| `openai` | `openai-responses` / `openai-chat` | 何個でも可 | Codex（Responses API）と従来 Chat Completions 両対応 |
+| `google` | `google-genai` (`/v1beta/models/...`) | 何個でも可 | **Google AI Pro / Ultra の月次 Gemini API クレジット付きキー**（Amp推奨方式）もそのままネイティブ動作 |
+| `openrouter` / `groq` / `deepseek` / `xai` / `custom` | 4形式から選択 | 何個でも可 | ローカル Ollama / vLLM 等も `allow_private_host: true` で登録可 |
+
+### 3.2 サブスクリプション系（Amp / T3 Code / Magpie / CLIProxyAPI 方式）
+サブスクリプションは各社仕様差があるため、**実績ある認証インポート＆OAuth・ブリッジ方式**を組み込みます。すべてのトークンは `bsqlite` 内に AES-256-GCM で暗号化保存し、単一フライト（`std.sync.SingleFlight`）で安全に自動リフレッシュします。
+
+| サブスクリプション | 認証・登録手段（複数アカウント対応） | 転送バックエンド＆残枠把握 |
+| :--- | :--- | :--- |
+| **ChatGPT (Plus / Pro / Codex)** | ① `vamp login codex`（PKCE / Device Code OAuth）<br>② 既存の `~/.codex/auth.json` インポート（T3 Code / Magpie / CLIProxyAPI 互換） | `chatgpt.com/backend-api/codex/responses`（Responses API 形式）へ転送。トークン自動リフレッシュ＋利用上限ウィンドウ（5時間窓・週次窓）とリセット時刻を捕捉して `smart` ルーティングへ反映。 |
+| **Claude (Pro / Max)** | ① `claude-oauth`: `claude setup-token` または `~/.claude/.credentials.json` インポート（Amp 互換）<br>② `claude-cli`（**T3 Code / Magpie 方式**）: ローカル公式 `claude` CLI バイナリをアカウント別 `CLAUDE_CONFIG_DIR` で駆動する安全ブリッジ（Anthropic の直接OAuth制限変更にも耐性あり） | `claude-oauth` は Anthropic Messages API へ直接転送し `anthropic-ratelimit-*` ヘッダから5時間/週次残枠を収集。`claude-cli` は公式バイナリ経由で実行し、ゲートウェイの統一インターフェース（SSE/Tool対応）へ正規化。 |
+| **Gemini (Google AI Pro / Ultra / Code Assist)** | ① **Google AI Pro/Ultra 月次 API クレジット付き API キー**（最も安定・画像生成も対応・Amp推奨）<br>② `gemini-oauth`: `vamp login gemini`（OAuth PKCE）または `~/.gemini/oauth_creds.json` インポート（CLIProxyAPI / Gemini CLI / Code Assist 互換） | ①は通常の `google-genai` として高速転送。②は Google Cloud Code Assist / Gemini CLI サブスクリプションエンドポイントへ自動リフレッシュ付きで転送し、429 / クォータリセットをアカウント単位で追跡。 |
+
+> [!NOTE]
+> サブスクリプションの OAuth フロー（ブラウザ起動や Device Code 承認）は CLI（`vamp login ...` / `vamp import ...`）で初回登録するか、MCP ツール（`start_subscription_login` が認証URL/Device Codeを返しユーザーがブラウザ承認 → `complete_subscription_login` で完了）からも完結できるようにします。
+
+---
+
+## 4. Amp風ルーティング & 有名ゲートウェイ標準のフォールバックロジック
+
+### 4.1 Amp互換 モデルマッピング文法（各 Connection に設定）
+```text
+*/*                                  # 全モデルを対象
+-anthropic/*                         # Anthropic系を除外
+anthropic/claude-sonnet-4-6          # Sonnet 4.6だけ再許可
+moonshotai/kimi-k3 -> kimi-k3-turbo  # 一致時に上流モデルIDをリマップ
+```
+- `#` コメント、空行無視、`*` ワイルドカード（`openai/*`, `*-mini`, `*/*`）、先頭 `-` 除外、**最後のマッチが勝つ（Last-match-wins）**。
+- 完全一致許可行のみ `-> upstream_model_id` でリマップ可能。
+- プレフィックスなしモデル名（例: `claude-opus-4-6`）も組み込みカタログと登録マッピングから `anthropic/claude-opus-4-6` へ自動正規化。
+- **同一プロトコル時はゼロロス透過（Passthrough）**、**異種プロトコル時は純粋コアで相互変換**（OpenAI Chat ↔ OpenAI Responses ↔ Anthropic Messages ↔ Gemini、`reasoning effort` マッピング含む）。
+
+### 4.2 フォールバック＆アカウント選択ロジック（Amp × LiteLLM Router × Magpie）
+独自ルールを発明せず、実績ある3つの有名ロジックを組み合わせて分かりやすく提供します。
+
+#### ① アカウント選択モード（モデル/ルート単位またはグローバル既定で選択可）
+| モード | 由来 | 動作 | 向いている用途 |
+| :--- | :--- | :--- | :--- |
+| **`order`**（既定） | **Amp Model Routing** | 優先度（`0, 1, 2...`）の若い順に使い切り、上限・クールダウン時のみ次へフォールバック。 | 最も直感的。「まずサブスクA → サブスクB → クレジットキー → 従量APIキー」の明確な順列運用。 |
+| **`smart`** | **Magpie (`routing=smart`)** | 対象候補（特に複数サブスク）のうち、残枠があり**リセット時刻が最も近いアカウント**を優先消費し、5時間/週次リセット時の枠の無駄を最小化。 | Claude / ChatGPT / Gemini のサブスクを複数持っている場合に最強。 |
+| **`least-used`** | **LiteLLM (`usage-based-routing`) / Magpie (`usage`)** | 直近ウィンドウの使用率（RPM/TPM・当日使用量比率）が最も低いアカウントを選択。 | 複数APIキーでレート制限を均等分散したい場合。 |
+
+#### ② 会話の張り付き（Sticky Session — Amp / Magpie 方式）
+- `x-amp-thread-id` / `x-session-id`（または会話識別ヘッダ）が存在する場合、同一スレッドは初回に応答したアカウントへ固定し、上流の Prompt Cache ヒット率を最大化。そのアカウントが上限・クールダウンになった時点でのみ次アカウントへ引き継ぐ。
+
+#### ③ 障害・上限検知＆クールダウン（LiteLLM Router 標準ロジック）
+LiteLLM Router の実績ある `allowed_fails` / `cooldown_time` ルールを `(connection × model)` 粒度で採用します：
+
+| 発生事象 | LiteLLM準拠のクールダウン動作 | フォールバック動作 |
+| :--- | :--- | :--- |
+| **`429 RateLimit` / `402 Quota` / ローカル予算上限到達** | `allowed_fails` を待たず **即時クールダウン**。`Retry-After` または `x-ratelimit-reset-*` / `anthropic-ratelimit-*` のリセット時刻まで正確に停止（ヘッダ欠落時は短期60秒 / クォータ系60分）。 | 次の適格アカウントへ自動フォールバック（リトライ履歴は上限4件のフラット配列）。 |
+| **`5xx` (500/502/503/504/529)・タイムアウト・SSE途中 `overloaded_error`** | 60秒スライディング窓で失敗数をカウントし、**`allowed_fails`（既定: 3回）到達で `cooldown_time`（既定: 60秒、連続時指数延長）クールダウンへ移行**。 | SSE開始前なら別アカウントへ即フォールバック。SSE送信開始後の途中エラーは部分出力を破棄して失敗計上し明示エラー返却。 |
+| **`401` / `403` 認証エラー** | OAuthなら1回だけ `SingleFlight` リフレッシュ試行。それでも失敗なら **即時クールダウン＋`auth_error` 状態マーク**。 | 次アカウントへフォールバック（ログ・MCPステータスで再認証を通知）。 |
+| **`400 BadRequest`** | クールダウン対象外（クライアント誤りのため）。 | フォールバックせず即座にクライアントへ返却。 |
+| **クールダウン復帰** | `cooldown_until` 経過で自動復帰（Half-Open 1リクエスト成功で正常化）。 | — |
+
+#### ④ コスト暴走ガード（Amp Precedence 保護ルール）
+- 各 Connection に `billing_kind`（`subscription` | `credits` | `free` | `paid`）と `allow_paid_fallback`（既定: `false`）を持たせます。
+- **Amp 準拠の安全ルール**: `subscription` / `free` / `credits` が上限到達した場合、同種（定額・無料・クレジット枠）の次アカウントへは自動で切り替えますが、**`allow_paid_fallback: true` を明示しない限り、勝手に従量課金 `paid` APIキーへはフォールバックしない**（意図しない課金を防止）。従量APIキー同士のフォールバック時は `max_cost_multiplier` 上限でガード可能。
+- 応答ヘッダに `x-vamp-connection`, `x-vamp-model`, `x-vamp-fallback-count`, `x-vamp-cost-usd` を付与。
+
+---
+
+## 5. 最新仕様準拠 Streamable HTTP MCP サーバー設計 (`POST /mcp`)
+
+MCP トランスポートは **Streamable HTTP (`POST /mcp`)** に一本化し、Blood 公式の `pkg/mcp` と `pkg/http` を使って **最新 MCP `2026-07-28` 仕様** と **現行 `2025-11-25` クライアント互換** の両方を厳密に実装します。
+
+### 5.1 プロトコル仕様準拠（`2026-07-28` & `2025-11-25` デュアル世代）
+- **Modern 世代（`2026-07-28` — ステートレス・ハンドシェイク不要）**:
+  - `server/discover` による機能ディスカバリ、セッションレス実行。
+  - **必須ヘッダ厳格検証**:
+    - `MCP-Protocol-Version: 2026-07-28`（ボディ `_meta["io.modelcontextprotocol/protocolVersion"]` と一致チェック。不一致時は HTTP 400 + JSON-RPC `-32020 HeaderMismatch`、未対応バージョンは HTTP 400 + `-32022 UnsupportedProtocolVersion` と対応版配列を返却）
+    - `Mcp-Method`（全リクエスト必須、ボディ `method` と一致検証）
+    - `Mcp-Name`（`tools/call`, `resources/read`, `prompts/get` で必須、`=?base64?...?=` センチネル復号対応＋ボディと一致検証）
+    - 未実装メソッドは HTTP 404 + JSON-RPC `-32601 Method not found`
+  - **最新レスポンスエンベロープ**: `"resultType": "complete"`, `_meta["io.modelcontextprotocol/serverInfo"]`, キャッシュ可能メソッド（`server/discover`, `tools/list`, `resources/list`, `resources/read`）の `ttlMs` / `cacheScope: "private"`、`outputSchema` + `structuredContent` の構造化返却に対応。
+  - **リクエストスコープ SSE ストリーミング**: 通常ツールは `Content-Type: application/json`、長時間実行ツール（`check_access` 等）でクライアントが `Accept: application/json, text/event-stream` と `_meta.progressToken` を指定した場合は `Content-Type: text/event-stream` + `X-Accel-Buffering: no` で `notifications/progress` を逐次流し最終レスポンスでクローズ（クライアント切断＝キャンセルとして処理）。
+- **Handshake 世代互換（`2025-11-25` / `2025-06-18`）**:
+  - Claude Code / Cursor / Amp など既存 MCP クライアントが `initialize` を送ってきた場合は `2025-11-25` をネゴシエートし、暗号論的に安全な `MCP-Session-Id` 発行・検証、`notifications/initialized` 等への `202 Accepted`、`DELETE /mcp` でのセッション終了、`GET /mcp` への `405 Method Not Allowed` を仕様どおり処理。
+- **トランスポートセキュリティ（仕様 MUST 要件）**:
+  - 全リクエストで `Origin` ヘッダを検証し、不正な `Origin` は HTTP `403 Forbidden` で拒否（DNSリバインディング防御）。
+  - デフォルト `127.0.0.1` のみ待受＋オプションで `Authorization: Bearer <VAMP_ADMIN_TOKEN>` 認証。
+
+### 5.2 提供 MCP ツール & リソース
+すべてのツールに厳格な `inputSchema` / `outputSchema`（`structuredContent`）を定義し、設定変更系ツールは SQLite 更新と同時にデータプレーンのインメモリ・スナップショットを即座にアトミック更新します。
+
+| カテゴリ | ツール名 | 役割 |
+| :--- | :--- | :--- |
+| アカウント管理 | `list_connections` | 全アカウント（APIキー＋サブスク）を優先度順・状態・クールダウン・マスク済みキー・当月Usage付きで一覧取得 |
+| アカウント管理 | `add_connection` | APIキー／Custom URL アカウント登録（`api_key_env` 参照 or 直接 `api_key` 指定） |
+| アカウント管理 | `update_connection` | マッピング・優先度・ヘッダ・課金種別・フォールバック方針・認証情報の更新 |
+| アカウント管理 | `remove_connection` | アカウント削除 |
+| サブスク連携 | `import_cli_subscriptions` | ローカルの `~/.codex/auth.json` / `~/.claude/.credentials.json` / `~/.gemini/oauth_creds.json` 等を検出して安全にインポート |
+| サブスク連携 | `start_subscription_login` / `complete_subscription_login` | ChatGPT / Claude / Gemini の OAuth / Device-Code ログインURL発行と完了登録 |
+| 優先度・状態 | `set_priority` | 優先度変更（`0` = 最優先、他を自動シフト） |
+| 優先度・状態 | `set_connection_state` | `activate` / `deactivate` / `pause`（期限指定可）/ `resume` |
+| ルーティング設定 | `set_routing_policy` | 選択モード（`order` / `smart` / `least-used`）、LiteLLMクールダウン設定（`allowed_fails` / `cooldown_sec`）、Sticky設定を変更 |
+| ルーティング検証 | `get_routing_graph` | 全モデルの「主経路 → フォールバック経路」の解決グラフを取得 |
+| ルーティング検証 | `explain_route` | 特定 `model`（＋任意で `protocol` / `thread_id`）の選択理由・リマップ後ID・フォールバック候補をドライラン表示 |
+| 疎通テスト | `check_access` | 指定アカウントまたは `provider/model` にライブ疎通テストを実行し、実担当アカウント・応答モデル・レイテンシを返却（SSE進捗通知対応） |
+| Usage・上限 | `get_usage` | 期間別・アカウント別・モデル別のトークン数・推定コスト（USD）・キャッシュヒット率・429/フォールバック回数を集計 |
+| Usage・上限 | `get_limits_status` | 各アカウントの予算残・サブスク5時間/週次残枠・上流レート制限ヘッダ・クールダウン解除予定時刻を表示 |
+| Usage・上限 | `set_account_limits` | RPM/ITPM/OTPM・日次/月次予算上限・`allow_paid_fallback`・`max_cost_multiplier` を設定 |
+| 診断 | `get_recent_requests` | 直近リクエストのメタデータ（担当アカウント・フォールバック履歴・TTFT・トークン・エラー種別、本文なし） |
+
+**MCP リソース**: `vamp://connections`, `vamp://routing/graph`, `vamp://usage/summary`, `vamp://limits/status`
+
+---
+
+## 6. Blood組み込み SQLite (`bsqlite` / `sql.sqlite`) & セキュリティ設計
+
+### データベース構成
+- 単一の `sql.sqlite.Open` プールをタスク共有（WAL モード + 並行リーダー4本 + FIFO ライタ調停 + `busy_ms: 5000` + `StmtCache.Lru { cap: 64 }`）。
+- ホットパスはインメモリ・スナップショットのみで完結し、Usage とランタイム状態はバックグラウンドのバッチライター（`sql.batch()` + `sql.tx_retry`）で非同期永続化。
+- すべて `sql"..."` パラメータ化クエリ・`@derive(sql.Table)`・`sql.migrate` のみ使用（SQLi 構造的排除）。
+- 主要テーブル: `connections`, `oauth_tokens`（暗号化済み access/refresh token・有効期限・アカウント識別子）, `account_limits`, `account_runtime_state`, `usage_events`, `model_catalog`, `routing_settings`, `audit_log`。
+
+### セキュリティ（個人用 Credential Vault）
+- 既定 `127.0.0.1:8787` バインド（外部公開時は任意の `VAMP_CLIENT_TOKEN` / `VAMP_ADMIN_TOKEN` を `std.crypto.ct_eq` で検証）。
+- APIキー・OAuthトークンは `VAMP_MASTER_KEY` または `0600` 鍵ファイル（`~/.config/vamp/master.key`）で AES-256-GCM 暗号化（Fail-Closed）。
+- 厳格な Allowlist JSON パース（ユーザーリクエストから上流URL/認証/ログ先の上書き不可）。
+- Egress ホワイトリスト（プライベートIP・クラウドメタデータIP `169.254.169.254` 等を既定ブロック、ローカル推論のみ `allow_private_host: true` で許可）。
+- プライバシー既定 `NO_CONTENT`（プロンプト・応答本文はDB/ログに保存しない）。
+
+---
+
+## 7. リポジトリ構成（100% Pure Blood）
+
+```text
+upamune/vamp/
+├── package.blood                 # Blood パッケージ定義 (http, tls.openssl, sql, sql.sqlite, mcp, crypto)
+├── Makefile                      # blood check / test / lint / build ショートカット
+└── src/
+    ├── main.blood                # CLI (serve / login / import / status / usage / graph / check)
+    ├── core/                     # 純粋コア（I/Oなし — property test & verify 対象）
+    │   ├── mapping.blood         # Amp風モデルマッピングパーサー＆評価器
+    │   ├── router.blood          # Amp優先度 + Magpie(order/smart/least-used) + Sticky + Graph
+    │   ├── cooldown.blood        # LiteLLM方式 allowed_fails / cooldown_time / 429即時停止
+    │   ├── ratelimit.blood       # RPM/ITPM/OTPM トークンバケット（事前予約＆usage精算）
+    │   ├── protocol.blood        # OpenAI Chat / Responses / Anthropic / Gemini 変換 + reasoning effort
+    │   └── pricing.blood         # モデルカタログ＆マイクロUSDコスト計算
+    ├── store/                    # Blood組み込み SQLite (sql.sqlite / bsqlite) & Vault
+    │   ├── db.blood              # sql.sqlite.Open (WAL + Reader Pool) 初期化
+    │   ├── migrations.blood      # sql.migrate スキーマ定義
+    │   ├── vault.blood           # AES-256-GCM 暗号化（APIキー・OAuthトークン、Fail-Closed）
+    │   ├── repo.blood            # connections / tokens / usage / limits / audit リポジトリ
+    │   └── snapshot.blood        # ホットパス用インメモリ・スナップショット＆非同期Usageライター
+    ├── auth/                     # 認証バックエンド群
+    │   ├── oauth.blood           # 共通 OAuth PKCE / Device Code / SingleFlight 自動リフレッシュ
+    │   ├── codex_sub.blood       # ChatGPT サブスク (Codex OAuth + ~/.codex/auth.json インポート)
+    │   ├── claude_sub.blood      # Claude サブスク (OAuth/setup-token + T3 Code/Magpie式 CLIブリッジ)
+    │   └── gemini_sub.blood      # Gemini サブスク (Code Assist OAuth + ~/.gemini/oauth_creds.json)
+    ├── proxy/                    # HTTP データプレーン
+    │   ├── server.blood          # BoundServer (/v1/*, /v1beta/*, /mcp, /healthz)
+    │   ├── upstream.blood        # tls.openssl (TLS 1.3) 上流クライアント + Egress検証 + LLMタイムアウト
+    │   ├── sse.blood             # http.SseParser / sse_writer 中継 + usage抽出 + overloaded_error検知
+    │   └── executor.blood        # フォールバック実行ループ・レート制限ヘッダ解析・自動クールダウン
+    └── mcp/                      # 組み込み Streamable HTTP MCP サーバー (pkg/mcp)
+        ├── http_transport.blood  # 2026-07-28 & 2025-11-25 Streamable HTTP + ヘッダ検証 + Origin検査 + SSE進捗
+        ├── server.blood          # カタログ・ツール・リソース登録とディスパッチ
+        └── tools.blood           # 全管理・診断・サブスク連携ツールの実装
+```
+
+---
+
+## 8. 段階的実装ロードマップ（`main` へ順次プッシュ）
+
+各フェーズごとに `blood check` / `blood test` / `blood build` 通過を確認し、動作する垂直スライスを `main` へプッシュしていきます。
+
+1. **Phase 0: Blood 環境構築 & プロジェクト雛形**
+   - Linux AMD64 環境へ Blood `v0.0.26` を導入し、`http`, `tls.openssl`, `sql`, `sql.sqlite`, `mcp`, `crypto` がすべてビルド＆テスト通過する雛形を作成・プッシュ。
+2. **Phase 1: Pure Core（Ampルーティング・LiteLLMクールダウン・Magpie選択モード）**
+   - Ampモデルマッピング DSL、優先度・Sticky・`order`/`smart`/`least-used` 選択、LiteLLM式 `allowed_fails` / `cooldown_time`、RPM/TPM トークンバケットを純粋コアとして実装。
+   - Property-Based Testing（`--fuzz`）と `verify` モデル検査で、定額保護・クールダウン遷移・優先度不変条件を検証。
+3. **Phase 2: `bsqlite` 永続化・Vault暗号化・ホットリロード基盤**
+   - `sql.sqlite`（WAL + Reader Pool）スキーママイグレーション、AES-256-GCM 暗号化（APIキー＆OAuthトークン）、ロックフリー設定スナップショット＆非同期バッチ Usage ライターを実装。
+4. **Phase 3: HTTP データプレーン & APIキー系マルチプロトコル中継・自動フォールバック**
+   - `/v1/chat/completions`, `/v1/responses`, `/v1/messages`, `/v1beta/models/...`, `/v1/models` の受付、同一プロトコル透過＆異種プロトコル変換、`tls.openssl` 上流クライアント、SSE中継（`usage` 抽出・`overloaded_error` 検知）、429/5xx/予算上限の自動クールダウン＆フォールバックを実装。
+5. **Phase 4: サブスクリプション認証バックエンド（ChatGPT / Claude / Gemini）**
+   - 共通 OAuth PKCE / Device Code / `SingleFlight` リフレッシュ基盤を実装。
+   - ChatGPT (`codex_sub`: OAuth + `~/.codex/auth.json` インポート + 5h/週次枠追跡)、Claude (`claude_sub`: `setup-token` / `.credentials.json` + T3 Code/Magpie式 `claude` CLI ブリッジ)、Gemini (`gemini_sub`: AI Credits キー対応 + Code Assist OAuth / `~/.gemini/oauth_creds.json` インポート) を実装。
+6. **Phase 5: 最新 Streamable HTTP MCP サーバー (`POST /mcp`) & CLI**
+   - MCP `2026-07-28`（Modern: `MCP-Protocol-Version` / `Mcp-Method` / `Mcp-Name` 検証・`server/discover`・`structuredContent`・SSE進捗・Origin検査）と `2025-11-25`（`initialize` / `MCP-Session-Id` / `DELETE`）のデュアル準拠 Streamable HTTP サーバーおよび全ツール・リソースを実装。
+   - CLI（`vamp serve`, `vamp login`, `vamp import`, `vamp status`, `vamp usage`, `vamp graph`, `vamp check`）と `systemd` ユーザーユニット例を追加。
+7. **Phase 6: E2E結合テスト・性能計測・ドキュメント**
+   - モック上流サーバーで複数アカウント間フェイルオーバー（429/529/予算超過/SSE途中切断）・クロスプロトコル Tool Use・MCP `2026-07-28` & `2025-11-25` 適合テストを実施。
+   - レイテンシ・メモリ使用量ベンチマークと、`README.md`（Claude Code / Codex / T3 Code / Amp / MCP クライアント接続手順）を整備。
