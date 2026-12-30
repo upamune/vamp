@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 680" fill="none">
+  <defs>
+    <linearGradient id="moon" x2=".28" y2="1">
+      <stop stop-color="#fff9e8"/>
+      <stop offset=".6" stop-color="#f9e9ca"/>
+      <stop offset="1" stop-color="#e9c39d"/>
+    </linearGradient>
+    <clipPath id="disc"><circle cx="402" cy="330" r="230"/></clipPath>
+    <filter id="texture" x="0" y="0" width="100%" height="100%" color-interpolation-filters="sRGB">
+      <feTurbulence type="fractalNoise" baseFrequency=".7" numOctaves="3" stitchTiles="stitch"/>
+      <feColorMatrix type="saturate" values="0"/>
+    </filter>
+    <path id="spark" d="M0-14C1-3 2-2 11 0 2 1 1 3 0 14-1 3-2 1-11 0-2-2-1-3 0-14" fill="currentColor"/>
+    <g id="dots" fill="#fff3db">
+      <circle cx="2" cy="54" r="1.2"/><circle cx="44" cy="-25" r=".9"/><circle cx="90" cy="39" r="1.8"/>
+      <circle cx="174" cy="-17" r="1.1"/><circle cx="222" cy="13" r="1.4"/><circle cx="66" cy="112" r="1"/>
+      <circle cx="13" cy="173" r=".9"/><circle cx="156" cy="89" r="1.6"/><circle cx="133" cy="11" r=".8"/>
+    </g>
+  </defs>
+  <g opacity=".72">
+    <use href="#dots" x="64" y="79"/><use href="#dots" x="535" y="55"/>
+    <use href="#dots" transform="translate(690 565) rotate(180)"/>
+    <use href="#dots" transform="translate(263 629) rotate(180)"/>
+    <use href="#dots" x="502" y="484"/><use href="#dots" x="295" y="45"/>
+  </g>
+  <path d="M848 114C725 76 662 106 680 152S784 146 718 126 572 154 535 223M280 463C255 577 115 603 72 533 27 460 157 430 164 506 172 596 41 612-53 587" stroke="#d6bba1" stroke-opacity=".56" stroke-width="1.6" stroke-dasharray="6 9" stroke-linecap="round"/>
+  <g clip-path="url(#disc)">
+    <path fill="url(#moon)" d="M170 98H634V562H170z"/>
+    <path fill="#d79b75" opacity=".22" d="M182 198h115l-155 9zm487 194-199 8 196-1zm-29 27-176 7 101-1-89 6h163zM121 453l241-14-120 11 97-1-232 14zm422 27 78-16-440 32 227-5-225 16 436-8-95-6 84-10z"/>
+    <path fill="#fff6da" opacity=".7" d="M632 156l-204 17 150-3-56 6 130-7zM115 316l190-11-131 13 66-2-102 11zM386 519l167-7-24 10-205 11z"/>
+    <path filter="url(#texture)" opacity=".24" d="M170 98H634V562H170z"/>
+  </g>
+  <g color="#ff5248">
+    <use href="#spark" transform="translate(126 254) scale(1.25)"/>
+    <use href="#spark" transform="translate(587 531) scale(1.05)"/>
+    <use href="#spark" transform="translate(615 85) scale(.7)"/>
+  </g>
+  <g color="#fff2d8">
+    <use href="#spark" transform="translate(113 166) scale(.6)"/>
+    <use href="#spark" transform="translate(271 67) scale(.85)"/>
+    <use href="#spark" transform="translate(710 372) scale(1.45)"/>
+    <use href="#spark" transform="translate(734 343) scale(.5)"/>
+    <use href="#spark" transform="translate(285 570) scale(.72)"/>
+    <use href="#spark" transform="translate(94 428) scale(.7)"/>
+    <use href="#spark" transform="translate(485 624) scale(.6)"/>
+  </g>
+</svg>

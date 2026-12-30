@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#19171d">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
+  <title>vamp — One local gateway for your LLMs</title>
+  <meta name="description" content="Use OpenAI, Claude, and Gemini through one local endpoint. Route requests across subscriptions and API keys with a personal LLM gateway written in Blood.">
+  <link rel="canonical" href="https://upamune.github.io/vamp/">
+  <link rel="alternate" hreflang="en" href="https://upamune.github.io/vamp/">
+  <link rel="alternate" hreflang="ja" href="https://upamune.github.io/vamp/ja/">
+  <meta property="og:title" content="vamp — One local gateway for your LLMs">
+  <meta property="og:description" content="Use OpenAI, Claude, and Gemini through one local endpoint. Route requests across subscriptions and API keys with a personal LLM gateway written in Blood.">
+  <meta property="og:url" content="https://upamune.github.io/vamp/">
+  <meta property="og:type" content="website">
+  <meta property="og:image" content="https://upamune.github.io/vamp/assets/courier.png">
+  <link rel="icon" href="./assets/mark.svg">
+  <link rel="stylesheet" href="./site.css">
+</head>
+<body id="top">
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="wrap">
+    <a class="brand" href="#top"><img src="./assets/vamp-dark.svg" width="136" height="32" alt="vamp"></a>
+    <nav aria-label="Main">
+      <a href="#routing">How it works</a>
+      <a href="#install">Install</a>
+      <a href="https://github.com/upamune/vamp#readme">Docs <svg class="icon" aria-hidden="true" viewBox="0 0 20 20"><path d="M5 15 15 5M6 5h9v9"/></svg></a>
+    </nav>
+    <a class="lang" lang="ja" hreflang="ja" href="ja/"><svg class="icon" aria-hidden="true" viewBox="0 0 20 20"><path d="M19 10a9 9 0 1 1-18 0 9 9 0 1 1 18 0M1 10h18M10 1c-5 4-5 14 0 18 5-4 5-14 0-18Z"/></svg> 日本語</a>
+    <a class="git" href="https://github.com/upamune/vamp">GitHub <svg class="icon" aria-hidden="true" viewBox="0 0 20 20"><path d="M5 15 15 5M6 5h9v9"/></svg></a>
+  </header>
+  <main id="main">
+    <section class="hero" aria-labelledby="headline">
+      <div class="wrap">
+        <div class="intro">
+          <div class="eyebrow"><span>Linux x86_64</span><a href="https://github.com/anomalyco/blood">Written in Blood <svg class="icon" aria-hidden="true" viewBox="0 0 20 20"><path d="M5 15 15 5M6 5h9v9"/></svg></a></div>
+          <h1 id="headline">Many models.<br>One endpoint<span>.</span></h1>
+          <p>Connect OpenAI, Claude, and Gemini to the tools you already use. vamp routes requests between your subscriptions and API keys on your own machine.</p>
+          <div class="actions">
+            <a class="primary" href="#install">Get started <svg class="icon" aria-hidden="true" viewBox="0 0 20 20"><path d="M10 3v14M4 11l6 6 6-6"/></svg></a>
+            <a class="textlink" href="#routing">Try the demo <svg class="icon" aria-hidden="true" viewBox="0 0 20 20"><path d="M3 10h14M11 4l6 6-6 6"/></svg></a>
+          </div>
+        </div>
+        <div class="night" aria-hidden="true">
+          <img src="./assets/courier.png" alt="" width="1000" height="1000" fetchpriority="high">
+        </div>
+      </div>
+    </section>
+
+    <section class="routing" id="routing" aria-labelledby="how">
+      <div class="wrap">
+        <div class="lead">
+          <div class="eyebrow">How it works</div>
+          <h2 id="how">What happens when<br>you hit a limit?</h2>
+          <p>Try a request with two subscriptions and a paid API key. Pick which accounts have quota left.</p>
+          <fieldset>
+            <legend class="sr">Subscription availability</legend>
+            <label><input type="radio" name="quota" value="0">Both available</label>
+            <label><input type="radio" name="quota" value="1" checked>First account limited</label>
+            <label><input type="radio" name="quota" value="2">Both accounts limited</label>
+          </fieldset>
+          <small>Simulation only. No requests leave this page.</small>
+        </div>
+        <div class="example">
+          <div class="diagram" aria-hidden="true">
+            <div class="origin">
+              <picture>
+                <source media="(prefers-reduced-motion: reduce)" srcset="./assets/pixel.svg">
+                <img src="./assets/flight.gif" alt="" width="80" height="72">
+              </picture>
+              <span>vamp</span>
+            </div>
+            <svg class="tracks" viewBox="0 0 120 300" preserveAspectRatio="none" fill="none">
+              <path class="a" d="M0 136C47 136 46 50 87 50H120"/>
+              <path class="b" d="M0 150H120"/>
+              <path class="c" d="M0 164C47 164 46 250 87 250H120"/>
+            </svg>
+            <div class="destinations">
+              <div class="dest a"><b>Subscription A</b><span class="s0">Selected</span><span class="s2">At limit</span></div>
+              <div class="dest b"><b>Subscription B</b><span class="s1">On standby</span><span class="s0">Selected</span><span class="s2">At limit</span></div>
+              <div class="dest c"><b>Paid API key</b><span class="s3">Blocked</span></div>
+            </div>
+          </div>
+          <div class="result" aria-live="polite" aria-atomic="true">
+            <p class="case0">Account A handles the request. Account B stays in reserve.</p>
+            <p class="case1">Account A returns HTTP 429. The same request goes to B using its subscription.</p>
+            <p class="case2">vamp stops here. A paid API key stays off limits unless you explicitly allow paid fallback.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+    <section class="install wrap" id="install" aria-labelledby="setup">
+      <div class="lead">
+        <div class="eyebrow">Quick start</div>
+        <h2 id="setup">Run vamp locally.</h2>
+        <p>Start with a ChatGPT subscription. For Claude, Gemini, or API keys, see the <a href="https://github.com/upamune/vamp#accounts--cli">account guide</a>.</p>
+        <a href="https://github.com/upamune/vamp/releases/latest" class="textlink"><svg class="icon" aria-hidden="true" viewBox="0 0 20 20"><path d="M10 1v11m-4-4 4 4 4-4M2 12v5h16v-5"/></svg> Download for Linux</a>
+      </div>
+      <ol>
+        <li>
+          <h3>Install the signed release</h3>
+          <pre tabindex="0"><code>packslip install \
+  github.com/upamune/vamp \
+  --pin ps1_byflrnh6ixtnvddhdptp5vos5m
+export PATH="$HOME/.local/bin:$PATH"</code></pre>
+          <p>With <a href="https://packslip.dev/docs/install/">packslip</a> on Linux x86_64 (glibc). The download includes the Web UI.</p>
+        </li>
+        <li>
+          <h3>Connect a Codex account</h3>
+          <pre tabindex="0"><code>vamp init
+vamp login codex --device</code></pre>
+          <p>Open the URL and enter the device code. Back up <code>~/.config/vamp/master.key</code> to keep access to saved credentials.</p>
+        </li>
+        <li>
+          <h3>Start the gateway</h3>
+          <pre tabindex="0"><code>(set -C
+ umask 077
+ {
+   printf 'VAMP_CLIENT_TOKEN=%s\n' \
+     "$(openssl rand -hex 32)"
+   printf 'VAMP_ADMIN_TOKEN=%s\n' \
+     "$(openssl rand -hex 32)"
+ } > ~/.config/vamp/env)
+set -a
+. ~/.config/vamp/env
+set +a
+vamp serve</code></pre>
+          <p>In another terminal, run <code>. ~/.config/vamp/env</code>. Use <code>http://127.0.0.1:8787/v1</code> as your OpenAI base URL and the value of <code>VAMP_CLIENT_TOKEN</code> as your API key.</p>
+        </li>
+      </ol>
+      <aside><strong>Experimental.</strong> Keep vamp on loopback. The dashboard has no login and the TLS and cryptography implementations are unaudited.</aside>
+    </section>
+  </main>
+  <footer class="wrap">
+    <a class="brand" href="#top"><img src="./assets/vamp-dark.svg" width="136" height="32" alt="vamp"></a>
+    <a href="https://github.com/upamune/vamp#readme">Docs</a>
+    <a href="https://github.com/upamune/vamp/releases">Releases</a>
+    <a href="https://github.com/upamune/vamp">GitHub <svg class="icon" aria-hidden="true" viewBox="0 0 20 20"><path d="M5 15 15 5M6 5h9v9"/></svg></a>
+  </footer>
+</body>
+</html>

@@ -1,0 +1,182 @@
+:root {
+  --ink: #19171d;
+  --paper: #faf5e9;
+  --muted: #c5bfc4;
+  --red: #ff5048;
+  --brick: #b62620;
+  --mono: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+  font-family: Arial, "Hiragino Sans", "Yu Gothic", sans-serif;
+  color: var(--paper);
+  background: var(--ink);
+  scroll-behavior: smooth;
+}
+* { box-sizing: border-box }
+body, h1, h2, h3, p, pre, ol, fieldset { margin: 0 }
+a { color: inherit; text-decoration: none }
+a:hover { color: var(--red) }
+a, label { transition: background .2s, color .2s }
+:focus-visible { outline: 3px solid currentColor; outline-offset: 5px }
+.wrap { width: min(86%, 1200px); margin-inline: auto }
+.sr, .skip:not(:focus) { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden }
+.skip:focus { position: absolute; padding: 8px; background: var(--ink); z-index: 2 }
+.icon { width: 1.15em; height: 1.15em; fill: none; stroke: currentColor; stroke-width: 1.65; stroke-linecap: round; stroke-linejoin: round }
+header, nav, footer, .actions, .eyebrow, a { display: flex; align-items: center }
+header, footer { padding-block: 26px; gap: 32px; font-size: 15px; font-weight: 600 }
+nav { margin-left: 22px; gap: 32px; color: #e3dfe0 }
+.lang { margin-left: auto; gap: 8px }
+.git { gap: 8px; padding: 10px 17px; border: 1px solid #746c75; border-radius: 24px }
+.git:hover, .primary:hover { background: var(--red); color: var(--ink); border-color: var(--red) }
+
+/* The flight path and moon sit behind the transparent Blender render. */
+.hero { overflow: clip }
+.hero .wrap { position: relative; padding-block: clamp(74px, 8vw, 120px) clamp(100px, 10vw, 150px) }
+.intro { position: relative; z-index: 1; width: 52% }
+.eyebrow { gap: 12px; font: bold 13px/1.4 var(--mono); letter-spacing: .055em; text-transform: uppercase }
+.eyebrow::before { content: ""; width: 18px; height: 12px; background: repeating-linear-gradient(90deg, var(--red) 0 4px, transparent 4px 7px); transform: skew(-25deg) }
+.eyebrow a { color: var(--muted); gap: 4px; border-left: 1px solid #635b63; padding-left: 12px }
+.eyebrow a:hover { color: var(--red) }
+h1, h2 { letter-spacing: -.063em; line-height: 1.01 }
+h1 { font-size: min(6.05vw, 85px); margin: .33em 0 .3em }
+h1 span { color: var(--red) }
+p { line-height: 1.58 }
+.intro p { font-size: clamp(17px, 1.45vw, 20px); max-width: 26em; color: var(--muted) }
+:lang(ja) h1, :lang(ja) h2 { line-height: 1.32; letter-spacing: -.05em; font-feature-settings: "palt" }
+:lang(ja) h1 { font-size: min(4.42vw, 62px); margin-block: .4em }
+:lang(ja) p { line-height: 1.85 }
+.actions { gap: 32px; margin-top: 34px }
+.primary, .textlink { gap: 10px; font-weight: bold; width: fit-content; font-size: 17px }
+.primary { padding: 17px 26px; border-radius: 32px; color: var(--ink); background: var(--paper) }
+.textlink .icon { color: var(--red) }
+.night {
+  position: absolute;
+  width: 65%;
+  aspect-ratio: 800 / 680;
+  left: 47%;
+  top: 48%;
+  transform: translateY(-50%);
+  background: radial-gradient(ellipse closest-side, #ad665641, transparent);
+  pointer-events: none;
+}
+.night::before { content: ""; position: absolute; inset: 0; background: url(night.svg) center / contain no-repeat; mask-image: linear-gradient(90deg, transparent, black 11% 93%, transparent) }
+.night img { position: absolute; width: 103%; height: auto; top: 55%; left: 54%; translate: -50% -50%; animation: arrive .85s ease-out, fly 5s ease-in-out .85s infinite }
+@keyframes arrive { from { opacity: 0; transform: translate(7%, -4%) rotate(5deg) } }
+@keyframes fly { 50% { transform: translateY(-1.6%) rotate(-1deg) } }
+
+.routing { background: var(--paper); color: var(--ink) }
+.routing .wrap, .install { display: grid; grid-template-columns: 41% 51%; justify-content: space-between; padding-block: clamp(68px, 7.5vw, 110px) }
+h2 { font-size: clamp(36px, 3.95vw, 55px); margin-block: .44em .38em }
+:lang(ja) h2 { font-size: min(3.55vw, 50px) }
+.lead p { font-size: 18px; max-width: 25em; color: #514b4d }
+.routing .eyebrow { color: var(--brick) }
+.routing .eyebrow::before { background: repeating-linear-gradient(90deg, currentColor 0 4px, transparent 4px 7px) }
+fieldset { padding: 0; border: 0; margin-block: 24px 14px; min-width: 0 }
+label { padding: 12px 0; display: flex; gap: 12px; align-items: center; cursor: pointer; font-weight: bold; width: fit-content }
+label:hover, label:has(:checked) { color: var(--brick) }
+input { accent-color: var(--brick); width: 19px; height: 19px; margin: 0; cursor: pointer }
+small { font-size: 14px; color: #676062; line-height: 1.5 }
+.example { align-self: center }
+.diagram { display: grid; grid-template-columns: 23% 34% 43%; align-items: center; height: 300px }
+.origin { background: var(--ink); color: var(--paper); aspect-ratio: 1; display: grid; justify-items: center; align-content: center; border-radius: 50%; font: bold 16px var(--mono) }
+.origin picture { width: 65% }
+.origin img { width: 100%; height: auto; image-rendering: pixelated }
+.tracks { width: 100%; height: 100%; stroke: #bab2a5; stroke-width: 2 }
+.tracks path { vector-effect: non-scaling-stroke }
+.tracks .c { stroke-dasharray: 4 5 }
+.destinations { display: grid; grid-template-rows: repeat(3, 1fr); height: 100%; align-items: center }
+.dest { border: 1.5px solid #bdb4a7; border-radius: 12px; padding: 13px 10%; display: grid; gap: 5px; font-size: 18px }
+.dest span { font: bold 14px/1.3 var(--mono); color: #615b59 }
+.result { text-align: center; margin: 24px auto 0; min-height: 5.6em; max-width: 31em; font-size: 17px; text-wrap: balance }
+/* Quota choices change only the illustration and its spoken explanation. */
+.result p, .dest span:not(.s3) { display: none }
+.routing:has([value="0"]:checked) :is(.case0, .a .s0, .b .s1),
+.routing:has([value="1"]:checked) :is(.case1, .a .s2, .b .s0),
+.routing:has([value="2"]:checked) :is(.case2, .s2) { display: block }
+.routing:has([value="0"]:checked) .a,
+.routing:has([value="1"]:checked) .b {
+  stroke: var(--brick);
+  stroke-width: 3;
+  stroke-dasharray: 9 5;
+  border-color: var(--brick);
+  background: #ffe4d9;
+  animation: route 1.4s linear infinite;
+}
+.dest .s0 { color: var(--brick) }
+@keyframes route { to { stroke-dashoffset: -42 } }
+@media (prefers-reduced-motion: no-preference) {
+  .routing:has([value="0"]:checked) .origin img { content: url(assets/idle.gif) }
+  .routing:has([value="2"]:checked) .origin img { content: url(assets/nap.gif) }
+}
+
+.install .lead p, .install li p, aside { color: var(--muted) }
+.install p a { display: inline; text-decoration: underline; text-underline-offset: .2em }
+.install .textlink { margin-top: 28px }
+ol { padding: 0; list-style: none; counter-reset: step; min-width: 0 }
+li { counter-increment: step }
+li + li { margin-top: 38px }
+h3 { font-size: 21px; letter-spacing: -.02em }
+h3::before { content: counter(step, decimal-leading-zero); color: var(--red); font: 16px var(--mono); margin-right: 14px }
+pre { background: #100f13; border: 1px solid #3d3841; border-radius: 10px; padding: 18px; margin-block: 16px 12px; user-select: all; white-space: pre; overflow-x: auto; line-height: 1.7 }
+code { font-family: var(--mono); font-size: .91em; color: #fff1ce; overflow-wrap: anywhere }
+aside { grid-column: 1/-1; border-left: 3px solid var(--red); padding-left: 20px; margin-top: 64px; line-height: 1.65 }
+aside strong { color: var(--paper) }
+footer { border-top: 1px solid #49424b; padding-block: 36px }
+footer .brand { margin-right: auto }
+
+@media (max-width: 1000px) {
+  .wrap { width: 90% }
+  nav { gap: 18px; margin-left: 0 }
+  header { gap: 22px }
+  .intro p { font-size: 16px }
+  .eyebrow { font-size: 12px }
+  .night { left: 49%; width: 62% }
+  .routing .wrap, .install { grid-template-columns: 43% 52% }
+  .diagram { grid-template-columns: 27% 26% 47% }
+  .dest { font-size: 16px }
+  .lead p { font-size: 16px }
+  .actions { gap: 20px }
+  .primary, .textlink { font-size: 16px }
+}
+@media (max-width: 800px) {
+  .wrap { width: min(89%, 560px) }
+  nav { display: none }
+  header, footer { gap: 18px; font-size: 14px; padding-block: 20px }
+  .brand img { width: 110px; height: auto }
+  .hero .wrap { padding-block: 38px 0 }
+  .intro { width: 100%; text-align: center }
+  .intro p, .lead p { margin-inline: auto; max-width: 30em }
+  h1 { font-size: min(12vw, 69px); margin-block: .4em }
+  :lang(ja) h1 { font-size: min(9vw, 53px) }
+  .intro .eyebrow, .actions { justify-content: center }
+  .actions { margin-top: 24px; gap: 26px }
+  .night { position: relative; width: 126%; left: -13%; transform: none; top: auto; margin-block: -2% -4% }
+  .routing .wrap, .install { grid-template-columns: 100%; row-gap: 36px; padding-block: 60px }
+  h2 { font-size: min(9.5vw, 48px) }
+  :lang(ja) h2 { font-size: min(8.3vw, 46px) }
+  .lead p { max-width: none }
+  .diagram { height: 255px }
+  .result { font-size: 16px }
+  aside { margin-top: 10px }
+  footer { flex-wrap: wrap; padding-block: 32px }
+}
+@media (max-width: 480px) {
+  header, footer { gap: 14px; font-size: 13px }
+  .brand img { width: 94px }
+  .lang { gap: 4px }
+  .git { padding: 8px 12px; gap: 4px }
+  .hero .wrap { padding-top: 28px }
+  .eyebrow { font-size: 11px; gap: 8px }
+  .eyebrow a { padding-left: 8px }
+  .primary, .textlink { font-size: 15px; gap: 6px }
+  .primary { padding: 15px 19px }
+  .actions { gap: 18px }
+  .dest { padding: 12px; font-size: 15px }
+  .dest span { font-size: 13px }
+  .origin { font-size: 13px }
+  h3 { font-size: 18px }
+  pre { font-size: clamp(12px, 3.78vw, 14px); padding: 10px }
+  footer .brand { width: 100% }
+}
+@media (prefers-reduced-motion: reduce) {
+  :root { scroll-behavior: auto }
+  *, *::before, *::after { animation: none !important; transition: none !important }
+}

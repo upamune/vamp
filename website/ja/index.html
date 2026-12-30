@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#19171d">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
+  <title>vamp — 複数のLLMをひとつの接続先で</title>
+  <meta name="description" content="OpenAI、Claude、Gemini をひとつの接続先で。定額プランと API キーを使い分けられる、Blood 言語で書いた個人用 LLM ゲートウェイです。">
+  <link rel="canonical" href="https://upamune.github.io/vamp/ja/">
+  <link rel="alternate" hreflang="en" href="https://upamune.github.io/vamp/">
+  <link rel="alternate" hreflang="ja" href="https://upamune.github.io/vamp/ja/">
+  <meta property="og:title" content="vamp — 複数のLLMをひとつの接続先で">
+  <meta property="og:description" content="OpenAI、Claude、Gemini をひとつの接続先で。定額プランと API キーを使い分けられる、Blood 言語で書いた個人用 LLM ゲートウェイです。">
+  <meta property="og:url" content="https://upamune.github.io/vamp/ja/">
+  <meta property="og:type" content="website">
+  <meta property="og:image" content="https://upamune.github.io/vamp/assets/courier.png">
+  <link rel="icon" href="../assets/mark.svg">
+  <link rel="stylesheet" href="../site.css">
+</head>
+<body id="top">
+  <a class="skip" href="#main">本文へ</a>
+  <header class="wrap">
+    <a class="brand" href="#top"><img src="../assets/vamp-dark.svg" width="136" height="32" alt="vamp"></a>
+    <nav aria-label="メイン">
+      <a href="#routing">仕組み</a>
+      <a href="#install">インストール</a>
+      <a href="https://github.com/upamune/vamp#readme">ドキュメント <svg class="icon" aria-hidden="true" viewBox="0 0 20 20"><path d="M5 15 15 5M6 5h9v9"/></svg></a>
+    </nav>
+    <a class="lang" lang="en" hreflang="en" href="../"><svg class="icon" aria-hidden="true" viewBox="0 0 20 20"><path d="M19 10a9 9 0 1 1-18 0 9 9 0 1 1 18 0M1 10h18M10 1c-5 4-5 14 0 18 5-4 5-14 0-18Z"/></svg> English</a>
+    <a class="git" href="https://github.com/upamune/vamp">GitHub <svg class="icon" aria-hidden="true" viewBox="0 0 20 20"><path d="M5 15 15 5M6 5h9v9"/></svg></a>
+  </header>
+  <main id="main">
+    <section class="hero" aria-labelledby="headline">
+      <div class="wrap">
+        <div class="intro">
+          <div class="eyebrow"><span>Linux x86_64</span><a href="https://github.com/anomalyco/blood">Blood 言語で開発 <svg class="icon" aria-hidden="true" viewBox="0 0 20 20"><path d="M5 15 15 5M6 5h9v9"/></svg></a></div>
+          <h1 id="headline">いくつものモデルを、<br>ひとつの接続先で<span>。</span></h1>
+          <p>vamp は個人用の LLM ゲートウェイです。いつものツールから OpenAI、Claude、Gemini に接続し、定額プランと API キーを使い分けられます。</p>
+          <div class="actions">
+            <a class="primary" href="#install">はじめる <svg class="icon" aria-hidden="true" viewBox="0 0 20 20"><path d="M10 3v14M4 11l6 6 6-6"/></svg></a>
+            <a class="textlink" href="#routing">デモを試す <svg class="icon" aria-hidden="true" viewBox="0 0 20 20"><path d="M3 10h14M11 4l6 6-6 6"/></svg></a>
+          </div>
+        </div>
+        <div class="night" aria-hidden="true">
+          <img src="../assets/courier.png" alt="" width="1000" height="1000" fetchpriority="high">
+        </div>
+      </div>
+    </section>
+
+    <section class="routing" id="routing" aria-labelledby="how">
+      <div class="wrap">
+        <div class="lead">
+          <div class="eyebrow">仕組み</div>
+          <h2 id="how">利用上限に達したら？</h2>
+          <p>定額プランが2つと従量課金の API キーが1つ。定額枠の残り具合で送信先がどう変わるか、試してみましょう。</p>
+          <fieldset>
+            <legend class="sr">定額枠の状態</legend>
+            <label><input type="radio" name="quota" value="0">どちらも利用可能</label>
+            <label><input type="radio" name="quota" value="1" checked>1つ目が上限に到達</label>
+            <label><input type="radio" name="quota" value="2">両方が上限に到達</label>
+          </fieldset>
+          <small>デモではリクエストを送信しません。</small>
+        </div>
+        <div class="example">
+          <div class="diagram" aria-hidden="true">
+            <div class="origin">
+              <picture>
+                <source media="(prefers-reduced-motion: reduce)" srcset="../assets/pixel.svg">
+                <img src="../assets/flight.gif" alt="" width="80" height="72">
+              </picture>
+              <span>vamp</span>
+            </div>
+            <svg class="tracks" viewBox="0 0 120 300" preserveAspectRatio="none" fill="none">
+              <path class="a" d="M0 136C47 136 46 50 87 50H120"/>
+              <path class="b" d="M0 150H120"/>
+              <path class="c" d="M0 164C47 164 46 250 87 250H120"/>
+            </svg>
+            <div class="destinations">
+              <div class="dest a"><b>定額プラン A</b><span class="s0">使用中</span><span class="s2">上限到達</span></div>
+              <div class="dest b"><b>定額プラン B</b><span class="s1">待機中</span><span class="s0">使用中</span><span class="s2">上限到達</span></div>
+              <div class="dest c"><b>従量課金キー</b><span class="s3">対象外</span></div>
+            </div>
+          </div>
+          <div class="result" aria-live="polite" aria-atomic="true">
+            <p class="case0">アカウント A が応答します。B の利用枠は残ります。</p>
+            <p class="case1">A が利用制限（HTTP 429）を返したので、同じリクエストを B の定額枠に送ります。</p>
+            <p class="case2">ここで送信を止めます。明示的に許可しない限り、従量課金の API キーには切り替わりません。</p>
+          </div>
+        </div>
+      </div>
+    </section>
+    <section class="install wrap" id="install" aria-labelledby="setup">
+      <div class="lead">
+        <div class="eyebrow">Quick start</div>
+        <h2 id="setup">手元で動かす</h2>
+        <p>ここでは ChatGPT の定額プランを使います。その他の登録方法は<a href="https://github.com/upamune/vamp#accounts--cli">接続ガイド</a>をご覧ください。</p>
+        <a href="https://github.com/upamune/vamp/releases/latest" class="textlink"><svg class="icon" aria-hidden="true" viewBox="0 0 20 20"><path d="M10 1v11m-4-4 4 4 4-4M2 12v5h16v-5"/></svg> Linux 版をダウンロード</a>
+      </div>
+      <ol>
+        <li>
+          <h3>署名付きリリースをインストール</h3>
+          <pre tabindex="0"><code>packslip install \
+  github.com/upamune/vamp \
+  --pin ps1_byflrnh6ixtnvddhdptp5vos5m
+export PATH="$HOME/.local/bin:$PATH"</code></pre>
+          <p>Linux x86_64（glibc）で <a href="https://packslip.dev/docs/install/">packslip</a> を使います。Web UI も一緒に入ります。</p>
+        </li>
+        <li>
+          <h3>Codex アカウントを登録</h3>
+          <pre tabindex="0"><code>vamp init
+vamp login codex --device</code></pre>
+          <p>表示された URL を開き、コードを入力します。認証情報の復元に必要な <code>~/.config/vamp/master.key</code> は保管してください。</p>
+        </li>
+        <li>
+          <h3>ゲートウェイを起動</h3>
+          <pre tabindex="0"><code>(set -C
+ umask 077
+ {
+   printf 'VAMP_CLIENT_TOKEN=%s\n' \
+     "$(openssl rand -hex 32)"
+   printf 'VAMP_ADMIN_TOKEN=%s\n' \
+     "$(openssl rand -hex 32)"
+ } > ~/.config/vamp/env)
+set -a
+. ~/.config/vamp/env
+set +a
+vamp serve</code></pre>
+          <p>別のターミナルで <code>. ~/.config/vamp/env</code> を実行します。OpenAI 互換ツールの接続先を <code>http://127.0.0.1:8787/v1</code> に、API キーを <code>VAMP_CLIENT_TOKEN</code> の値に設定します。</p>
+        </li>
+      </ol>
+      <aside><strong>実験プロジェクトです。</strong> 管理画面にログイン機能はなく、TLS と暗号実装は未監査です。ループバックの範囲でのみ使用してください。</aside>
+    </section>
+  </main>
+  <footer class="wrap">
+    <a class="brand" href="#top"><img src="../assets/vamp-dark.svg" width="136" height="32" alt="vamp"></a>
+    <a href="https://github.com/upamune/vamp#readme">ドキュメント</a>
+    <a href="https://github.com/upamune/vamp/releases">リリース</a>
+    <a href="https://github.com/upamune/vamp">GitHub <svg class="icon" aria-hidden="true" viewBox="0 0 20 20"><path d="M5 15 15 5M6 5h9v9"/></svg></a>
+  </footer>
+</body>
+</html>
