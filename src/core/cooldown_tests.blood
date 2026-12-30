@@ -72,10 +72,10 @@ test "repeated cooldowns double up to the cap and reset on success" {
 test "auth errors stop at once and stay marked until a success" {
     let s = CooldownState {}
     s.record_failure(CooldownPolicy {}, .Unauthorized, 0)
-    assert s.availability(0) == .AuthError(3600 * SEC) && s.has_auth_error()
+    assert s.availability(0) == .AuthError(3600 * SEC) && s.auth_error
     s.record_success(1)
-    assert s.has_auth_error()
-    assert s.availability(3600 * SEC) == .HalfOpen && s.has_auth_error()
+    assert s.auth_error
+    assert s.availability(3600 * SEC) == .HalfOpen && s.auth_error
     s.record_success(3600 * SEC)
     assert s == CooldownState {}
 }
@@ -221,7 +221,7 @@ priv fn cool_breach(a: CoolAct, before: CoolWorld, after: CoolWorld) -> Option<C
     let usable = got is .Available | .HalfOpen
     if a is .BadRequest && after.real != before.real { return .Some(.BadRequestChangedState) }
     if a is .RateLimited(_) | .Quota(_) | .Unauthorized && usable { return .Some(.NotImmediate) }
-    if after.real.has_auth_error() != after.spec.auth { return .Some(.AuthMark) }
+    if after.real.auth_error != after.spec.auth { return .Some(.AuthMark) }
     if a is .Success && want is .Available && after.real != before.real && after.real != (CooldownState {}) { return .Some(.Normalization) }
     if got == want { return .None }
     .Some(match a {

@@ -1,0 +1,210 @@
+/// `/mcp` の処理。検査を終えたメッセージを `mcp.Session` に渡し、ツールとリソースを実行して応答する。
+///
+/// 管理用トークンは `vamp.proxy.Server` が確かめてからここに渡す。
+namespace vamp.mcp
+
+/// 長い処理の間、進捗を送る間隔。切断にもこの間隔で気づく。
+priv const HEARTBEAT_NS: u64 = 1_000_000_000
+
+/// 1 つのリクエストに応答する。`jobs` は `vamp.auth.Live` に渡すのと同じもの。
+///
+/// レイヤーの操作の中では `fork` できず、進捗を送りながら取り消しを待てないので、サービスにはしていない。
+pub fn serve(state: ToolState, hub: vamp.store.Hub, auth: vamp.auth.AuthManager, jobs: std.sync.Channel<vamp.auth.BridgeJob>, req: http.Request, mut socket: http.Socket)
+    needs { sql.Db, vamp.proxy.AuthProvider, http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, std.sys.Unix, std.tasks.Tasks } {
+    let h = read_headers(header_lines(req))
+    if !is_local_source(h) {
+        send_fault(mut socket, Fault { status: 403, code: -32600, message: "The Origin or Host header is not a loopback address." })
+        return
+    }
+    match req.method() {
+        .Post => {}
+        .Delete => {
+            end_session(state, h, mut socket)
+            return
+        }
+        _ => {
+            let _ = send(mut socket, 405, [("allow", "POST, DELETE")], b"")
+            return
+        }
+    }
+    if !is_json(h) {
+        send_fault(mut socket, Fault { status: 415, code: -32600, message: "The Content-Type must be application/json." })
+        return
+    }
+    if !accepts(h, "application/json") {
+        send_fault(mut socket, Fault { status: 406, code: -32600, message: "The Accept header must allow application/json and text/event-stream." })
+        return
+    }
+    try { answer(state, hub, auth, jobs, h, req.body_bytes(), mut socket)? } catch {
+        Fault { status, code, message, id, data } => send_fault(mut socket, Fault { status, code, message, id, data })
+        _ => send_fault(mut socket, Fault { status: 500, code: -32603, message: "Internal error" })
+    }
+}
+
+priv fn header_lines(req: http.Request) -> [u8] from { req } {
+    let all = req.rx.view_of()
+    let from = req.head.headers.off.to_u64()
+    let to = from + req.head.headers.len.to_u64()
+    if to > all.len() { b"" } else { all[from..to] }
+}
+
+priv fn end_session(state: ToolState, h: McpHeaders, mut socket: http.Socket) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let .One(id) = h.session else {
+        send_fault(mut socket, no_session())
+        return
+    }
+    if state.sessions.end(id, vamp.store.now_ms()) { let _ = send(mut socket, 200, [], b"") } else { send_fault(mut socket, unknown_session(.None)) }
+}
+
+priv fn no_session() -> Fault { Fault { status: 400, code: -32600, message: "The MCP-Session-Id header is required. Send `initialize` first." } }
+
+/// クライアントは 404 を受けたら `initialize` からやり直す。
+priv fn unknown_session(id: Option<str>) -> Fault { Fault { status: 404, code: -32001, message: "The session does not exist or has expired.", id: id.clone() } }
+
+priv fn answer(state: ToolState, hub: vamp.store.Hub, auth: vamp.auth.AuthManager, jobs: std.sync.Channel<vamp.auth.BridgeJob>, h: McpHeaders, body: [u8], mut socket: http.Socket)
+    needs { sql.Db, vamp.proxy.AuthProvider, http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, std.sys.Unix, std.tasks.Tasks }
+    fails { Fault, mcp.Error, std.os.Errno } {
+    let m = read_message(body)?
+    let era = check_message(h, m)?
+    let s = new_session()?
+    if era is .Handshake(header) {
+        if m.method == "initialize" && h.session is .Absent && m.id.is_some() {
+            open_session(state, mut s, body, mut socket)?
+            return
+        }
+        let id = match h.session {
+            .One(id) => id.clone()
+            .Absent | .Bad => fail no_session()
+        }
+        let version = state.sessions.touch(id, vamp.store.now_ms()) ?? fail unknown_session(m.id)
+        if header is .Some(v) && v != version { fail Fault { status: 400, code: -32600, message: "The MCP-Protocol-Version header does not match the session.", id: m.id.clone() } }
+        replay_handshake(mut s, version)
+    }
+    if m.id.is_none() {
+        // 通知に応答はない。取り消しは、応答を待つ接続を閉じて行う。
+        let _ = send(mut socket, 202, [], b"")
+        return
+    }
+    match s.feed(body) {
+        .Some(.CallTool(call)) => {
+            if call.name == "check_access" && m.wants_progress && accepts_stream(h) {
+                stream_check(state, hub, auth, jobs, mut s, call, mut socket)
+                return
+            }
+            let result = run_tool(state, hub, auth, call.name, call.arguments_raw) catch { Refusal { message } => mcp.Tool.Result.error(message) }
+            let _ = s.reply_tool(call.id, result)
+        }
+        .Some(.ReadResource(r)) => match try resource_body(state, hub, r.uri) {
+            .Ok(text) => { let _ = s.reply_resource_contents(r.id, [mcp.Resource.Contents.Text { uri: r.uri.clone(), mime_type: .Some("application/json"), text: text.clone() }]) }
+            .Err(ResourceError.Missing) => { let _ = s.reply_error(r.id, mcp.resource_not_found(r.uri)) }
+            .Err(ResourceError.Unreadable) => fail Fault { status: 500, code: -32603, message: "The database could not be read.", id: m.id.clone() }
+        }
+        _ => {}
+    }
+    let out = s.take_outbound()
+    if out.is_empty() { fail Fault { status: 500, code: -32603, message: "Internal error", id: m.id.clone() } }
+    let reply = out[out.len() - 1].bytes.view_of()
+    let _ = send(mut socket, status_of_reply(era, reply), [], reply)
+}
+
+/// `initialize` に応答し、推測できない ID のセッションを始める。
+priv fn open_session(state: ToolState, mut s: mcp.Session, body: [u8], mut socket: http.Socket) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.os.Errno } {
+    let _ = s.feed(body)
+    let headers: Vec<(str, str)> = []
+    if s.phase() is .Initializing { version, .. } { headers.push(("mcp-session-id", state.sessions.start(version, vamp.store.now_ms())?)) }
+    for o in s.take_outbound() {
+        let reply = o.bytes.view_of()
+        let _ = send(mut socket, status_of_reply(.Handshake(.None), reply), headers, reply)
+        return
+    }
+}
+
+/// 作り直した `mcp.Session` を、`initialize` を終えた状態にする。
+priv fn replay_handshake(mut s: mcp.Session, version: mcp.Version) {
+    let _ = s.feed("{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"${version.to_str()}\",\"capabilities\":{},\"clientInfo\":{\"name\":\"client\",\"version\":\"0\"}}}")
+    let _ = s.feed("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+    let _ = s.take_outbound()
+}
+
+// ---- リソース ----
+
+@derive(Copy, Eq, Show)
+priv enum ResourceError { Missing, Unreadable }
+
+priv fn resource_body(state: ToolState, hub: vamp.store.Hub, uri: str) -> str needs { sql.Db, std.sys.Clock } fails { ResourceError } {
+    let now = vamp.store.now_ms()
+    try {
+        match uri {
+            "vamp://connections" => std.json.encode(ConnectionsOut { connections: connections_view(hub, now)? })
+            "vamp://routing/graph" => std.json.encode(graph_view(hub, .None)?)
+            "vamp://usage/summary" => {
+                settle_usage(state, hub, now)
+                std.json.encode(usage_summary(now)?)
+            }
+            "vamp://limits/status" => std.json.encode(limits_report(hub, .None, now)?)
+            _ => fail ResourceError.Missing
+        }
+    } catch {
+        ResourceError.Missing => fail ResourceError.Missing
+        _ => fail ResourceError.Unreadable
+    }
+}
+
+// ---- 進捗を送る応答 ----
+
+/// 確認を別のタスクで進め、1 回送るたびに進捗を知らせる。書けなくなったら、クライアントが取り消したものとして打ち切る。
+priv fn stream_check(state: ToolState, hub: vamp.store.Hub, auth: vamp.auth.AuthManager, jobs: std.sync.Channel<vamp.auth.BridgeJob>, mut s: mcp.Session, call: mcp.Tool.Call, mut socket: http.Socket)
+    needs { sql.Db, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Unix, std.tasks.Tasks } {
+    let tx = std.bytes.Bytes.new()
+    http.begin_response(mut tx, 200, vamp.proxy.http_date()).sse(mut tx).finish()
+    let steps: std.sync.Channel<AttemptOut> = std.sync.Channel.new(vamp.core.MAX_ATTEMPTS)
+    let count: u64 = 0
+    let note = "Selecting an account."
+    scope {
+        let job = fork { run_check(hub, auth, jobs, call.arguments_raw, state.options.timeouts, steps) }
+        let connected = true
+        loop {
+            count += 1
+            let _ = s.notify_progress(call.id, mcp.Progress { progress: count.to_f64(), message: .Some(note) })
+            connected = flush_events(mut s, mut tx, mut socket)
+            if !connected { break }
+            match steps.recv_timeout(HEARTBEAT_NS) {
+                .Ok(t) => note = if t.error is .Some(kind) { "${t.connection_id} failed: $kind." } else { "${t.connection_id} answered in ${t.latency_ms} ms." }
+                .Err(.Closed) => break
+                .Err(_) => note = "Waiting for the upstream."
+            }
+        }
+        if connected {
+            let done = std.tasks.Task.join_ok(move job)
+            let _ = s.reply_tool(call.id, match done {
+                .Ok(out) => (try mcp.Tool.Result.structured(out)).ok() ?? mcp.Tool.Result.error("Internal error")
+                .Err(e) => mcp.Tool.Result.error(e.message)
+            })
+            let _ = flush_events(mut s, mut tx, mut socket)
+        } else { std.tasks.Task.cancel(move job) }
+    }
+    std.sync.Channel.close_drain(move steps) { move _ => }
+}
+
+priv fn run_check(hub: vamp.store.Hub, auth: vamp.auth.AuthManager, jobs: std.sync.Channel<vamp.auth.BridgeJob>, args: str, timeouts: vamp.proxy.Timeouts, steps: std.sync.Channel<AttemptOut>) -> Result<CheckOut, Refusal>
+    needs { sql.Db, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Unix } {
+    defer steps.close()
+    let decoded: Option<CheckArgs> = try std.json.decode<CheckArgs>(args)
+    let a = decoded ?? return .Err(refuse("The arguments are invalid."))
+    provide { http.tls.Live, vamp.auth.Live(auth, jobs) } {
+        let begun = try begin_check(hub, a)
+        let c = match move begun {
+            .Ok(c) => move c
+            .Err(e) => return .Err(e)
+        }
+        while c.step(hub, timeouts) is .Some(t) { let _ = steps.try_send(t) }
+        .Ok(c.finish(hub))
+    }
+}
+
+priv fn flush_events(mut s: mcp.Session, mut tx: std.bytes.Bytes, mut socket: http.Socket) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    for o in s.take_outbound() { http.sse_event(mut tx, "", "", std.text.from_utf8_lossy(o.bytes.view_of())) }
+    let sent = tx.len() == 0 || vamp.proxy.write_out(mut socket, tx.view_of())
+    tx.clear()
+    sent
+}

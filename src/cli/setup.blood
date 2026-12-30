@@ -1,0 +1,84 @@
+/// ファイルの場所、DB と鍵の準備、失敗の説明。
+namespace vamp.cli
+
+/// 利用者に見せる失敗。秘密値と入力の中身を入れない。
+@derive(Eq, Show)
+pub struct Problem { pub message: str }
+
+priv fn problem(message: str) -> Problem { Problem { message: message.clone() } }
+
+@derive(Eq, Show)
+pub struct Paths { pub db: str, pub key_file: str }
+
+/// 指定がないものは `~/.config/vamp` の下に置く。
+pub fn paths_of(db: Option<str>, key_file: Option<str>) -> Paths needs { std.sys.Env } fails { Problem } {
+    if db is .Some(d) && key_file is .Some(k) { return Paths { db: d.clone(), key_file: k.clone() } }
+    let dir = vamp.store.default_directory() catch { _ => fail problem("HOME is not set. Give both `--db` and `--key-file`.") }
+    Paths { db: db.clone() ?? std.path.join(dir, "vamp.db"), key_file: key_file.clone() ?? std.path.join(dir, "master.key") }
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } {
+    // 出力先が閉じていても、始めた処理は最後まで行う。
+    let _ = (try std.sys.Stdio.write_out_or_broken_pipe("$line\n")).ok()
+}
+
+/// DB を作るか、最新のスキーマにする。
+priv fn prepare(path: str) needs { std.sys.Fs, std.sys.Clock } fails { Problem } {
+    vamp.store.prepare_database(path) catch {
+        vamp.store.PathError.InsecureDirectory(mode) => fail problem("Other users can write to the directory of $path. Restrict it with `chmod 700`.")
+        vamp.store.PathError.NotRegularFile => fail problem("$path is not a regular file.")
+        std.sys.IoError { .. } => fail problem("$path could not be created or opened.")
+        _ => fail problem("$path is not a usable database.")
+    }
+}
+
+/// `serve` と `init` のほかは、DB がなければ新しく作らずに断る。
+priv fn prepare_existing(path: str) needs { std.sys.Fs, std.sys.Clock } fails { Problem } {
+    let found = try std.sys.Fs.exists(path)
+    if found != .Ok(true) { fail problem("There is no database at $path. Run `vamp init` first.") }
+    prepare(path)?
+}
+
+priv fn open_vault(key_file: str) -> vamp.store.Vault needs { std.sys.Env, std.sys.Fs } fails { Problem } {
+    vamp.store.Vault.open(key_file) catch { e => fail problem(key_problem(e, key_file)) }
+}
+
+priv fn key_problem(e: vamp.store.VaultError, key_file: str) -> str {
+    match e {
+        .KeyMissing => "There is no master key at $key_file. Run `vamp init` first."
+        .KeyFilePermissions(_) => "Other users can access $key_file. Restrict it with `chmod 600`."
+        .KeyFileExists => "$key_file already exists."
+        .KeyMalformed | .KeyWeak | .KeyFileInvalid => "The master key is not valid. It must be 32 random bytes in hex or base64."
+        .RandomUnavailable => "Secure random numbers are unavailable."
+        _ => "The master key at $key_file could not be read."
+    }
+}
+
+/// Google は配布するプログラムごとに OAuth クライアントを作らせるので、利用者が用意したものを使う。
+priv const GEMINI_ID_VAR: str = "VAMP_GEMINI_CLIENT_ID"
+priv const GEMINI_SECRET_VAR: str = "VAMP_GEMINI_CLIENT_SECRET"
+
+priv fn auth_config() -> vamp.auth.AuthConfig needs { std.sys.Env } {
+    vamp.auth.default_config(std.sys.Env.var(GEMINI_ID_VAR) ?? "", std.sys.Env.var(GEMINI_SECRET_VAR) ?? "")
+}
+
+/// 鍵と DB を作る。すでにあるものは変えない。
+pub fn init(a: InitArgs) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Problem } {
+    let p = paths_of(a.db, a.key_file)?
+    let created = try {
+        vamp.store.generate_key_file(p.key_file)?
+        true
+    } catch {
+        vamp.store.VaultError.KeyFileExists => false
+        vamp.store.VaultError.RandomUnavailable => fail problem("Secure random numbers are unavailable.")
+        vamp.store.PathError.InsecureDirectory(mode) => fail problem("Other users can write to the directory of ${p.key_file}. Restrict it with `chmod 700`.")
+        _ => fail problem("${p.key_file} could not be created.")
+    }
+    // 既存の鍵が読めないなら、使い始める前に知らせる。
+    let vault = open_vault(p.key_file)?
+    vault.close()
+    prepare(p.db)?
+    say(if created { "Created the master key ${p.key_file}. Back it up: stored credentials cannot be read without it." } else { "Kept the master key ${p.key_file}." })
+    say("The database ${p.db} is ready.")
+    say("Next: set VAMP_CLIENT_TOKEN and VAMP_ADMIN_TOKEN to two different random values, register an account with `vamp login` or `vamp import`, and run `vamp serve`.")
+}

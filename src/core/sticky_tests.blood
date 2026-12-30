@@ -21,10 +21,10 @@ test "oversized and empty thread ids are not stored" {
     s.bind("", "a/x", "c1", 0)
     s.bind("x".repeat(MAX_THREAD_ID_LEN + 1), "a/x", "c1", 0)
     s.bind("t", "not valid", "c1", 0)
-    assert s.len() == 0
+    assert s.entries.len() == 0
     let none = sticky_of(0, 100)
     none.bind("t", "a/x", "c1", 0)
-    assert none.len() == 0
+    assert none.entries.len() == 0
 }
 
 /// 件数は上限を超えず、直前に固定した会話は必ず引ける。期限切れがなければ、消えるのは最も古い会話。
@@ -37,7 +37,7 @@ priv fn sticky_is_bounded(mut t: std.Tape) -> bool {
         s.bind("t$id", "a/x", "c$id", now)
         recent.retain { x => x != id }
         recent.push(id)
-        if s.len() > cap || s.len() != std.num.min(recent.len(), cap) { return false }
+        if s.entries.len() > cap || s.entries.len() != std.num.min(recent.len(), cap) { return false }
         for k in 0..recent.len() {
             let alive = recent.len() - k <= cap
             let id_k = recent[k]
@@ -58,11 +58,11 @@ test "changing options and connections prunes stored threads" {
     let s = sticky_of(8, 100)
     for i in 0..6 { s.bind("t$i", "a/x", if i % 2 == 0 { "even" } else { "odd" }, i) }
     s.retain_connections({ id => id == "even" })
-    assert s.len() == 3
+    assert s.entries.len() == 3
     assert s.lookup("t1", "a/x", 5).is_none() && s.lookup("t2", "a/x", 5).is_some()
     // 上限を下げた後は、次の追加で超過分をまとめて捨てる。
     s.set_options(StickyOptions { capacity: 2, ttl_ms: 100 })
     s.bind("new", "a/x", "even", 6)
-    assert s.len() == 2
+    assert s.entries.len() == 2
     assert s.lookup("t4", "a/x", 6).is_some() && s.lookup("new", "a/x", 6).is_some()
 }

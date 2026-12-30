@@ -315,6 +315,20 @@ upamune/vamp/
 - **Phase 3 の不具合の修正**　非ストリームの応答がすべて `Content-Length: 0` になっていた。本文を書く前に長さを確定していたため。結合テストの共通部分で、長さと本文の一致を毎回確かめる。
 - **ファイルの分割**　`src/auth/` に `manager`・`login`・`import`・`claude_cli`・`cli_protocol`、`src/core/` に `backend` を加える。プロキシを通す結合テストは、モックを共有するため `src/proxy/subscription_tests.blood` に置く。
 
+### Phase 5 で決めた差異
+
+- **`/mcp` の接続**　サービスにはせず、管理用トークンを確かめた `proxy.Server` が `vamp.mcp.serve` を直接呼ぶ。Blood はレイヤーの操作の中での `fork` を認めず、進捗を送りながら切断を待てないため。Phase 3 の `McpEndpoint` は削除した。
+- **検査の順序**　管理用トークン（401）、`Host` と `Origin`（403）、メソッド（405）、`Content-Type` と `Accept`（415・406）、本文とヘッダの一致（400）の順に調べる。
+- **旧世代のセッション**　覚えるのはプロトコルの版と期限だけ。リクエストごとに `mcp.Session` を作って `initialize` を再生するので、同じセッションの同時のリクエストは待ち合わない。最大 64 件、最後の使用から 12 時間で捨てる。
+- **CLI と MCP の共通化**　`status`・`usage`・`graph`・`check` は MCP と同じツールの処理を呼ぶ。既定では DB を直接読む。`--live` を付けると、動作中のゲートウェイの `/mcp` に `VAMP_ADMIN_TOKEN` で問い合わせ、メモリ上のクールダウンなども表示する。
+- **CLI は稼働状態を保存しない**　動作中のゲートウェイの値を古い値で上書きしないため。`--live` のない `vamp check` は使用量も記録しない。
+- **別プロセスの変更の反映**　監査ログの最後の ID を設定の版とみなす。動作中のゲートウェイは約 1 秒ごとに比べ、変わっていれば読み直す。CLI でログインした後に再起動しなくてよい。
+- **認証情報のない接続**　`credential_ref` を省略できるのは、送信先がループバックの場合だけ。
+- **ログイン**　秘密値は標準入力か、表示を止めた端末の入力から読む。同じ ID で再度ログインすると秘密値を差し替える。`vamp login api-key` は認証情報だけを登録し、接続は MCP の `add_connection` で作る。Gemini の OAuth クライアントは `VAMP_GEMINI_CLIENT_ID` と `VAMP_GEMINI_CLIENT_SECRET` で渡す。
+- **systemd の隔離**　権限が必要な設定はユーザーユニットを起動できなくするので含めない。非特権のユーザー名前空間が禁じられた環境では、`ProtectSystem` などのファイルの隔離が警告なしに無視される。
+- **`unwired_export` の許可**　外した。テストだけが使う関数はテストのファイルに移した。認証情報の削除とモデル単価の登録・削除は、呼ぶツールもコマンドもないので `priv` にして残す。監査ログを見る手段もまだない。
+- **ファイルの分割**　`src/mcp/` に `sessions`・`types`・`views`・`catalog`、`src/proxy/` に `probe`（疎通確認）、`src/cli/` に `args`・`setup`・`calls`・`commands`・`render`・`login`・`serve` を加える。
+
 ---
 
 ## 8. 段階的実装ロードマップ（`main` へ順次プッシュ）

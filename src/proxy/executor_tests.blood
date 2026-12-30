@@ -13,7 +13,7 @@ priv fn play_with_auth(peer: Peer, replies: Vec<str>, request: str) -> Observed
     defer std.sys.Net.close_quiet(move front)
     let front_port = std.sys.Net.local_port(front)?
     let tokens = vamp.store.AuthTokens.new(.Some(CLIENT_TOKEN), .Some(ADMIN_TOKEN))?
-    provide { sql.sqlite.MemoryWith(vamp.store.memory_options()), http.DnsLookup, McpEndpoint.Absent, http.tls.Live } {
+    provide { sql.sqlite.MemoryWith(vamp.store.memory_options()), http.DnsLookup, http.tls.Live } {
         let _ = vamp.store.migrate()?
         let vault = vamp.store.Vault.from_text("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")?
         defer vault.close()
@@ -36,12 +36,12 @@ priv fn play_with_auth(peer: Peer, replies: Vec<str>, request: str) -> Observed
 }
 
 priv fn serve_one(front: std.os.Fd, timeouts: Timeouts, hub: vamp.store.Hub, tokens: vamp.store.AuthTokens)
-    needs { AuthProvider, McpEndpoint, http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    needs { AuthProvider, http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let accepted = try std.sys.Net.accept(front)
     let .Ok(fd) = move accepted else { return }
     let opened = try http.Socket.from_fd(move fd)
     let .Ok(socket) = move opened else { return }
-    serve_connection(mut socket, ServerConfig { timeouts }, hub, tokens)
+    let _ = serve_connection(mut socket, ServerConfig { timeouts }, hub, tokens)
     socket.close()
 }
 
@@ -203,7 +203,7 @@ test "a client that leaves is recorded and does not count against the connection
         defer std.sys.Net.close_quiet(move front)
         let front_port = std.sys.Net.local_port(front)?
         let tokens = vamp.store.AuthTokens.new(.Some(CLIENT_TOKEN), .Some(ADMIN_TOKEN))?
-        provide { sql.sqlite.MemoryWith(vamp.store.memory_options()), http.DnsLookup, McpEndpoint.Absent, http.tls.Live, AuthProvider.Renewing(false) } {
+        provide { sql.sqlite.MemoryWith(vamp.store.memory_options()), http.DnsLookup, http.tls.Live, AuthProvider.Renewing(false) } {
             let _ = vamp.store.migrate()?
             let vault = vamp.store.Vault.from_text("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")?
             defer vault.close()

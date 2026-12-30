@@ -1,0 +1,311 @@
+/// Streamable HTTP の検査と応答。2 世代の MCP（`2026-07-28` と `2025-11-25` 以前）を 1 つの `/mcp` で見分ける。
+///
+/// 検査はすべて I/O のない関数で、任意のバイト列を渡しても止まらない。JSON-RPC の中身は公式の `mcp.Session` に任せる。
+namespace vamp.mcp
+
+/// 本文と合わない、または足りないヘッダ。
+pub const ERROR_HEADER_MISMATCH: i32 = -32020
+
+/// 受け付ける本文の上限。管理操作の引数は小さい。
+pub const MAX_MESSAGE: u64 = 1_048_576
+
+/// 1 つのヘッダ。
+@derive(Eq, Show)
+pub enum HeaderValue {
+    Absent
+    One { value: str }
+    /// 2 つ以上あるか、表示できる ASCII でない。中継する相手と違う値を読むおそれがあるので使わない。
+    Bad
+}
+
+/// `/mcp` が読むヘッダ。
+@derive(Eq, Show)
+pub struct McpHeaders {
+    pub origin: HeaderValue
+    pub host: HeaderValue
+    pub version: HeaderValue
+    pub method: HeaderValue
+    pub name: HeaderValue
+    pub session: HeaderValue
+    pub accept: HeaderValue
+    pub content_type: HeaderValue
+}
+
+/// `lines` は CRLF で区切ったヘッダ行。
+pub fn read_headers(lines: [u8]) -> McpHeaders {
+    McpHeaders {
+        origin: find_header(lines, "origin")
+        host: find_header(lines, "host")
+        version: find_header(lines, "mcp-protocol-version")
+        method: find_header(lines, "mcp-method")
+        name: find_header(lines, "mcp-name")
+        session: find_header(lines, "mcp-session-id")
+        accept: find_header(lines, "accept")
+        content_type: find_header(lines, "content-type")
+    }
+}
+
+pub fn find_header(lines: [u8], name: str) -> HeaderValue {
+    let found: HeaderValue = .Absent
+    let at: u64 = 0
+    while at < lines.len() {
+        let end = std.bytes.find_byte(lines, at, lines.len(), '\n')
+        let line = lines[at..end]
+        at = end + 1
+        let colon = std.bytes.find_byte(line, 0, line.len(), ':')
+        if colon == line.len() || colon != name.len() || !std.bytes.eq_ignore_ascii_case(line, 0, colon, name) { continue }
+        if !(found is .Absent) { return .Bad }
+        let from = colon + 1
+        let to = line.len()
+        while from < to && is_space(line[from]) { from += 1 }
+        while to > from && is_space(line[to - 1]) { to -= 1 }
+        for c in line[from..to] { if c != '\t' && (c < ' ' || c > '~') { return .Bad } }
+        found = .One(std.text.from_utf8_lossy(line[from..to]))
+    }
+    found
+}
+
+priv fn is_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' }
+
+// ---- 送信元 ----
+
+/// DNS リバインディングを防ぐ。手元のアドレスで開いたページと、`Origin` を送らないブラウザー以外のクライアントだけを通す。
+pub fn is_local_source(h: McpHeaders) -> bool {
+    let .One(host) = h.host else { return false }
+    if !is_local_authority(host) { return false }
+    match h.origin {
+        .Absent => true
+        .One(origin) => is_local_origin(origin)
+        .Bad => false
+    }
+}
+
+pub fn is_local_origin(origin: str) -> bool {
+    let scheme = "http://"
+    if !origin.starts_with(scheme) { return false }
+    let bytes: [u8] = origin
+    is_local_authority(bytes[scheme.len()..])
+}
+
+/// `127.0.0.1`・`localhost`・`[::1]` と、あれば正しいポート番号。
+pub fn is_local_authority(text: [u8]) -> bool {
+    for host in ["127.0.0.1", "localhost", "[::1]"] {
+        let n = host.len()
+        if text.len() < n || !std.bytes.eq_ignore_ascii_case(text, 0, n, host) { continue }
+        return text.len() == n || text[n] == ':' && is_port(text[n + 1..])
+    }
+    false
+}
+
+priv fn is_port(text: [u8]) -> bool {
+    if text.len() == 0 || text.len() > 5 { return false }
+    let port: u32 = 0
+    for c in text {
+        if c < '0' || c > '9' { return false }
+        port = port * 10 + (c - '0').to_u32()
+    }
+    port > 0 && port <= 65_535
+}
+
+// ---- 本文の下読み ----
+
+/// JSON-RPC のメッセージから、ヘッダとの照合に使う項目だけを取り出したもの。
+@derive(Eq, Show)
+pub struct Message {
+    /// JSON のままの ID。通知なら `.None`。
+    pub id: Option<str>
+    pub method: str
+    /// `params.name`。
+    pub name: Option<str> = .None
+    /// `params.uri`。
+    pub uri: Option<str> = .None
+    /// `_meta` のプロトコルの版。あれば `2026-07-28` 以降の形式。
+    pub version: Option<str> = .None
+    pub wants_progress: bool = false
+}
+
+/// リクエストを処理せずに返すエラー。`message` にはクライアントが送った値を入れない。
+@derive(Eq, Show)
+pub struct Fault {
+    pub status: u16
+    pub code: i32
+    pub message: str
+    pub id: Option<str> = .None
+    /// JSON のままの `error.data`。
+    pub data: Option<str> = .None
+}
+
+pub fn read_message(body: [u8]) -> Message fails { Fault } {
+    if body.len() > MAX_MESSAGE { fail Fault { status: 413, code: -32600, message: "The message is too large." } }
+    let doc = std.json.Doc.parse_bytes_with(body, std.json.ParseOptions { surrogates: .Reject }) catch {
+        std.json.Bad { .. } => fail Fault { status: 400, code: -32700, message: "Parse error" }
+    }
+    let root = doc.root()
+    if !root.is_object() { fail invalid("The body must be a single JSON-RPC message.", .None) }
+    let id: Option<str> = .None
+    if single(root, "id")? is .Some(n) {
+        // ID は、そのまま返しても安全な整数か文字列に限る。
+        if n.as_i64().is_none() && !n.is_str() { fail invalid("The request id must be a string or an integer.", .None) }
+        id = .Some(n.encode())
+    }
+    let method_node = single(root, "method")? ?? fail invalid("The message has no method.", id)
+    let method = method_node.as_str() ?? fail invalid("The method must be a string.", id)
+    let out = Message { id, method }
+    let .Some(params) = single(root, "params")? else { return out }
+    if !params.is_object() { return out }
+    if single(params, "name")? is .Some(n) { out.name = n.as_str() }
+    if single(params, "uri")? is .Some(n) { out.uri = n.as_str() }
+    let .Some(meta) = single(params, "_meta")? else { return out }
+    if !meta.is_object() { return out }
+    if single(meta, "io.modelcontextprotocol/protocolVersion")? is .Some(v) {
+        out.version = .Some(v.as_str() ?? fail Fault { status: 400, code: -32602, message: "The protocol version in _meta must be a string.", id: out.id.clone() })
+    }
+    out.wants_progress = single(meta, "progressToken")?.is_some()
+    out
+}
+
+priv fn invalid(message: str, id: Option<str>) -> Fault { Fault { status: 400, code: -32600, message: message.clone(), id: id.clone() } }
+
+/// 同じ項目が 2 つあると、ここで照合した値と `mcp.Session` が使う値が食い違うことがある。
+priv fn single(node: std.json.DocNode, key: str) -> Option<std.json.DocNode> from { node } fails { Fault } {
+    let count: u64 = 0
+    let it = node.fields()
+    while it.next(node) is .Some(f) { if f.key_str() == key { count += 1 } }
+    if count > 1 { fail invalid("The message repeats a field.", .None) }
+    node.get(key)
+}
+
+// ---- 世代の判定とヘッダの照合 ----
+
+@derive(Copy, Eq, Show)
+pub enum Era {
+    /// リクエストごとに完結する。
+    Modern
+    /// `initialize` で始めたセッションを使う。`version` はヘッダにあった版。
+    Handshake { version: Option<mcp.Version> }
+}
+
+/// 世代を決め、`2026-07-28` ならヘッダを本文と照合する。
+pub fn check_message(h: McpHeaders, m: Message) -> Era fails { Fault } {
+    let header: Option<str> = match h.version {
+        .Absent => .None
+        .One(v) => .Some(v.clone())
+        .Bad => fail mismatch("MCP-Protocol-Version", m)
+    }
+    let .Some(version) = m.version.clone() else {
+        if m.method == "initialize" { return .Handshake(.None) }
+        let .Some(v) = header else { return .Handshake(.None) }
+        let known = mcp.Version.parse(v) ?? fail unsupported(v, m)
+        if known.era() is .Handshake { return .Handshake(.Some(known)) }
+        // 通知の `_meta` は省略できる。
+        if m.id is .Some(_) { fail Fault { status: 400, code: -32602, message: "params._meta must carry io.modelcontextprotocol/protocolVersion.", id: m.id.clone() } }
+        check_modern_headers(h, m)?
+        return .Modern
+    }
+    if header != .Some(version.clone()) { fail mismatch("MCP-Protocol-Version", m) }
+    let modern = if mcp.Version.parse(version) is .Some(v) { v.era() is .Modern } else { false }
+    if !modern { fail unsupported(version, m) }
+    check_modern_headers(h, m)?
+    .Modern
+}
+
+priv fn check_modern_headers(h: McpHeaders, m: Message) fails { Fault } {
+    // 通知の `Mcp-Method` は仕様で必須と決まっていない。あれば照合する。
+    let optional = m.id is .None && h.method is .Absent
+    if !optional && h.method != .One(m.method.clone()) { fail mismatch("Mcp-Method", m) }
+    let target: Option<str> = match m.method {
+        "tools/call" | "prompts/get" => m.name
+        "resources/read" => m.uri
+        _ => return
+    }
+    let .One(raw) = h.name else { fail mismatch("Mcp-Name", m) }
+    let decoded = decode_header_value(raw)
+    if decoded.is_none() || decoded != target { fail mismatch("Mcp-Name", m) }
+}
+
+priv fn mismatch(header: str, m: Message) -> Fault {
+    Fault { status: 400, code: ERROR_HEADER_MISMATCH, message: "The $header header is missing or does not match the request body.", id: m.id.clone() }
+}
+
+priv fn unsupported(version: str, m: Message) -> Fault {
+    let e = mcp.unsupported_protocol_version(version)
+    Fault { status: 400, code: e.code, message: "Unsupported protocol version", id: m.id.clone(), data: e.data.clone() }
+}
+
+/// `=?base64?…?=` なら復号する。base64 か UTF-8 として正しくなければ `.None`。
+pub fn decode_header_value(raw: str) -> Option<str> {
+    let head = "=?base64?"
+    let tail = "?="
+    if raw.len() < head.len() + tail.len() || !raw.starts_with(head) || !raw.ends_with(tail) { return .Some(raw.clone()) }
+    let bytes: [u8] = raw
+    let decoded: Option<Vec<u8>> = try std.enc.base64_decode_vec(bytes[head.len()..raw.len() - tail.len()], .Standard)
+    let .Some(value) = decoded else { return .None }
+    (try std.text.from_utf8_slice(value)).ok()
+}
+
+// ---- 応答の形式 ----
+
+/// `Accept` に `kind`（`application/json` など）が含まれるか。省略されていれば何でもよい。
+pub fn accepts(h: McpHeaders, kind: str) -> bool {
+    let .One(value) = h.accept else { return h.accept is .Absent }
+    let family = "${kind[..kind.find("/") ?? 0]}/*"
+    for part in value.split(",") {
+        let range = media_type(part)
+        if range == kind || range == family || range == "*/*" { return true }
+    }
+    false
+}
+
+/// `Accept` に、ワイルドカードではなく `text/event-stream` と書かれているか。
+pub fn accepts_stream(h: McpHeaders) -> bool {
+    let .One(value) = h.accept else { return false }
+    for part in value.split(",") { if media_type(part) == "text/event-stream" { return true } }
+    false
+}
+
+/// 引数を除いた小文字の名前。
+priv fn media_type(part: str) -> str { part[..part.find(";") ?? part.len()].trim_view().to_owned().ascii_lower_str() }
+
+/// HTML のフォームから送れる形式を断る。
+pub fn is_json(h: McpHeaders) -> bool { if h.content_type is .One(v) { media_type(v) == "application/json" } else { false } }
+
+/// `mcp.Session` が返したメッセージの HTTP ステータス。
+pub fn status_of_reply(era: Era, reply: [u8]) -> u16 {
+    let code: Option<i64> = try error_code(reply)
+    match code ?? 0 {
+        0 => 200
+        -32601 => if era is .Modern { 404 } else { 200 }
+        -32603 => if era is .Modern { 500 } else { 200 }
+        -32700 | -32600 => 400
+        _ => if era is .Modern { 400 } else { 200 }
+    }
+}
+
+priv fn error_code(reply: [u8]) -> i64 fails { std.json.Bad } {
+    let root = std.json.Cursor.new(reply)
+    let .Some(e) = root.opt_field("error")? else { return 0 }
+    e.i64_or("code", 0)?
+}
+
+/// ID が分からないときは項目ごと省く。
+pub fn Fault.body(f: Fault) -> str {
+    let id = if f.id is .Some(raw) { ",\"id\":$raw" } else { "" }
+    let data = if f.data is .Some(raw) { ",\"data\":$raw" } else { "" }
+    "{\"jsonrpc\":\"2.0\"$id,\"error\":{\"code\":${f.code},\"message\":${std.json.encode(f.message)}$data}}"
+}
+
+/// 本文が揃っている応答。`headers` は追加のヘッダ。
+priv fn send(mut socket: http.Socket, status: u16, headers: [(str, str)], body: [u8]) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let tx = std.bytes.Bytes.with_capacity(body.len() + 512)
+    let w = http.begin_response(mut tx, status, vamp.proxy.http_date())
+    if body.len() > 0 { let _ = w.header(mut tx, "content-type", "application/json") }
+    let _ = w.header(mut tx, "cache-control", "no-store")
+    let _ = w.header(mut tx, "connection", "close")
+    for (name, value) in headers { let _ = w.header(mut tx, name, value) }
+    let b = w.begin_body_sized(mut tx, body.len())
+    tx.push_bytes(body)
+    b.finish(mut tx)
+    vamp.proxy.write_out(mut socket, tx.view_of())
+}
+
+priv fn send_fault(mut socket: http.Socket, f: Fault) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } { let _ = send(mut socket, f.status, [], f.body()) }

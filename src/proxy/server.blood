@@ -32,16 +32,6 @@ pub struct Server {
     priv stopping: std.sync.Atomic<bool>
 }
 
-/// `/mcp` の処理。管理用トークンはサーバーが確かめてから渡す。応答はすべてここで書く。
-pub shareable service McpEndpoint {
-    fn serve(req: http.Request, mut socket: http.Socket);
-}
-
-/// MCP を提供しない。
-pub layer McpEndpoint.Absent: McpEndpoint needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    fn serve(_req: http.Request, mut socket: http.Socket) { let _ = send_error_reply(mut socket, .OpenAiChat, 404, "MCP is not available.", RouteHeaders {}) }
-}
-
 /// 待ち受けてよいアドレス。ループバックでなければ `.None`。
 priv fn loopback_addr(addr: str, port: u16) -> Option<std.sys.SocketAddr> {
     let ip = http.parse_ip(if addr == "localhost" { "127.0.0.1" } else { addr }) ?? return .None
@@ -83,9 +73,9 @@ pub fn Server.stop(s: Server) needs { std.sys.Net } {
 /// `stop` が呼ばれるか、呼び出し元のスコープが取り消されるまで動かす。取り消しは処理中のリクエストも打ち切る。
 ///
 /// `claude` コマンドのブリッジもここで動かす。ワーカーと同じ数だけあるので、ブリッジの空きを待つことはない。
-pub fn Server.run(s: Server, hub: vamp.store.Hub, auth: vamp.auth.AuthManager, tokens: vamp.store.AuthTokens)
+pub fn Server.run(s: Server, hub: vamp.store.Hub, auth: vamp.auth.AuthManager, tokens: vamp.store.AuthTokens, tools: vamp.mcp.ToolState)
     needs {
-        sql.Db, McpEndpoint, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks
+        sql.Db, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks
         std.sys.Unix, std.sys.Process, std.sys.Fs
     } {
     let accepted: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(1)
@@ -94,7 +84,7 @@ pub fn Server.run(s: Server, hub: vamp.store.Hub, auth: vamp.auth.AuthManager, t
         let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         let bridges = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         for _ in 0..s.config.workers {
-            workers.push_linear(fork { run_worker(accepted, s.config, hub, auth, jobs, tokens) })
+            workers.push_linear(fork { run_worker(accepted, s.config, hub, auth, jobs, tokens, tools) })
             bridges.push_linear(fork { vamp.auth.run_bridge(jobs, auth.config().cli) })
         }
         s.accept_until_stopped(accepted)
@@ -131,15 +121,15 @@ priv fn Server.accept_until_stopped(s: Server, accepted: std.sync.Channel<std.os
     }
 }
 
-priv fn run_worker(accepted: std.sync.Channel<std.os.Fd>, config: ServerConfig, hub: vamp.store.Hub, auth: vamp.auth.AuthManager, jobs: std.sync.Channel<vamp.auth.BridgeJob>, tokens: vamp.store.AuthTokens)
-    needs { sql.Db, McpEndpoint, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Unix } {
+priv fn run_worker(accepted: std.sync.Channel<std.os.Fd>, config: ServerConfig, hub: vamp.store.Hub, auth: vamp.auth.AuthManager, jobs: std.sync.Channel<vamp.auth.BridgeJob>, tokens: vamp.store.AuthTokens, tools: vamp.mcp.ToolState)
+    needs { sql.Db, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Unix, std.sys.Fs, std.tasks.Tasks } {
     provide { http.tls.Live, vamp.auth.Live(auth, jobs) } {
         loop {
             let next = try accepted.recv()
             let .Ok(fd) = move next else { break }
             let opened = try http.Socket.from_fd(move fd)
             if move opened is .Ok(socket) {
-                serve_connection(mut socket, config, hub, tokens)
+                if serve_connection(mut socket, config, hub, tokens) is .Some(req) { vamp.mcp.serve(tools, hub, auth, jobs, req, mut socket) }
                 socket.close()
             }
         }
@@ -172,12 +162,16 @@ pub fn receive(mut socket: http.Socket, config: ServerConfig) -> Received needs 
     }
 }
 
-priv fn serve_connection(mut socket: http.Socket, config: ServerConfig, hub: vamp.store.Hub, tokens: vamp.store.AuthTokens)
-    needs { AuthProvider, McpEndpoint, http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+/// 管理用トークンを確かめた `/mcp` のリクエストだけは、応答せずに返す。
+priv fn serve_connection(mut socket: http.Socket, config: ServerConfig, hub: vamp.store.Hub, tokens: vamp.store.AuthTokens) -> Option<http.Request>
+    needs { AuthProvider, http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     match move receive(mut socket, config) {
-        .Ready(req) => serve_request(mut socket, req, config, hub, tokens)
-        .Refused(status) => { let _ = send_error_reply(mut socket, .OpenAiChat, status, "The HTTP request could not be accepted.", RouteHeaders {}) }
-        .Gone => {}
+        .Ready(req) => if serve_request(mut socket, req, config, hub, tokens) { .None } else { .Some(req) }
+        .Refused(status) => {
+            let _ = send_error_reply(mut socket, .OpenAiChat, status, "The HTTP request could not be accepted.", RouteHeaders {})
+            .None
+        }
+        .Gone => .None
     }
 }
 
@@ -211,8 +205,9 @@ priv fn endpoint_of(method: http.Method, path: str) -> Endpoint {
     }
 }
 
-priv fn serve_request(mut socket: http.Socket, req: http.Request, config: ServerConfig, hub: vamp.store.Hub, tokens: vamp.store.AuthTokens)
-    needs { AuthProvider, McpEndpoint, http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+/// 応答したら `true`。`/mcp` への正しいリクエストなら、何もせずに `false`。
+priv fn serve_request(mut socket: http.Socket, req: http.Request, config: ServerConfig, hub: vamp.store.Hub, tokens: vamp.store.AuthTokens) -> bool
+    needs { AuthProvider, http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let endpoint = endpoint_of(req.method(), std.text.from_utf8_slice(req.path()) ?? "")
     // エラーの形は、呼び出したプロトコルに合わせる。
     let protocol: vamp.core.WireProtocol = if endpoint is .Infer { protocol, .. } { protocol } else { .OpenAiChat }
@@ -228,15 +223,15 @@ priv fn serve_request(mut socket: http.Socket, req: http.Request, config: Server
     }
     if refusal is .Some((status, message)) {
         let _ = send_error_reply(mut socket, protocol, status, message, RouteHeaders {})
-        return
+        return true
     }
     match endpoint {
         .Infer { protocol: p, gemini } => execute(hub, mut socket, req, Inference { protocol: p, gemini: gemini.clone() }, config.timeouts)
         .Models => { let _ = send_body(mut socket, 200, "application/json", models_body(hub), RouteHeaders {}) }
         .Health => { let _ = send_body(mut socket, 200, "application/json", "{\"status\":\"ok\"}", RouteHeaders {}) }
-        .Mcp => McpEndpoint.serve(req, mut socket)
-        .Missing | .WrongMethod => {}
+        .Mcp | .Missing | .WrongMethod => {}
     }
+    !(endpoint is .Mcp)
 }
 
 /// 各 SDK が使うヘッダのどれかに推論用トークンがあるか。クエリの `key` は、URL が記録に残りやすいので受け付けない。

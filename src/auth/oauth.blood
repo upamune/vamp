@@ -165,8 +165,6 @@ pub fn authorize_url(client: OAuthClient, redirect_uri: str, challenge: str, sta
 /// 認可の後にブラウザーが受け取った値。
 pub linear struct Callback { pub code: std.crypto.Secret<std.bytes.Bytes>, pub state: std.crypto.Secret<std.bytes.Bytes> }
 
-pub fn Callback.new(code: [u8], state: [u8]) -> Callback { Callback { code: secret_copy(code), state: secret_copy(state) } }
-
 pub fn Callback.wipe(move c: Callback) {
     let Callback { code, state } = move c
     std.crypto.Secret.wipe(move code)

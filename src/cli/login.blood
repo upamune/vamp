@@ -1,0 +1,203 @@
+/// `vamp login`。秘密値は標準入力か、端末なら入力を表示しないプロンプトから読む。
+namespace vamp.cli
+
+/// 入力の上限。末尾の改行を含む。
+priv const MAX_INPUT: u64 = 16_384
+
+/// 登録を終えた認証情報。
+priv struct Registered { ref_id: str, plan: Option<vamp.auth.Plan> }
+
+priv fn login(c: LoginCommand)
+    needs {
+        std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Tty
+    } fails { Problem } {
+    let (db, key_file, connect) = match c {
+        .Codex { args: a } => (a.db.clone(), a.key_file.clone(), !a.no_connection)
+        .Claude { args: a } => (a.db.clone(), a.key_file.clone(), !a.no_connection)
+        .ClaudeCli { args: a } => (a.db.clone(), a.key_file.clone(), !a.no_connection)
+        .Gemini { args: a } => (a.db.clone(), a.key_file.clone(), !a.no_connection)
+        .GeminiKey { args: a } => (a.db.clone(), a.key_file.clone(), !a.no_connection)
+        .ApiKey { args: a } => (a.db.clone(), a.key_file.clone(), false)
+    }
+    let p = paths_of(db, key_file)?
+    prepare_existing(p.db)?
+    let auth = vamp.auth.AuthManager.new(open_vault(p.key_file)?, auth_config())
+    defer auth.close()
+    try {
+        provide { sql.sqlite.Open(p.db, vamp.store.open_options()), http.DnsLookup, http.tls.Live } {
+            vamp.store.configure_session()?
+            let done = register(auth, c)?
+            say("Stored the credential `${done.ref_id}`.")
+            if done.plan is .Some(plan) && connect {
+                let id = vamp.mcp.ensure_connection(auth, plan, done.ref_id, stamp())?
+                say("Connection `$id` uses it.")
+            } else { say("Add a connection that uses it with the MCP tool `add_connection`.") }
+        }
+    } catch {
+        Problem { message } => fail Problem { message }
+        vamp.store.RepoError.AlreadyExists => fail problem("The credential was stored, but another connection already has this ID. Add one with the MCP tool `add_connection`.")
+        _ => fail problem("${p.db} could not be read or written.")
+    }
+}
+
+priv fn stamp() -> vamp.store.Stamp needs { std.sys.Clock } { vamp.store.Stamp { actor: .Cli, now_ms: vamp.store.now_ms() } }
+
+priv fn register(auth: vamp.auth.AuthManager, c: LoginCommand) -> Registered
+    needs { sql.Db, http.HostLookup, http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Tty } fails { Problem } {
+    match c {
+        .Codex { args: a } => {
+            if a.device { login_by_device(auth, .Codex, a.id)? } else { login_by_browser(auth, .Codex, a.id)? }
+            Registered { ref_id: a.id.clone(), plan: .Some(.Codex) }
+        }
+        .Gemini { args: a } => {
+            login_by_browser(auth, .Gemini, a.id)?
+            Registered { ref_id: a.id.clone(), plan: .Some(.GeminiOAuth) }
+        }
+        .Claude { args: a } => {
+            check_id(a.id)?
+            let token = read_secret("Token printed by `claude setup-token`: ")?
+            let _ = auth.register_setup_token(a.id, move token, stamp()) catch { e => fail problem(vamp.mcp.login_problem(e)) }
+            Registered { ref_id: a.id.clone(), plan: .Some(.ClaudeOAuth) }
+        }
+        .ClaudeCli { args: a } => {
+            check_id(a.id)?
+            auth.register_claude_cli(a.id, vamp.auth.CliAccount { config_dir: a.config_dir.clone(), binary: a.binary.clone() }, stamp()) catch { e => fail problem(cli_account_problem(e)) }
+            Registered { ref_id: a.id.clone(), plan: .Some(.ClaudeCli) }
+        }
+        .GeminiKey { args: a } => {
+            check_id(a.id)?
+            let key = read_secret("Gemini API key: ")?
+            auth.register_gemini_key(a.id, move key, stamp()) catch { e => fail problem(vamp.mcp.login_problem(e)) }
+            Registered { ref_id: a.id.clone(), plan: .Some(.GeminiCredits) }
+        }
+        .ApiKey { args: a } => {
+            check_id(a.id)?
+            let spec = vamp.store.CredentialSpec { ref_id: a.id.clone(), provider: a.provider.clone(), origin: a.origin.clone() }
+            let key = read_secret("API key: ")?
+            auth.register_api_key(spec, move key, stamp()) catch {
+                vamp.store.RepoError.InvalidProvider => fail problem("The provider name is invalid.")
+                vamp.store.RepoError.InvalidUrl => fail problem("The origin must look like `https://api.example.com`, without a path.")
+                vamp.store.RepoError.CredentialMismatch => fail problem("This ID already belongs to another provider or origin.")
+                vamp.store.VaultError.EmptySecret => fail problem("No key was given.")
+                vamp.store.VaultError.InvalidLabel => fail problem("The origin must look like `https://api.example.com`, without a path.")
+                _ => fail problem("The credential could not be stored.")
+            }
+            Registered { ref_id: a.id.clone(), plan: .None }
+        }
+    }
+}
+
+/// 秘密値を入力させる前に確かめる。
+priv fn check_id(id: str) fails { Problem } {
+    if !vamp.store.is_ref_id(id) { fail problem("An ID may contain only letters, digits, `-`, `_` and `.`, and must start with a letter or digit.") }
+}
+
+priv fn cli_account_problem(e: vamp.auth.CliAccountError) -> str {
+    match e {
+        .InvalidPath => "`--config-dir` and `--binary` must be absolute paths without `.` or `..`."
+        .NotDirectory => "`--config-dir` is not a directory."
+        .Permissions(_) => "Other users can access `--config-dir`. Restrict it with `chmod 700`."
+        .NotExecutable => "`--binary` is not an executable file."
+        .Storage => "The credential could not be stored."
+    }
+}
+
+/// 1 行の秘密値を読む。末尾の改行は除く。
+priv fn read_secret(prompt: str) -> std.crypto.Secret<std.bytes.Bytes> needs { std.sys.Stdio, std.sys.Tty } fails { Problem } {
+    let got = if std.sys.Stdio.is_tty(0) { try std.sys.Tty.prompt_no_echo(prompt, MAX_INPUT) } else { try std.sys.Stdio.read_all_bytes(MAX_INPUT) }
+    let .Ok(raw) = move got else { fail problem("The secret could not be read from standard input.") }
+    let whole = std.crypto.Secret.from_mut(mut raw)
+    defer std.crypto.Secret.wipe(move whole)
+    let end = whole.expose_bytes().len()
+    while end > 0 && (whole.expose_bytes()[end - 1] == '\n' || whole.expose_bytes()[end - 1] == '\r') { end -= 1 }
+    if end == 0 { fail problem("No secret was given on standard input.") }
+    let line = std.bytes.Bytes.with_capacity(end)
+    line.push_bytes(whole.expose_bytes()[..end])
+    std.crypto.Secret.from_mut(mut line)
+}
+
+// ---- ブラウザーでのログイン ----
+
+/// リダイレクトを受け取る待ち受け。`localhost` の決まったポートを使う。
+priv fn login_by_browser(auth: vamp.auth.AuthManager, vendor: vamp.auth.Vendor, ref_id: str)
+    needs { sql.Db, http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Problem } {
+    let config = auth.config()
+    let redirect = http.parse_url(config.client(vendor).redirect_uri) ?? fail problem(vamp.mcp.login_problem(.NotConfigured))
+    let opened = try std.sys.Net.listen(std.sys.SocketAddr.localhost(redirect.port), std.sys.ListenOptions {})
+    let .Ok(listener) = move opened else { fail problem("Port ${redirect.port} is in use, so the browser cannot return here. Close the other program and try again.") }
+    defer std.sys.Net.close_quiet(move listener)
+    let prompt = auth.start_browser_login(vendor, ref_id, "") catch { e => fail problem(vamp.mcp.login_problem(e)) }
+    say("Open this URL in a browser on this machine and approve:\n\n${prompt.url}\n")
+    let received = wait_for_callback(listener, redirect.target, prompt.expires_at_ms)
+    let .Some(callback) = move received else { fail problem("The login was denied or took too long.") }
+    let _ = auth.complete_browser_login(prompt.session_id, move callback, stamp()) catch { e => fail problem(vamp.mcp.login_problem(e)) }
+}
+
+/// リダイレクトを待つ間、期限を確かめる間隔。
+priv const ACCEPT_POLL_NS: u64 = 1_000_000_000
+
+/// 認可コードを受け取るまで待つ。ブラウザーが送るほかのリクエスト（アイコンなど）には 404 を返す。
+///
+/// 期限が切れたか、利用者が断ったら `.None`。
+priv fn wait_for_callback(listener: std.os.Fd, path: str, expires_at_ms: u64) -> Option<vamp.auth.Callback> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let config = vamp.proxy.ServerConfig { receive_ms: 5_000, max_body: 4_096 }
+    while vamp.store.now_ms() < expires_at_ms {
+        if !wait_readable(listener, ACCEPT_POLL_NS) { continue }
+        let accepted = try std.sys.Net.accept(listener)
+        let .Ok(fd) = move accepted else { continue }
+        let opened = try http.Socket.from_fd(move fd)
+        let .Ok(socket) = move opened else { continue }
+        defer socket.close()
+        match move vamp.proxy.receive(mut socket, config) {
+            .Ready(req) => {
+                if !(req.method() is .Get) || std.text.from_utf8_lossy(req.path()) != path {
+                    answer_page(mut socket, 404, "Not found.")
+                    continue
+                }
+                let callback = vamp.auth.parse_callback(std.text.from_utf8_lossy(req.query()))
+                if callback.is_some() { answer_page(mut socket, 200, "vamp received the login. You can close this page.") } else { answer_page(mut socket, 400, "The login was not completed. Return to the terminal.") }
+                return move callback
+            }
+            .Refused(_) => answer_page(mut socket, 400, "Bad request.")
+            .Gone => {}
+        }
+    }
+    .None
+}
+
+/// `accept` がすぐに戻る状態になるまで、最長 `timeout_ns` 待つ。
+priv fn wait_readable(listener: std.os.Fd, timeout_ns: u64) -> bool needs { std.sys.Poll } {
+    // 調べられなければ、`accept` に任せる。
+    (try poll_readable(listener, timeout_ns)).ok() ?? true
+}
+
+priv fn poll_readable(listener: std.os.Fd, timeout_ns: u64) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    let p = std.sys.Poll.open()?
+    defer { let _ = (try std.sys.Poll.close(mut p)).ok() }
+    std.sys.Poll.register_fd(mut p, listener.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    std.sys.Poll.wait(mut p, mut events, .Some(timeout_ns))? > 0
+}
+
+/// 受け取った値は書かない。
+priv fn answer_page(mut socket: http.Socket, status: u16, text: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let _ = vamp.proxy.write_out(mut socket, "HTTP/1.1 $status X\r\ncontent-type: text/plain; charset=utf-8\r\ncache-control: no-store\r\nreferrer-policy: no-referrer\r\nconnection: close\r\ncontent-length: ${text.len()}\r\n\r\n$text")
+}
+
+// ---- Device Code ----
+
+priv fn login_by_device(auth: vamp.auth.AuthManager, vendor: vamp.auth.Vendor, ref_id: str)
+    needs { sql.Db, http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Problem } {
+    let prompt = auth.start_device_login(vendor, ref_id) catch { e => fail problem(vamp.mcp.login_problem(e)) }
+    say("Open ${prompt.url} and enter this code:\n\n    ${prompt.user_code}\n")
+    loop {
+        match auth.poll_device_login(prompt.session_id, stamp()) catch { e => fail problem(vamp.mcp.login_problem(e)) } {
+            .Done(_) => return
+            .Pending(next_poll_ms) => {
+                let now = vamp.store.now_ms()
+                // 時計が進んだり戻ったりしても、長く止まらないようにする。
+                std.sys.Clock.sleep(std.time.millis(std.num.min(std.num.max(next_poll_ms.saturating_sub(now), 200), 30_000).to_i64()))
+            }
+        }
+    }
+}

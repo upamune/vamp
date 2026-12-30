@@ -1,0 +1,125 @@
+/// `/mcp` のテストの部品。モック上流・一時ディレクトリの DB・作り物の鍵だけを使う。
+namespace vamp.mcp
+
+priv const ADMIN: str = "admin-token-0123456789"
+priv const CLIENT: str = "client-token-0123456789"
+priv const VAULT_KEY: str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+/// 応答にも記録にも出てはいけない値。
+priv const DUMMY_SECRET: str = "sk-dummy-0123456789-0123456789"
+priv const PONG: str = "{\"id\":\"c1\",\"object\":\"chat.completion\",\"model\":\"up-real\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"private-answer\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}"
+
+priv const BY: vamp.store.Stamp = vamp.store.Stamp { actor: .Cli, now_ms: 1_000 }
+
+/// テストから見たゲートウェイ。
+priv struct Site { priv port: u16, priv upstream: u16, priv dir: str }
+
+/// 認証情報のいらない接続 `a` と `b`、認証情報 `key-1` を用意する。どちらの接続もモック上流につながる。
+priv fn seed_site(vault: vamp.store.Vault, upstream: u16) needs { sql.Db, std.sys.Random } fails { sql.Error, vamp.store.RepoError, vamp.store.VaultError } {
+    for id in ["a", "b"] {
+        vamp.store.add_connection(vamp.store.ConnectionSpec {
+            id: id.clone(), provider: "test", protocol: .OpenAiChat, auth: .ApiKey, billing: .Free, mapping_text: "test/m1 -> up-$id"
+            base_url: "http://127.0.0.1:$upstream", allow_private_host: true
+        }, .None, BY)?
+    }
+    vamp.store.register_credential(vault, vamp.store.CredentialSpec { ref_id: "key-1", provider: "openai", origin: "https://api.example.test" }, DUMMY_SECRET, BY)?
+}
+
+/// ゲートウェイを起動して `body` を呼ぶ。モック上流は `replies` を順に返す。
+@inline
+priv fn with_site(replies: Vec<str>, body: (Site) -> () fails E)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, std.sys.Unix, std.sys.Process }
+    fails { sql.Error, vamp.store.RepoError, vamp.store.VaultError, vamp.store.TokenConfigError, vamp.store.PathError, vamp.proxy.BindError, std.sys.IoError, std.os.Errno, E } {
+    let dir = std.r#test.TempDir.with_prefix("vamp-mcp")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let path = dir.join("vamp/vamp.db")?
+    vamp.store.prepare_database(path)?
+    let mock = vamp.proxy.Mock.open()?
+    defer vamp.proxy.close_mock(move mock)
+    let upstream = mock.port()?
+    let tokens = vamp.store.AuthTokens.new(.Some(CLIENT), .Some(ADMIN))?
+    provide { sql.sqlite.Open(path, vamp.store.open_options()), http.DnsLookup } {
+        vamp.store.configure_session()?
+        let auth = vamp.auth.AuthManager.new(vamp.store.Vault.from_text(VAULT_KEY)?, vamp.auth.default_config("", ""))
+        defer auth.close()
+        auth.vault.with { mut v => seed_site(v, upstream)? }
+        let hub = vamp.store.Hub.open(vamp.store.now_ms())?
+        defer hub.release()
+        let server = vamp.proxy.Server.bind(vamp.proxy.ServerConfig { workers: 3 })?
+        defer server.close()
+        let tools = ToolState.new(ToolOptions { home: dir.path().clone(), timeouts: vamp.proxy.Timeouts { connect_ms: 2_000, reply_head_ms: 5_000 } })?
+        defer tools.close()
+        scope {
+            let writer = fork { hub.run() }
+            let peer = fork { vamp.proxy.run_mock(mock, replies) }
+            let gateway = fork { server.run(hub, auth, tokens, tools) }
+            // 途中で失敗しても、待ち受けを止めてから抜ける。
+            defer {
+                server.stop()
+                std.tasks.Task.join_ok(move gateway)
+                std.tasks.Task.cancel(move peer)
+                hub.close()
+                std.tasks.Task.join_ok(move writer)
+            }
+            body(Site { port: server.port(), upstream, dir: dir.path().clone() })?
+        }
+    }
+}
+
+/// `/mcp` に送る。`headers` は CRLF で終わるヘッダ行。`host` と認証も自分で書く。
+priv fn raw_post(s: Site, headers: str, body: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    vamp.proxy.call(s.port, "POST /mcp HTTP/1.1\r\n${headers}content-length: ${body.len()}\r\n\r\n$body")
+}
+
+priv const BASE_HEADERS: str = "host: 127.0.0.1\r\nauthorization: Bearer admin-token-0123456789\r\ncontent-type: application/json\r\naccept: application/json, text/event-stream\r\n"
+priv const MODERN: str = "mcp-protocol-version: 2026-07-28\r\n"
+priv const META: str = "\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}"
+
+/// `2026-07-28` の本文。`params` は空か、`,` で終わる項目。
+priv fn modern_body(method: str, params: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"$method\",\"params\":{$params\"_meta\":{$META}}}" }
+
+/// 正しいヘッダを付けて送る。`name` は `Mcp-Name`。
+priv fn modern(s: Site, method: str, params: str, name: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let extra = if name.is_empty() { "" } else { "mcp-name: $name\r\n" }
+    raw_post(s, "$BASE_HEADERS${MODERN}mcp-method: $method\r\n$extra", modern_body(method, params))
+}
+
+/// ツールを呼び、`structuredContent` の JSON を返す。断られたら `refused: 理由`。
+priv fn use_tool(s: Site, name: str, args: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let answer = modern(s, "tools/call", "\"name\":\"$name\",\"arguments\":$args,", name)
+    if field(answer, ["result", "isError"]) == "true" { return "refused: ${field(answer, ["result", "content", "0", "text"])}" }
+    field(answer, ["result", "structuredContent"])
+}
+
+/// 応答の本文の項目。文字列はそのまま、それ以外は JSON で返す。なければ空。
+priv fn field(answer: str, path: [str]) -> str { json_field(vamp.proxy.body_of(answer), path) }
+
+priv fn json_field(text: str, path: [str]) -> str {
+    let found: Option<str> = try dig(std.json.Cursor.new(text), path)
+    found ?? ""
+}
+
+priv fn dig(c: std.json.Cursor, path: [str]) -> str fails { std.json.Bad } {
+    if path.len() > 0 {
+        let next = if c.kind()? is .Array { c.index((try std.num.parse_u64(path[0])).ok() ?? 0)? } else { c.field(path[0])? }
+        return dig(next, path[1..])?
+    }
+    if c.kind()? is .Str { c.as_str()? } else { std.text.from_utf8_lossy(c.raw()?) }
+}
+
+/// モデル `test/m1` に推論を 1 回頼み、担当した接続の ID を返す。
+priv fn who_answers(s: Site) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let body = "{\"model\":\"test/m1\",\"messages\":[{\"role\":\"user\",\"content\":\"private-prompt\"}]}"
+    vamp.proxy.header_of(vamp.proxy.call(s.port, "POST /v1/chat/completions HTTP/1.1\r\nhost: 127.0.0.1\r\nauthorization: Bearer $CLIENT\r\ncontent-type: application/json\r\ncontent-length: ${body.len()}\r\n\r\n$body"), "x-vamp-connection")
+}
+
+/// 最初の使用量が記録されるまで待ち、そのエラーの種類を返す。
+priv fn last_error(s: Site) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    for _ in 0..60 {
+        let kind = json_field(use_tool(s, "get_recent_requests", "{\"limit\":1}"), ["requests", "0", "error"])
+        if !kind.is_empty() { return kind }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    ""
+}
+
+priv fn status(answer: str) -> str { vamp.proxy.status_of(answer) }

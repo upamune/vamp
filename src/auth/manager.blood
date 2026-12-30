@@ -130,19 +130,33 @@ pub fn AuthManager.register_setup_token(m: AuthManager, ref_id: str, move token:
     save_tokens(m, .Claude, provider_name(.Claude), ref_id, tokens, by)?
 }
 
-/// AI Pro/Ultra のクレジットが付く API キーを登録する。
+/// API キーを登録する。同じ ID があれば、提供元と送信先が同じときだけ差し替える。
+pub fn AuthManager.register_api_key(m: AuthManager, spec: vamp.store.CredentialSpec, move key: std.crypto.Secret<std.bytes.Bytes>, by: vamp.store.Stamp)
+    needs { sql.Db, std.sys.Random } fails { sql.Error, vamp.store.RepoError, vamp.store.VaultError } {
+    defer std.crypto.Secret.wipe(move key)
+    m.vault.with { mut v => save_api_key(v, spec, key.expose_bytes(), by)? }
+}
+
+priv fn save_api_key(v: vamp.store.Vault, spec: vamp.store.CredentialSpec, key: [u8], by: vamp.store.Stamp) needs { sql.Db, std.sys.Random } fails { sql.Error, vamp.store.RepoError, vamp.store.VaultError } {
+    try { vamp.store.register_credential(v, spec, key, by)? } catch {
+        vamp.store.RepoError.AlreadyExists => vamp.store.rotate_credential(v, spec, key, by)?
+        _ => ?
+    }
+}
+
+/// AI Pro/Ultra のクレジットが付く API キーを登録する。同じ ID があれば差し替える。
 pub fn AuthManager.register_gemini_key(m: AuthManager, ref_id: str, move key: std.crypto.Secret<std.bytes.Bytes>, by: vamp.store.Stamp) needs { sql.Db, std.sys.Random } fails { OAuthError } {
     defer std.crypto.Secret.wipe(move key)
     if !is_gemini_key(key.expose_bytes()) { fail OAuthError.InvalidRequest }
     let spec = vamp.store.CredentialSpec { ref_id: ref_id.clone(), provider: "google", origin: GEMINI_API_URL }
-    try { m.vault.with { mut v => vamp.store.register_credential(v, spec, key.expose_bytes(), by)? } } catch { _ => fail OAuthError.Storage }
+    try { m.vault.with { mut v => save_api_key(v, spec, key.expose_bytes(), by)? } } catch { _ => fail OAuthError.Storage }
 }
 
 /// `claude` コマンドのアカウントを登録する。設定ディレクトリでのログインは、利用者が公式の手順で済ませておく。
 pub fn AuthManager.register_claude_cli(m: AuthManager, ref_id: str, account: CliAccount, by: vamp.store.Stamp) needs { sql.Db, std.sys.Fs, std.sys.Random } fails { CliAccountError } {
     check_cli_account(account)?
     let spec = vamp.store.CredentialSpec { ref_id: ref_id.clone(), provider: "anthropic", origin: vamp.core.CLAUDE_CLI_ORIGIN }
-    try { m.vault.with { mut v => vamp.store.register_credential(v, spec, encode_cli_account(account), by)? } } catch { _ => fail CliAccountError.Storage }
+    try { m.vault.with { mut v => save_api_key(v, spec, encode_cli_account(account), by)? } } catch { _ => fail CliAccountError.Storage }
 }
 
 /// サブスクリプションの接続の種類。

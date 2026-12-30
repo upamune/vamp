@@ -1,0 +1,89 @@
+/// `vamp serve`。ゲートウェイを組み立てて動かし、止める合図で終わる。
+namespace vamp.cli
+
+/// 止める合図の後、処理中のリクエストを待つ時間。systemd の `TimeoutStopSec` より短くする。
+priv const DRAIN_NS: u64 = 20_000_000_000
+priv const EADDRINUSE: i32 = 98
+/// 合図を 1 回待つ長さ。来なければ待ち直す。
+priv const SIGNAL_POLL_NS: u64 = 1_000_000_000
+
+pub fn serve_until_signal(a: ServeArgs)
+    needs {
+        std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Unix, std.sys.Process
+        std.sys.Stdio, std.sys.Signals, std.tasks.Tasks
+    } fails { Problem } {
+    // 起動の途中で届いた合図も受け取れるように、最初に開く。
+    let opened = try std.sys.Signals.open([.Int, .Term])
+    let .Ok(watcher) = move opened else { fail problem("Signals could not be watched.") }
+    defer { let _ = (try std.sys.Signals.close(move watcher)).ok() }
+    let unsaved = serve(a) { url =>
+        say("vamp ${vamp.VERSION} listens on $url")
+        loop {
+            match try std.sys.Signals.wait(watcher, .Some(SIGNAL_POLL_NS)) {
+                .Ok(.None) => {}
+                .Ok(.Some(_)) | .Err(_) => break
+            }
+        }
+        say("Stopping. Requests in progress may take a moment.")
+    }?
+    if unsaved > 0 { std.sys.Stdio.eprintln("vamp: $unsaved usage records could not be saved.") }
+}
+
+/// ゲートウェイを起動して `body` を呼び、`body` が戻ったら止める。保存できなかった使用量の件数を返す。
+@inline
+priv fn serve(a: ServeArgs, body: str -> ()) -> u64
+    needs {
+        std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Unix, std.sys.Process, std.tasks.Tasks
+    } fails { Problem } {
+    let p = paths_of(a.db, a.key_file)?
+    let tokens = vamp.store.AuthTokens.from_env() catch { e => fail problem(token_problem(e)) }
+    // DB より先に待ち受けて、二重に起動したものをここで止める。
+    let server = vamp.proxy.Server.bind(vamp.proxy.ServerConfig { addr: a.addr.clone(), port: a.port, workers: a.workers }) catch { e => fail problem(bind_problem(e, a)) }
+    defer server.close()
+    prepare(p.db)?
+    let auth = vamp.auth.AuthManager.new(open_vault(p.key_file)?, auth_config())
+    defer auth.close()
+    try {
+        provide { sql.sqlite.Open(p.db, vamp.store.open_options()), http.DnsLookup } {
+            vamp.store.configure_session()?
+            let hub = vamp.store.Hub.open(vamp.store.now_ms())?
+            defer hub.release()
+            let tools = vamp.mcp.ToolState.new(vamp.mcp.ToolOptions { home: std.sys.Env.var("HOME") ?? "" })?
+            defer tools.close()
+            scope {
+                let writer = fork { hub.run() }
+                let gateway = fork { server.run(hub, auth, tokens, tools) }
+                body("http://${if a.addr == "::1" { "[::1]" } else { a.addr.clone() }}:${server.port()}")
+                server.stop()
+                let deadline = std.sys.Clock.now() + DRAIN_NS
+                while !gateway.is_finished() && std.sys.Clock.now() < deadline { std.sys.Clock.sleep(std.time.millis(20)) }
+                if gateway.is_finished() { std.tasks.Task.join_ok(move gateway) } else { std.tasks.Task.cancel(move gateway) }
+                // 使用量を書き終えてから終わる。
+                hub.close()
+                std.tasks.Task.join_ok(move writer)
+            }
+            let s = hub.stats()
+            s.dropped + s.lost
+        }
+    } catch {
+        _ => fail problem("${p.db} could not be opened, or its settings are damaged.")
+    }
+}
+
+priv fn token_problem(e: vamp.store.TokenConfigError) -> str {
+    match e {
+        .ClientMissing => "VAMP_CLIENT_TOKEN is not set. Clients send it with every request."
+        .AdminMissing => "VAMP_ADMIN_TOKEN is not set. It protects the MCP endpoint."
+        .ClientInvalid => "VAMP_CLIENT_TOKEN must be printable ASCII without spaces, at most 512 characters."
+        .AdminInvalid => "VAMP_ADMIN_TOKEN must be printable ASCII without spaces, at most 512 characters."
+        .Identical => "VAMP_CLIENT_TOKEN and VAMP_ADMIN_TOKEN must differ."
+    }
+}
+
+priv fn bind_problem(e: vamp.proxy.BindError, a: ServeArgs) -> str {
+    match e {
+        .NotLoopback => "`--addr` must be a loopback address such as 127.0.0.1 or ::1."
+        .InvalidConfig => "`--workers` must be between 1 and 256."
+        .Io(kind) => if kind == .Other(EADDRINUSE) { "Port ${a.port} is already in use. Is another vamp running?" } else { "The gateway could not listen on ${a.addr} port ${a.port}." }
+    }
+}

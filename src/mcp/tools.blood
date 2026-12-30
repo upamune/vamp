@@ -1,0 +1,494 @@
+/// 管理ツールの実装。MCP のツールと、対応する CLI のコマンドが同じ関数を使う。
+///
+/// 設定を変えるツールは、DB と監査ログを更新してから `Hub.reload` を呼び、次のリクエストから新しい設定を使わせる。
+namespace vamp.mcp
+
+/// ツールの動作環境。MCP のクライアントからは変えられない。
+pub struct ToolOptions {
+    /// ほかの CLI の認証情報を探すホームディレクトリ。
+    pub home: str
+    /// 疎通確認の待ち時間。
+    pub timeouts: vamp.proxy.Timeouts = vamp.proxy.Timeouts {}
+    /// 監査ログに残す操作元。
+    pub actor: vamp.store.Actor = .Mcp
+}
+
+/// プロセスに 1 つ。使い終えたら `close` する。
+pub struct ToolState {
+    pub options: ToolOptions
+    pub sessions: SessionTable
+    /// 読んでから書くまでの間に、ほかのツールの変更を挟ませない。
+    priv gate: std.sync.Mutex<()>
+}
+
+pub fn ToolState.new(move options: ToolOptions) -> ToolState needs { std.sys.Random } fails { std.os.Errno } {
+    ToolState { options, sessions: SessionTable.new()?, gate: std.sync.Mutex.new(()) }
+}
+
+pub fn ToolState.close(move t: ToolState) {
+    let ToolState { sessions, gate, .. } = move t
+    sessions.close()
+    std.sync.Mutex.into_inner(move gate)
+}
+
+/// `args` は JSON のオブジェクト。`name` が一覧になければ断る。
+pub fn run_tool(state: ToolState, hub: vamp.store.Hub, auth: vamp.auth.AuthManager, name: str, args: str) -> mcp.Tool.Result
+    needs { sql.Db, vamp.proxy.AuthProvider, http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { Refusal } {
+    let now = vamp.store.now_ms()
+    let by = vamp.store.Stamp { actor: state.options.actor, now_ms: now }
+    try {
+        match name {
+            "list_connections" => {
+                let _ = std.json.decode<NoArgs>(args)?
+                mcp.Tool.Result.structured(ConnectionsOut { connections: connections_view(hub, now)? })?
+            }
+            "add_connection" => mcp.Tool.Result.structured(add_tool(state, hub, std.json.decode<AddConnectionArgs>(args)?, by)?)?
+            "update_connection" => mcp.Tool.Result.structured(update_tool(state, hub, std.json.decode<UpdateConnectionArgs>(args)?, by)?)?
+            "remove_connection" => {
+                vamp.store.remove_connection(std.json.decode<RemoveConnectionArgs>(args)?.id, by)?
+                mcp.Tool.Result.structured(applied(hub, .None, now)?)?
+            }
+            "import_cli_subscriptions" => mcp.Tool.Result.structured(import_tool(state, hub, auth, std.json.decode<ImportArgs>(args)?, by)?)?
+            "start_subscription_login" => mcp.Tool.Result.structured(start_login_tool(auth, std.json.decode<StartLoginArgs>(args)?)?)?
+            "complete_subscription_login" => mcp.Tool.Result.structured(complete_login_tool(state, hub, auth, std.json.decode<CompleteLoginArgs>(args)?, by)?)?
+            "set_priority" => {
+                let a = std.json.decode<SetPriorityArgs>(args)?
+                vamp.store.set_priority(a.id, a.priority, by)?
+                mcp.Tool.Result.structured(applied(hub, .Some(a.id.clone()), now)?)?
+            }
+            "set_connection_state" => {
+                let a = std.json.decode<SetStateArgs>(args)?
+                vamp.store.set_connection_state(a.id, state_change(a, now)?, by)?
+                mcp.Tool.Result.structured(applied(hub, .Some(a.id.clone()), now)?)?
+            }
+            "set_routing_policy" => mcp.Tool.Result.structured(policy_tool(state, hub, std.json.decode<SetPolicyArgs>(args)?, by)?)?
+            "get_routing_graph" => mcp.Tool.Result.structured(graph_view(hub, std.json.decode<GraphArgs>(args)?.model)?)?
+            "explain_route" => mcp.Tool.Result.structured(explain_view(hub, std.json.decode<ExplainArgs>(args)?, now)?)?
+            "check_access" => {
+                let c = begin_check(hub, std.json.decode<CheckArgs>(args)?)?
+                while c.step(hub, state.options.timeouts) is .Some(_) {}
+                mcp.Tool.Result.structured(c.finish(hub))?
+            }
+            "get_usage" => {
+                let a = std.json.decode<UsageArgs>(args)?
+                settle_usage(state, hub, now)
+                mcp.Tool.Result.structured(usage_report(a, now)?)?
+            }
+            "get_limits_status" => mcp.Tool.Result.structured(limits_report(hub, std.json.decode<LimitsStatusArgs>(args)?.connection_id, now)?)?
+            "set_account_limits" => mcp.Tool.Result.structured(limits_tool(state, hub, std.json.decode<SetLimitsArgs>(args)?, by)?)?
+            "get_recent_requests" => {
+                let a = std.json.decode<RecentArgs>(args)?
+                settle_usage(state, hub, now)
+                mcp.Tool.Result.structured(recent_view(a.limit)?)?
+            }
+            _ => fail refuse("There is no such tool.")
+        }
+    } catch {
+        Refusal { message } => fail Refusal { message }
+        // 項目名と期待した型だけで、送られた値は入らない。
+        std.json.Bad { field, expected, .. } => fail refuse(if field is .Some(f) { "Invalid argument `$f`: expected $expected." } else { "Invalid arguments: expected $expected." })
+        vamp.store.RepoError.NotFound => fail refuse("There is no connection or credential with this ID.")
+        vamp.store.RepoError.AlreadyExists => fail refuse("This ID is already in use.")
+        vamp.store.RepoError.InvalidId => fail refuse("An ID may contain only letters, digits, `-`, `_` and `.`, and must start with a letter or digit.")
+        vamp.store.RepoError.InvalidProvider => fail refuse("The provider name is invalid.")
+        vamp.store.RepoError.InvalidUrl => fail refuse("The base URL is invalid. Plain HTTP requires `allow_private_host`.")
+        vamp.store.RepoError.InvalidMapping(error) => fail refuse("The mapping is invalid at line ${error.line}: ${mapping_problem(error.kind)}.")
+        vamp.store.RepoError.OutOfRange(field) => fail refuse("`$field` is out of range.")
+        vamp.store.RepoError.CredentialMismatch => fail refuse("The credential is not registered for this provider, authentication kind and origin.")
+        vamp.store.RepoError.CredentialInUse => fail refuse("A connection still uses this credential.")
+        vamp.store.RepoError.NotPaused => fail refuse("The connection is not paused.")
+        vamp.store.RepoError.Corrupt { table, .. } => fail refuse("The stored settings in `$table` are damaged.")
+        _ => fail refuse("The database could not be read or written.")
+    }
+}
+
+/// まだ保存していない使用量を先に書く。書けなくても、保存済みの分は見せる。
+///
+/// CLI の `Hub` には新しい記録がない。書くと、同時に動いているゲートウェイの状態を古い値で上書きしてしまう。
+priv fn settle_usage(state: ToolState, hub: vamp.store.Hub, now_ms: u64) needs { sql.Db } {
+    if !(state.options.actor is .Cli) { let _ = (try hub.flush(now_ms)).ok() }
+}
+
+/// 保存した設定をデータプレーンに反映する。
+priv fn applied(hub: vamp.store.Hub, id: Option<str>, now_ms: u64) -> ChangeOut needs { sql.Db } fails { sql.Error, vamp.store.RepoError } {
+    let config_version = hub.reload(now_ms)?
+    let all = connections_view(hub, now_ms)?
+    let connection: Option<ConnectionOut> = .None
+    if id is .Some(want) { for c in all { if c.id == want { connection = .Some(c.clone()) } } }
+    ChangeOut { config_version, order: [c.id.clone() for c in all], connection }
+}
+
+// ---- 接続 ----
+
+priv fn add_tool(state: ToolState, hub: vamp.store.Hub, a: AddConnectionArgs, by: vamp.store.Stamp) -> ChangeOut needs { sql.Db } fails { sql.Error, vamp.store.RepoError, Refusal } {
+    let spec = vamp.store.ConnectionSpec {
+        id: a.id.clone(), provider: a.provider.clone(), protocol: protocol_of(a.protocol)
+        auth: if a.auth is .Oauth { .OAuth } else { .ApiKey }
+        billing: billing_of(a.billing), mapping_text: a.mapping.clone(), base_url: a.base_url.clone(), credential_ref: a.credential_ref.clone()
+        allow_private_host: a.allow_private_host, keep_provider_prefix: a.keep_provider_prefix, allow_paid_fallback: a.allow_paid_fallback
+        max_cost_multiplier_permille: permille_of(a.max_cost_multiplier ?? 1.0)?
+        pricing: if a.pricing is .Some(p) { .Some(pricing_of(p)?) } else { .None }
+    }
+    check_destination(mut spec)?
+    state.gate.with { mut _ => vamp.store.add_connection(spec, a.priority, by)? }
+    applied(hub, .Some(a.id.clone()), by.now_ms)?
+}
+
+priv fn update_tool(state: ToolState, hub: vamp.store.Hub, a: UpdateConnectionArgs, by: vamp.store.Stamp) -> ChangeOut needs { sql.Db } fails { sql.Error, vamp.store.RepoError, Refusal } {
+    state.gate.with { mut _ =>
+        let spec = vamp.store.get_connection(a.id)?.spec.clone()
+        if a.mapping is .Some(text) { spec.mapping_text = text.clone() }
+        if a.billing is .Some(b) { spec.billing = billing_of(b) }
+        if a.base_url is .Some(url) { spec.base_url = url.clone() }
+        if a.credential_ref is .Some(ref_id) { spec.credential_ref = .Some(ref_id.clone()) }
+        if a.keep_provider_prefix is .Some(on) { spec.keep_provider_prefix = on }
+        if a.allow_paid_fallback is .Some(on) { spec.allow_paid_fallback = on }
+        if a.max_cost_multiplier is .Some(m) { spec.max_cost_multiplier_permille = permille_of(m)? }
+        match a.pricing {
+            .Unchanged => {}
+            .Clear => spec.pricing = .None
+            .Set(value) => spec.pricing = .Some(pricing_of(value)?)
+        }
+        check_destination(mut spec)?
+        vamp.store.update_connection(spec, by)?
+        if a.priority is .Some(p) { vamp.store.set_priority(a.id, p, by)? }
+    }
+    applied(hub, .Some(a.id.clone()), by.now_ms)?
+}
+
+/// 送信先は、CLI で認証情報と一緒に登録したオリジンか、このマシンのサーバーに限る。
+///
+/// 認証情報があるときの照合は `vamp.store` が行う。ないときは任意の URL を書けてしまうので、ここで断る。
+priv fn check_destination(mut spec: vamp.store.ConnectionSpec) fails { Refusal } {
+    if spec.credential_ref.is_some() { return }
+    let origin = (vamp.store.url_origin(spec.base_url) ?? "").to_owned()
+    if !is_local_origin(origin) { fail refuse("A connection without `credential_ref` may only use a loopback `http://` address. Register a credential for this origin with `vamp login` first.") }
+    spec.allow_private_host = true
+}
+
+priv fn pricing_of(p: PricingArg) -> vamp.core.ModelPricing fails { Refusal } {
+    let write = micros_of("pricing.cache_write", p.cache_write)?
+    vamp.core.ModelPricing {
+        base: vamp.core.Rates {
+            input: micros_of("pricing.input", p.input)?, output: micros_of("pricing.output", p.output)?
+            cache_read: micros_of("pricing.cache_read", p.cache_read)?, cache_write: write, cache_write_long: write
+        }
+    }
+}
+
+priv fn billing_of(b: BillingArg) -> vamp.core.BillingKind {
+    match b {
+        .Subscription => .Subscription
+        .Credits => .Credits
+        .Free => .Free
+        .Paid => .Paid
+    }
+}
+
+/// 一時停止の最長期間（秒）。
+priv const MAX_PAUSE_SEC: u64 = 31_536_000
+
+priv fn state_change(a: SetStateArgs, now_ms: u64) -> vamp.store.StateChange fails { Refusal } {
+    if a.pause_seconds.is_some() && !(a.action is .Pause) { fail refuse("`pause_seconds` applies only to `pause`.") }
+    match a.action {
+        .Activate => .Activate
+        .Deactivate => .Deactivate
+        .Resume => .Resume
+        .Pause => {
+            let .Some(sec) = a.pause_seconds else { return .Pause(.None) }
+            if sec == 0 || sec > MAX_PAUSE_SEC { fail refuse("`pause_seconds` is out of range.") }
+            .Pause(.Some(now_ms.saturating_add(sec * 1_000)))
+        }
+    }
+}
+
+priv fn limits_tool(state: ToolState, hub: vamp.store.Hub, a: SetLimitsArgs, by: vamp.store.Stamp) -> ChangeOut needs { sql.Db } fails { sql.Error, vamp.store.RepoError, Refusal } {
+    let id = a.connection_id.clone()
+    state.gate.with { mut _ =>
+        let spec = vamp.store.get_connection(id)?.spec.clone()
+        let limits = vamp.store.get_account_limits(id)?
+        limits.rate.requests = patched(a.rpm, limits.rate.requests)
+        limits.rate.input_tokens = patched(a.itpm, limits.rate.input_tokens)
+        limits.rate.output_tokens = patched(a.otpm, limits.rate.output_tokens)
+        limits.budget.daily_micros = patched_usd("daily_budget_usd", a.daily_budget_usd, limits.budget.daily_micros)?
+        limits.budget.monthly_micros = patched_usd("monthly_budget_usd", a.monthly_budget_usd, limits.budget.monthly_micros)?
+        if a.allow_paid_fallback is .Some(on) { spec.allow_paid_fallback = on }
+        if a.max_cost_multiplier is .Some(m) { spec.max_cost_multiplier_permille = permille_of(m)? }
+        vamp.store.set_account_limits(id, limits, by)?
+        if a.allow_paid_fallback.is_some() || a.max_cost_multiplier.is_some() { vamp.store.update_connection(spec, by)? }
+    }
+    applied(hub, .Some(id), by.now_ms)?
+}
+
+priv fn patched(p: std.FieldPatch<u32>, old: Option<u32>) -> Option<u32> {
+    match p {
+        .Unchanged => old
+        .Clear => .None
+        .Set(value) => .Some(value)
+    }
+}
+
+priv fn patched_usd(field: str, p: std.FieldPatch<f64>, old: Option<u64>) -> Option<u64> fails { Refusal } {
+    match p {
+        .Unchanged => old
+        .Clear => .None
+        .Set(value) => .Some(micros_of(field, value)?)
+    }
+}
+
+// ---- ルーティング設定 ----
+
+priv fn policy_tool(state: ToolState, hub: vamp.store.Hub, a: SetPolicyArgs, by: vamp.store.Stamp) -> PolicyOut needs { sql.Db } fails { sql.Error, vamp.store.RepoError, Refusal } {
+    let s = state.gate.with { mut _ =>
+        let s = vamp.store.load_routing_settings()?
+        if a.mode is .Some(m) {
+            s.mode = match m {
+                .Order => .Order
+                .Smart => .Smart
+                .LeastUsed => .LeastUsed
+            }
+        }
+        if a.allowed_fails is .Some(n) { s.cooldown.allowed_fails = vamp.core.AllowedFails.check(n) ?? fail refuse("`allowed_fails` must be between 1 and 8.") }
+        if a.cooldown_sec is .Some(sec) {
+            s.cooldown.cooldown_ms = sec.saturating_mul(1_000)
+            // 上限が 1 回の停止より短くならないようにする。
+            s.cooldown.max_cooldown_ms = std.num.max(s.cooldown.max_cooldown_ms, s.cooldown.cooldown_ms)
+        }
+        if a.sticky_enabled is .Some(on) { s.sticky_enabled = on }
+        if a.sticky_ttl_sec is .Some(sec) { s.sticky.ttl_ms = sec.saturating_mul(1_000) }
+        vamp.store.save_routing_settings(s, by)?
+        s
+    }
+    let fails_allowed: u8 = s.cooldown.allowed_fails
+    PolicyOut {
+        config_version: hub.reload(by.now_ms)?, mode: vamp.store.mode_name(s.mode), allowed_fails: fails_allowed
+        cooldown_sec: s.cooldown.cooldown_ms / 1_000, sticky_enabled: s.sticky_enabled, sticky_ttl_sec: s.sticky.ttl_ms / 1_000
+    }
+}
+
+// ---- サブスクリプション ----
+
+priv fn vendor_of_arg(v: VendorArg) -> vamp.auth.Vendor {
+    match v {
+        .Codex => .Codex
+        .Claude => .Claude
+        .Gemini => .Gemini
+    }
+}
+
+priv fn vendor_arg(v: vamp.auth.Vendor) -> VendorArg {
+    match v {
+        .Codex => .Codex
+        .Claude => .Claude
+        .Gemini => .Gemini
+    }
+}
+
+priv fn vendor_name(v: vamp.auth.Vendor) -> str {
+    match v {
+        .Codex => "codex"
+        .Claude => "claude"
+        .Gemini => "gemini"
+    }
+}
+
+/// OAuth の認証情報を使う接続。なければ、認証情報と同じ ID で提供元の全モデルを扱うものを作る。
+pub fn ensure_connection(auth: vamp.auth.AuthManager, plan: vamp.auth.Plan, ref_id: str, by: vamp.store.Stamp) -> str needs { sql.Db } fails { sql.Error, vamp.store.RepoError } {
+    for c in vamp.store.list_connections()? { if c.spec.credential_ref == .Some(ref_id.clone()) { return c.spec.id.clone() } }
+    let (vendor, mapping): (Option<vamp.auth.Vendor>, str) = match plan {
+        .Codex => (.Some(.Codex), "openai/*")
+        .ClaudeOAuth => (.Some(.Claude), "anthropic/*")
+        .ClaudeCli => (.None, "anthropic/*")
+        .GeminiOAuth => (.Some(.Gemini), "google/*")
+        .GeminiCredits => (.None, "google/*")
+    }
+    let spec = vamp.auth.plan_connection(plan, ref_id, ref_id, mapping)
+    if vendor is .Some(v) {
+        // 送信先は、認証情報を登録したときのオリジンに揃える。
+        let config = auth.config()
+        let usual = (vamp.store.url_origin(spec.base_url) ?? "").to_owned()
+        spec.base_url = "${config.client(v).origin}${spec.base_url[usual.len()..]}"
+        spec.allow_private_host = config.network.allow_private_host
+    }
+    vamp.store.add_connection(spec, .None, by)?
+    ref_id.clone()
+}
+
+priv fn plan_of(v: vamp.auth.Vendor) -> vamp.auth.Plan {
+    match v {
+        .Codex => .Codex
+        .Claude => .ClaudeOAuth
+        .Gemini => .GeminiOAuth
+    }
+}
+
+priv fn import_tool(state: ToolState, hub: vamp.store.Hub, auth: vamp.auth.AuthManager, a: ImportArgs, by: vamp.store.Stamp) -> ImportOut
+    needs { sql.Db, std.sys.Fs, std.sys.Random } fails { sql.Error, vamp.store.RepoError, Refusal } {
+    if !state.options.home.starts_with("/") { fail refuse("The home directory is unknown.") }
+    let results: Vec<ImportItem> = []
+    let renewed: Vec<str> = []
+    state.gate.with { mut _ =>
+        for f in vamp.auth.find_credential_files(state.options.home) {
+            let vendor = vendor_arg(f.vendor)
+            if !a.vendors.is_empty() && !a.vendors.contains(vendor) { continue }
+            let item = ImportItem { vendor, path: f.path.clone(), status: "not_found" }
+            if f.exists {
+                let ref_id = "${vendor_name(f.vendor)}-import"
+                match try auth.import_file(f.vendor, f.path, ref_id, by) {
+                    .Ok(account) => {
+                        item.status = "imported"
+                        item.expires_at_ms = account.expires_at_ms
+                        item.renewable = account.renewable
+                        if a.create_connections { item.connection_id = .Some(ensure_connection(auth, plan_of(f.vendor), ref_id, by)?) }
+                        renewed.push(ref_id.clone())
+                        item.credential_ref = .Some(ref_id)
+                    }
+                    .Err(e) => {
+                        item.status = "failed"
+                        item.reason = import_problem(e)
+                    }
+                }
+            }
+            results.push(item)
+        }
+    }
+    let config_version = hub.reload(by.now_ms)?
+    for ref_id in renewed { hub.reset_credential(ref_id) }
+    ImportOut { config_version, results }
+}
+
+priv fn import_problem(e: vamp.auth.ImportError) -> str {
+    match e {
+        .NotFound => "The file is missing."
+        .NotRegularFile => "The path is not a regular file."
+        .TooLarge => "The file is too large."
+        .Permissions(_) => "Other users can access the file. Restrict it with `chmod 600`."
+        .Malformed => "The file could not be parsed."
+        .NoToken => "The file has no usable token. Log in with the official CLI first."
+        .Io(_) => "The file could not be read."
+        .Storage => "The credential could not be stored."
+    }
+}
+
+pub fn login_problem(e: vamp.auth.OAuthError) -> str {
+    match e {
+        .NotConfigured => "This login method is not available for this vendor. For Claude, use `vamp login claude`. For Gemini, set `VAMP_GEMINI_CLIENT_ID` and `VAMP_GEMINI_CLIENT_SECRET`."
+        .InvalidRequest => "The credential ID, the redirect address or the value has an invalid form."
+        .UnknownSession => "This login session does not exist or has expired. Start again."
+        .TooManySessions => "Too many logins are in progress."
+        .StateMismatch => "The callback does not belong to this login session."
+        .Denied => "The provider denied the login."
+        .Unreachable => "The provider could not be reached."
+        .Refused(_) => "The provider address is not allowed."
+        .BadReply => "The provider sent an unexpected reply."
+        .Storage => "The credential could not be stored."
+        .RandomUnavailable => "Secure random numbers are unavailable."
+        .Cancelled => "The login was cancelled."
+    }
+}
+
+/// 返す URL の `state` は利用者のブラウザーにだけ必要な値なので、記録には残さない。
+priv fn start_login_tool(auth: vamp.auth.AuthManager, a: StartLoginArgs) -> StartLoginOut
+    needs { http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Refusal } {
+    let vendor = vendor_of_arg(a.vendor)
+    let started = if a.method is .Browser { try auth.start_browser_login(vendor, a.credential_ref, "") } else { try auth.start_device_login(vendor, a.credential_ref) }
+    let p = match move started {
+        .Ok(prompt) => prompt
+        .Err(e) => fail refuse(login_problem(e))
+    }
+    StartLoginOut {
+        session_id: p.session_id.clone(), vendor: a.vendor, url: p.url.clone(), user_code: p.user_code.clone(), expires_at_ms: p.expires_at_ms, poll_interval_ms: p.poll_interval_ms
+        next_step: if a.method is .Browser { "Open the URL and approve. The browser then fails to load a page on this machine; pass the full address it shows to complete_subscription_login as callback_url." }
+            else { "Open the URL, enter the code, then call complete_subscription_login until it returns `done`." }
+    }
+}
+
+priv fn complete_login_tool(state: ToolState, hub: vamp.store.Hub, auth: vamp.auth.AuthManager, a: CompleteLoginArgs, by: vamp.store.Stamp) -> CompleteLoginOut
+    needs { sql.Db, http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { sql.Error, vamp.store.RepoError, Refusal } {
+    let account = if a.callback_url is .Some(url) {
+        let parsed = vamp.auth.parse_callback(url)
+        let .Some(callback) = move parsed else { fail refuse("`callback_url` has no authorization code, or the login was denied.") }
+        auth.complete_browser_login(a.session_id, move callback, by) catch { e => fail refuse(login_problem(e)) }
+    } else {
+        match auth.poll_device_login(a.session_id, by) catch { e => fail refuse(login_problem(e)) } {
+            .Done(done) => done
+            .Pending(next_poll_ms) => return CompleteLoginOut { status: "pending", next_poll_ms: .Some(next_poll_ms) }
+        }
+    }
+    let connection_id: Option<str> = .None
+    if a.create_connection { connection_id = .Some(state.gate.with { mut _ => ensure_connection(auth, plan_of(account.vendor), account.ref_id, by)? }) }
+    let version = hub.reload(vamp.store.now_ms())?
+    hub.reset_credential(account.ref_id)
+    CompleteLoginOut { status: "done", credential_ref: .Some(account.ref_id.clone()), connection_id, expires_at_ms: account.expires_at_ms, renewable: account.renewable, config_version: .Some(version) }
+}
+
+// ---- 疎通確認 ----
+
+/// 進行中の `check_access`。1 回の送信ごとに戻るので、呼び出し側が進捗を知らせられる。終わったら `finish` する。
+pub linear struct Check {
+    priv probe: vamp.proxy.Probe
+    priv only: Option<str>
+    priv attempts: Vec<vamp.proxy.ProbeAttempt>
+}
+
+pub fn begin_check(hub: vamp.store.Hub, a: CheckArgs) -> Check needs { std.sys.Clock } fails { Refusal } {
+    if a.connection_id.is_none() && a.model.is_none() { fail refuse("Give `connection_id`, `model` or both.") }
+    let model = a.model ?? default_model(hub, a.connection_id ?? "")?
+    let probe = vamp.proxy.start_probe(hub, model, a.connection_id) catch { e => fail if a.connection_id.is_some() && e is .Unknown { refuse("There is no such connection, or the model name is unknown.") } else { model_refusal(e) } }
+    Check { probe: move probe, only: a.connection_id.clone(), attempts: [] }
+}
+
+pub fn Check.step(mut c: Check, hub: vamp.store.Hub, timeouts: vamp.proxy.Timeouts) -> Option<AttemptOut>
+    needs { vamp.proxy.AuthProvider, http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let .Some(t) = c.probe.step(hub, timeouts) else { return .None }
+    let out = attempt_view(t)
+    c.attempts.push(t)
+    .Some(out)
+}
+
+pub fn Check.finish(move c: Check, hub: vamp.store.Hub) -> CheckOut needs { std.sys.Clock } {
+    let Check { probe, only, attempts } = move c
+    let model = probe.model()
+    probe.finish(hub)
+    let out = CheckOut { ok: false, model: model.clone(), connection_id: .None, response_model: .None, latency_ms: .None, attempts: [attempt_view(t) for t in attempts], excluded: [] }
+    for t in attempts {
+        if t.error.is_some() { continue }
+        out.ok = true
+        out.connection_id = .Some(t.connection_id.clone())
+        out.latency_ms = .Some(t.latency_ms)
+        if !t.response_model.is_empty() { out.response_model = .Some(t.response_model.clone()) }
+    }
+    if attempts.is_empty() {
+        let input = vamp.store.RouteInput { model, input_tokens: 0, max_output_tokens: 1, only }
+        if (try hub.explain_route(input, vamp.store.now_ms())) is .Ok(e) { out.excluded = excluded_view(e.excluded) }
+    }
+    out
+}
+
+priv fn attempt_view(t: vamp.proxy.ProbeAttempt) -> AttemptOut {
+    AttemptOut {
+        connection_id: t.connection_id.clone(), upstream_model: t.upstream_model.clone(), response_model: t.response_model.clone(), status: t.status
+        error: if t.error is .Some(e) { .Some(vamp.store.error_kind_name(e)) } else { .None }, latency_ms: t.latency_ms
+    }
+}
+
+/// 接続が扱うモデルのうち、出力の単価が最も安いもの。
+priv fn default_model(hub: vamp.store.Hub, id: str) -> str fails { Refusal } {
+    let s = hub.snapshot()
+    defer std.sync.Shared.release(move s)
+    let i = s.with { snap => snap.table.index_of(id) } ?? fail refuse("There is no connection with this ID.")
+    let best: Option<str> = s.with { snap =>
+        let found: Option<str> = .None
+        let lowest: u64 = 0
+        for r in snap.table.build_routing_graph() {
+            if snap.table.upstream_model(i, r.model) is .None { continue }
+            let price = if snap.table.pricing(i, r.model) is .Some(p) { p.base.output } else { std.u64.MAX }
+            if found.is_none() || price < lowest {
+                found = .Some(r.model.clone())
+                lowest = price
+            }
+        }
+        found
+    }
+    best ?? fail refuse("This connection names no model by itself. Give `model` as well.")
+}

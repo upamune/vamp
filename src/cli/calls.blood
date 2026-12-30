@@ -1,0 +1,114 @@
+/// 管理ツールの呼び出し。DB を直接開いて実行するか、動いているゲートウェイの `/mcp` に頼む。
+///
+/// どちらも `vamp.mcp` の同じ関数が処理するので、MCP クライアントから見えるものと CLI の表示は食い違わない。
+namespace vamp.cli
+
+priv struct ToolCall { priv name: str, priv args: str }
+
+/// `args` を JSON にして渡す。
+priv fn tool_call<A: std.Json>(name: str, args: A) -> ToolCall { ToolCall { name: name.clone(), args: std.json.encode(args) } }
+
+/// 順に実行し、結果の JSON を返す。1 つでも断られたらそこで終わる。
+///
+/// ここで開いた `Hub` の状態は保存しない。同時に動いているゲートウェイの記録を、古い値で上書きしてしまうため。
+priv fn run_direct(p: Paths, home: str, calls: Vec<ToolCall>) -> Vec<str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Unix, std.sys.Process, std.tasks.Tasks } fails { Problem } {
+    prepare_existing(p.db)?
+    let auth = vamp.auth.AuthManager.new(open_vault(p.key_file)?, auth_config())
+    defer auth.close()
+    try {
+        provide { sql.sqlite.Open(p.db, vamp.store.open_options()), http.DnsLookup } {
+            vamp.store.configure_session()?
+            let hub = vamp.store.Hub.open(vamp.store.now_ms())?
+            defer hub.release()
+            let state = vamp.mcp.ToolState.new(vamp.mcp.ToolOptions { home: home.clone(), actor: .Cli })?
+            defer state.close()
+            call_each(state, hub, auth, calls)?
+        }
+    } catch {
+        Problem { message } => fail Problem { message }
+        _ => fail problem("${p.db} could not be read.")
+    }
+}
+
+priv fn call_each(state: vamp.mcp.ToolState, hub: vamp.store.Hub, auth: vamp.auth.AuthManager, calls: Vec<ToolCall>) -> Vec<str>
+    needs { sql.Db, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, std.sys.Unix, std.sys.Process, std.tasks.Tasks } fails { Problem } {
+    let jobs: std.sync.Channel<vamp.auth.BridgeJob> = std.sync.Channel.new(1)
+    let out: Vec<str> = []
+    let refused: Option<str> = .None
+    scope {
+        let bridge = fork { vamp.auth.run_bridge(jobs, auth.config().cli) }
+        provide { http.tls.Live, vamp.auth.Live(auth, jobs) } {
+            for c in calls {
+                match try vamp.mcp.run_tool(state, hub, auth, c.name, c.args) {
+                    .Ok(r) => out.push(if r.structured is .Some(s) { s.as_str().to_owned() } else { "{}" })
+                    .Err(e) => {
+                        refused = .Some(e.message.clone())
+                        break
+                    }
+                }
+            }
+        }
+        std.sync.Channel.close(jobs)
+        std.tasks.Task.join_ok(move bridge)
+    }
+    std.sync.Channel.close_drain(move jobs) { move job => job.discard() }
+    if refused is .Some(message) { fail problem(message) }
+    out
+}
+
+/// 確認は、すべての接続を試し終えるまでかかることがある。
+priv const LIVE_WAIT_NS: u64 = 900_000_000_000
+priv const LIVE_CHUNK: u64 = 65_536
+priv const LIVE_MAX_REPLY: u64 = 16_777_216
+
+/// 動いているゲートウェイに頼む。管理用トークンはループバックにしか送らない。
+priv fn run_live(port: u16, calls: Vec<ToolCall>) -> Vec<str> needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
+    let token = std.sys.Env.var(vamp.store.ADMIN_TOKEN_VAR) ?? ""
+    // ヘッダに書くので、改行などを含む値は送らない。
+    if !vamp.store.is_token(token) { fail problem("VAMP_ADMIN_TOKEN is missing or invalid. `--live` needs the token of the running gateway.") }
+    let out: Vec<str> = []
+    for c in calls { out.push(read_live_reply(exchange(port, live_request(port, token, c))?)?) }
+    out
+}
+
+priv fn live_request(port: u16, token: str, c: ToolCall) -> str {
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"${c.name}\",\"arguments\":${c.args},\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientInfo\":{\"name\":\"vamp-cli\",\"version\":\"${vamp.VERSION}\"},\"io.modelcontextprotocol/clientCapabilities\":{}}}}"
+    "POST /mcp HTTP/1.1\r\nhost: 127.0.0.1:$port\r\nauthorization: Bearer $token\r\ncontent-type: application/json\r\naccept: application/json, text/event-stream\r\nmcp-protocol-version: 2026-07-28\r\nmcp-method: tools/call\r\nmcp-name: ${c.name}\r\nconnection: close\r\ncontent-length: ${body.len()}\r\n\r\n$body"
+}
+
+/// 1 つ送り、サーバーが閉じるまで読む。
+priv fn exchange(port: u16, request: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
+    let dialed = try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 5, nsec: 0 }))
+    let .Ok(fd) = move dialed else { fail problem("No gateway answers on 127.0.0.1:$port. Start it with `vamp serve`, or run without `--live`.") }
+    let opened = try http.Socket.from_fd(move fd)
+    let .Ok(socket) = move opened else { fail problem("The connection to the gateway failed.") }
+    defer socket.close()
+    let deadline = std.sys.Clock.now() + LIVE_WAIT_NS
+    let rx = std.bytes.Bytes.new()
+    if vamp.proxy.write_out(mut socket, request) {
+        loop {
+            let got: Option<u64> = try socket.read(mut rx, LIVE_CHUNK, deadline)
+            if (got ?? 0) == 0 || rx.len() > LIVE_MAX_REPLY { break }
+        }
+    }
+    rx.into_str_lossy()
+}
+
+/// 応答から `structuredContent` を取り出す。
+priv fn read_live_reply(reply: str) -> str fails { Problem } {
+    let at = reply.find("\r\n\r\n") ?? fail problem("The gateway closed the connection without an answer.")
+    if reply.starts_with("HTTP/1.1 401") { fail problem("The gateway rejected VAMP_ADMIN_TOKEN.") }
+    parse_live(reply[at + 4..]) catch {
+        Problem { message } => fail Problem { message }
+        _ => fail problem("The gateway sent an unexpected reply. Is another program using this port?")
+    }
+}
+
+priv fn parse_live(body: [u8]) -> str fails { std.json.Bad, Problem } {
+    let c = std.json.Cursor.new(body)
+    if c.get_field("error")? is .Some(e) { fail problem(e.str_or("message", "The gateway refused the request.")?) }
+    let result = c.field("result")?
+    if result.bool_or("isError", false)? { fail problem(result.field("content")?.index(0)?.str_or("text", "The gateway refused the request.")?) }
+    std.text.from_utf8_lossy(result.field("structuredContent")?.raw()?)
+}

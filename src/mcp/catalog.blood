@@ -1,0 +1,69 @@
+/// 公開するツールとリソースの一覧。`tools.blood` の `run_tool` と `server.blood` の `resource_body` に対応する。
+namespace vamp.mcp
+
+/// 一覧の応答をクライアントが使い回してよい時間。
+priv const CACHE_TTL_MS: i64 = 60_000
+
+priv const INSTRUCTIONS: str = "Manage the vamp LLM gateway: accounts, routing, budgets and usage. Secrets are never accepted or returned; register them with the `vamp login` command on the host."
+
+/// 変更の種類。
+@derive(Copy)
+priv enum Effect { Read, Change, Destroy, Network }
+
+priv fn tool<A: std.JsonSchema, R: std.JsonSchema>(name: str, description: str, effect: Effect) -> mcp.Tool fails { mcp.Error } {
+    mcp.Tool.new(name.clone(), description.clone(), mcp.Schema.from_value(A.json_schema())?)
+        .with_output_schema(mcp.Schema.from_value(R.json_schema())?)
+        .with_annotations(mcp.Tool.Annotations {
+            read_only_hint: .Some(effect is .Read), destructive_hint: .Some(effect is .Destroy)
+            open_world_hint: .Some(effect is .Network)
+        })
+}
+
+pub fn tools() -> Vec<mcp.Tool> fails { mcp.Error } {
+    [
+        tool<NoArgs, ConnectionsOut>("list_connections", "List every account in priority order with its state, cooldowns, masked credential, limits and usage this month.", .Read)?
+        tool<AddConnectionArgs, ChangeOut>("add_connection", "Add an account that uses a credential registered beforehand on the host. Takes effect immediately.", .Change)?
+        tool<UpdateConnectionArgs, ChangeOut>("update_connection", "Change the model mapping, priority, billing kind, destination or fallback policy of an account. Omitted fields keep their value.", .Change)?
+        tool<RemoveConnectionArgs, ChangeOut>("remove_connection", "Remove an account and its limits. The stored credential and the usage history are kept.", .Destroy)?
+        tool<ImportArgs, ImportOut>("import_cli_subscriptions", "Import the logins of the Codex, Claude Code and Gemini CLIs found on the host.", .Change)?
+        tool<StartLoginArgs, StartLoginOut>("start_subscription_login", "Start logging in to a ChatGPT, Claude or Gemini subscription. Returns a URL, and a code for device login.", .Network)?
+        tool<CompleteLoginArgs, CompleteLoginOut>("complete_subscription_login", "Finish a login started with start_subscription_login and store the encrypted tokens.", .Network)?
+        tool<SetPriorityArgs, ChangeOut>("set_priority", "Move an account in the priority order. 0 is the highest.", .Change)?
+        tool<SetStateArgs, ChangeOut>("set_connection_state", "Activate, deactivate, pause (optionally for a limited time) or resume an account.", .Change)?
+        tool<SetPolicyArgs, PolicyOut>("set_routing_policy", "Change the selection mode, the failure cooldown and sticky conversations. Omitted fields keep their value.", .Change)?
+        tool<GraphArgs, GraphOut>("get_routing_graph", "Show the primary and fallback route of every model named in the catalog or in a mapping, assuming healthy accounts.", .Read)?
+        tool<ExplainArgs, RouteOut>("explain_route", "Explain which accounts would serve a model right now, in order, and why the others would not. Sends nothing.", .Read)?
+        tool<CheckArgs, CheckOut>("check_access", "Send a tiny live request to one account, or through the normal routing of a model, and report who answered. Counts toward usage and budgets.", .Network)?
+        tool<UsageArgs, UsageReport>("get_usage", "Summarize tokens, estimated cost, cache hit rate, rate limits and fallbacks for a period, by day, account or model.", .Read)?
+        tool<LimitsStatusArgs, LimitsReport>("get_limits_status", "Show the remaining budget, subscription windows and cooldowns of each account.", .Read)?
+        tool<SetLimitsArgs, ChangeOut>("set_account_limits", "Set rate limits, budgets and the paid fallback policy of an account.", .Change)?
+        tool<RecentArgs, RequestsOut>("get_recent_requests", "List metadata of recent requests. Prompts and responses are never stored.", .Read)?
+    ]
+}
+
+pub const CONNECTIONS_URI: str = "vamp://connections"
+pub const GRAPH_URI: str = "vamp://routing/graph"
+pub const USAGE_URI: str = "vamp://usage/summary"
+pub const LIMITS_URI: str = "vamp://limits/status"
+
+pub fn resources() -> Vec<mcp.Resource> {
+    [
+        resource(CONNECTIONS_URI, "connections", "Every account in priority order.")
+        resource(GRAPH_URI, "routing-graph", "Primary and fallback route of every named model.")
+        resource(USAGE_URI, "usage-summary", "Usage today and this month.")
+        resource(LIMITS_URI, "limits-status", "Remaining budgets, subscription windows and cooldowns.")
+    ]
+}
+
+priv fn resource(uri: str, name: str, description: str) -> mcp.Resource {
+    mcp.Resource { uri: uri.clone(), name: name.clone(), description: .Some(description.clone()), mime_type: .Some("application/json") }
+}
+
+/// リクエストごとに作る、公式パッケージのセッション。
+pub fn new_session() -> mcp.Session fails { mcp.Error } {
+    let config = mcp.Session.Config.new("vamp", vamp.VERSION.clone())
+    config.instructions = .Some(INSTRUCTIONS)
+    config.max_message_bytes = MAX_MESSAGE
+    config.cache = mcp.CachePolicy { ttl: .Some(std.time.millis(CACHE_TTL_MS)), scope: .Private }
+    mcp.Session.new(move config, mcp.Catalog.new(tools: tools()?, resources: .Static(resources()))?)?
+}

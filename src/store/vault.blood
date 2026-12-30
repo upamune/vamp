@@ -250,7 +250,7 @@ priv fn matches(expected: std.Redacted<str>, candidate: str) -> bool {
 }
 
 /// 空白を含まない印字可能な ASCII。
-priv fn is_token(s: [u8]) -> bool {
+pub fn is_token(s: [u8]) -> bool {
     if s.len() == 0 || s.len() > MAX_TOKEN_LEN { return false }
     for b in s { if b <= ' ' || b > '~' { return false } }
     true

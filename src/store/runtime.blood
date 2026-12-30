@@ -41,6 +41,8 @@ pub struct RouteInput {
     pub thread: str = ""
     pub input_tokens: u64
     pub max_output_tokens: u64
+    /// この ID の接続だけを使う。管理者の疎通確認でだけ指定し、クライアントの値は入れない。
+    pub only: Option<str> = .None
 }
 
 /// 1 リクエストの経路選択。終わったら `release` する。
@@ -130,7 +132,13 @@ pub fn Hub.begin_route(h: Hub, move input: RouteInput, now_ms: u64) -> ActiveRou
             if r.sticky.lookup(input.thread, model, now_ms) is .Some(id) { .Some(id.to_owned()) } else { .None }
         }
     }
-    let session = snapshot.with { s => s.table.begin(model) }
+    let session = match input.only {
+        .Some(id) => {
+            let pinned = snapshot.with { s => if s.table.index_of(id) is .Some(i) { Option<vamp.core.RouteSession>.Some(s.table.begin_only(i, model)) } else { Option<vamp.core.RouteSession>.None } }
+            pinned ?? fail vamp.core.ModelError.Unknown
+        }
+        .None => snapshot.with { s => s.table.begin(model) }
+    }
     let request = snapshot.with { s =>
         vamp.core.RouteRequest {
             model: model.clone()
@@ -291,11 +299,19 @@ pub fn Hub.reset_cooldowns(h: Hub, connection_id: str) -> bool {
     }
 }
 
+/// 認証情報 `ref_id` を使う接続の停止をすべて解く。
+pub fn Hub.reset_credential(h: Hub, ref_id: str) {
+    let s = h.snapshot()
+    let ids = s.with { snap => [m.id.clone() for m in snap.meta if m.credential_ref is .Some(r) && r == ref_id] }
+    std.sync.Shared.release(move s)
+    for id in ids { let _ = h.reset_cooldowns(id) }
+}
+
 /// 送信せずに、今の設定と稼働状態での経路を調べる。
 pub fn Hub.explain_route(h: Hub, input: RouteInput, now_ms: u64) -> vamp.core.RouteExplanation fails { vamp.core.ModelError } {
     let route = h.begin_route(input.clone(), now_ms)?
     let states = route.snapshot.with { s => h.runtime.with { mut r => r.states_for(s.table, route.request.model) } }
-    let out = route.snapshot.with { s => s.table.explain_route(states, route.request, now_ms) }
+    let out = route.snapshot.with { s => s.table.explain_session(states, route.session, route.request, now_ms) }
     route.release()
     out
 }

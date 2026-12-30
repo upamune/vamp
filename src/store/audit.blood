@@ -16,15 +16,6 @@ pub enum AuditDetail {
     Mode { mode: vamp.core.SelectionMode }
 }
 
-@derive(sql.Row, Eq, Show)
-pub struct AuditRecord {
-    pub ts_ms: u64
-    pub actor: str
-    pub action: str
-    pub target_id: str
-    pub detail_json: str
-}
-
 /// 1 回の問い合わせで返す最大件数。
 pub const MAX_LIST_LEN: u64 = 500
 
@@ -48,8 +39,16 @@ priv fn detail_json(d: AuditDetail) -> str {
     }
 }
 
-/// 新しい順。
-pub fn list_audit(limit: u64) -> Vec<AuditRecord> needs { sql.Db } fails { sql.Error } {
-    let n = std.num.min(limit, MAX_LIST_LEN)
-    sql"SELECT ts_ms, actor, action, target_id, detail_json FROM audit_log ORDER BY id DESC LIMIT $n".query_as<AuditRecord>()?
+/// 設定の版。設定を変える操作はすべて同じトランザクションで記録を残すので、最後の記録の番号で分かる。
+pub fn config_revision() -> u64 needs { sql.Db } fails { sql.Error } { select_revision().scalar<u64>()? }
+
+priv fn select_revision() -> sql.Query { sql"SELECT coalesce(max(id), 0) FROM audit_log" }
+
+/// `revision` より後に、CLI が登録し直した認証情報。
+priv fn renewed_by_cli(revision: u64) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let actor = actor_name(.Cli)
+    let rotated = action_name(.CredentialRotated)
+    let saved = action_name(.OAuthSaved)
+    let rows = sql"SELECT DISTINCT target_id AS id FROM audit_log WHERE id > $revision AND actor = $actor AND action IN ($rotated, $saved)".query_as<IdRow>()?
+    [r.id.clone() for r in rows]
 }

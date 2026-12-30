@@ -61,72 +61,75 @@ priv fn why(t: RoutingTable, runtime: [AccountRuntime], req: RouteRequest, id: s
     .None
 }
 
+/// 単価の上書きがない経路表。
+priv fn table_of(move connections: Vec<Connection>) -> RoutingTable fails { RoutingConfigError } { RoutingTable.with_catalog(move connections, [])? }
+
 test "order follows priority and ties break by id" {
-    let t = RoutingTable.new([conn(2, .Subscription), conn(0, .Subscription), Connection { id: "b", ..conn(1, .Free) }, Connection { id: "a", ..conn(1, .Free) }])?
+    let t = table_of([conn(2, .Subscription), conn(0, .Subscription), Connection { id: "b", ..conn(1, .Free) }, Connection { id: "a", ..conn(1, .Free) }])?
     assert order_of(t, healthy(4), ask(.Order)) == "c0 a b c2"
 }
 
 test "invalid configurations are refused" {
-    assert (try RoutingTable.new([conn(0, .Paid), conn(0, .Paid)])).err() == .Some(.DuplicateId("c0"))
-    assert (try RoutingTable.new([Connection { id: "", ..conn(0, .Paid) }])).err() == .Some(.EmptyId)
-    assert (try RoutingTable.new([Connection { provider: "a/b", ..conn(0, .Paid) }])).err() == .Some(.InvalidProvider("c0"))
+    assert (try table_of([conn(0, .Paid), conn(0, .Paid)])).err() == .Some(.DuplicateId("c0"))
+    assert (try table_of([Connection { id: "", ..conn(0, .Paid) }])).err() == .Some(.EmptyId)
+    assert (try table_of([Connection { provider: "a/b", ..conn(0, .Paid) }])).err() == .Some(.InvalidProvider("c0"))
 }
 
 test "a flat primary keeps paid routes out even when it is unavailable" {
     for billing in [BillingKind.Subscription, .Credits, .Free] {
-        let t = RoutingTable.new([conn(0, billing), conn(1, .Paid)])?
+        let t = table_of([conn(0, billing), conn(1, .Paid)])?
         let runtime = healthy(2)
         runtime[0].cooldown = cooling()
         assert order_of(t, runtime, ask(.Order)) == ""
         assert why(t, runtime, ask(.Order), "c1") == .Some(.PaidFallbackDenied)
         // Sticky でも従量課金には入れない。
         assert order_of(t, runtime, RouteRequest { sticky: .Some(1), ..ask(.Order) }) == ""
-        let open = RoutingTable.new([paid_ok(conn(0, billing)), conn(1, .Paid)])?
+        let open = table_of([paid_ok(conn(0, billing)), conn(1, .Paid)])?
         assert order_of(open, runtime, ask(.Order)) == "c1"
     }
 }
 
 test "pausing the primary keeps its protection and disabling it does not" {
-    let paused = RoutingTable.new([in_state(conn(0, .Subscription), .Paused), conn(1, .Paid)])?
+    let paused = table_of([in_state(conn(0, .Subscription), .Paused), conn(1, .Paid)])?
     assert order_of(paused, healthy(2), ask(.Order)) == ""
-    let disabled = RoutingTable.new([in_state(conn(0, .Subscription), .Disabled), conn(1, .Paid)])?
+    let disabled = table_of([in_state(conn(0, .Subscription), .Disabled), conn(1, .Paid)])?
     assert order_of(disabled, healthy(2), ask(.Order)) == "c1"
 }
 
 test "only the primary's permission counts" {
-    let t = RoutingTable.new([conn(0, .Subscription), paid_ok(conn(1, .Subscription)), conn(2, .Paid)])?
+    let t = table_of([conn(0, .Subscription), paid_ok(conn(1, .Subscription)), conn(2, .Paid)])?
     assert order_of(t, healthy(3), ask(.Order)) == "c0 c1"
 }
 
 test "a subscription that does not serve the model is not its primary" {
-    let t = RoutingTable.new([mapped(conn(0, .Subscription), "openai/*")?, conn(1, .Paid)])?
+    let t = table_of([mapped(conn(0, .Subscription), "openai/*")?, conn(1, .Paid)])?
     assert order_of(t, healthy(2), ask(.Order)) == "c1"
     assert why(t, healthy(2), ask(.Order), "c0") == .Some(.NotMapped)
 }
 
 test "paid fallbacks stay within the first paid route's multiplier" {
-    let t = RoutingTable.new([priced(conn(0, .Paid), 1000), priced(conn(1, .Paid), 1001), priced(conn(2, .Paid), 1000)])?
+    let t = table_of([priced(conn(0, .Paid), 1000), priced(conn(1, .Paid), 1001), priced(conn(2, .Paid), 1000)])?
     assert order_of(t, healthy(3), ask(.Order)) == "c0 c2"
     assert why(t, healthy(3), ask(.Order), "c1") == .Some(.CostMultiplier)
-    let wide = RoutingTable.new([Connection { max_cost_multiplier_permille: 2000, ..priced(conn(0, .Paid), 1000) }, priced(conn(1, .Paid), 2000), priced(conn(2, .Paid), 2001)])?
+    let wide = table_of([Connection { max_cost_multiplier_permille: 2000, ..priced(conn(0, .Paid), 1000) }, priced(conn(1, .Paid), 2000), priced(conn(2, .Paid), 2001)])?
     assert order_of(wide, healthy(3), ask(.Order)) == "c0 c1"
     // 主経路が定額でも、従量課金どうしの倍率は守る。
-    let flat = RoutingTable.new([paid_ok(conn(0, .Subscription)), priced(conn(1, .Paid), 1000), priced(conn(2, .Paid), 9000)])?
+    let flat = table_of([paid_ok(conn(0, .Subscription)), priced(conn(1, .Paid), 1000), priced(conn(2, .Paid), 9000)])?
     let runtime = healthy(3)
     runtime[1].cooldown = cooling()
     assert order_of(flat, runtime, ask(.Order)) == "c0"
 }
 
 test "an unknown price is refused where a price is needed" {
-    let t = RoutingTable.new([conn(0, .Paid), mapped(conn(1, .Paid), "$MODEL -> private-model")?])?
+    let t = table_of([conn(0, .Paid), mapped(conn(1, .Paid), "$MODEL -> private-model")?])?
     assert order_of(t, healthy(2), ask(.Order)) == "c0"
     assert why(t, healthy(2), ask(.Order), "c1") == .Some(.PriceUnknown)
     let budgeted = Connection { limits: budget_of(.Some(1_000_000), .None), ..mapped(conn(0, .Credits), "$MODEL -> private-model")? }
-    assert why(RoutingTable.new([move budgeted])?, healthy(1), ask(.Order), "c0") == .Some(.PriceUnknown)
+    assert why(table_of([move budgeted])?, healthy(1), ask(.Order), "c0") == .Some(.PriceUnknown)
 }
 
 test "smart uses the quota that resets first and skips exhausted ones" {
-    let t = RoutingTable.new([conn(0, .Subscription), conn(1, .Subscription), conn(2, .Subscription), conn(3, .Subscription)])?
+    let t = table_of([conn(0, .Subscription), conn(1, .Subscription), conn(2, .Subscription), conn(3, .Subscription)])?
     let runtime = healthy(4)
     runtime[0].short_quota = .Some(QuotaWindow { used_permille: 100, resets_at_ms: NOW + 500 })
     runtime[1].short_quota = .Some(QuotaWindow { used_permille: 900, resets_at_ms: NOW + 900 })
@@ -141,7 +144,7 @@ test "smart uses the quota that resets first and skips exhausted ones" {
 
 test "least-used compares quota and account limits" {
     let limited = Connection { limits: rate_of(.Some(10), .None, .None), ..conn(0, .Subscription) }
-    let t = RoutingTable.new([move limited, conn(1, .Subscription), conn(2, .Subscription)])?
+    let t = table_of([move limited, conn(1, .Subscription), conn(2, .Subscription)])?
     let runtime = healthy(3)
     for _ in 0..3 { let _ = runtime[0].usage.try_reserve(t.connections[0].limits, Load {}, NOW)? }
     runtime[1].short_quota = .Some(QuotaWindow { used_permille: 299, resets_at_ms: NOW + 1 })
@@ -150,7 +153,7 @@ test "least-used compares quota and account limits" {
 }
 
 test "smart and least-used spend flat plans before allowed paid routes" {
-    let t = RoutingTable.new([paid_ok(conn(0, .Subscription)), conn(1, .Paid), conn(2, .Subscription)])?
+    let t = table_of([paid_ok(conn(0, .Subscription)), conn(1, .Paid), conn(2, .Subscription)])?
     let runtime = healthy(3)
     for i in [0u64, 2] { runtime[i].short_quota = .Some(QuotaWindow { used_permille: 990, resets_at_ms: NOW + 9 }) }
     assert order_of(t, runtime, ask(.LeastUsed)) == "c0 c2 c1"
@@ -159,7 +162,7 @@ test "smart and least-used spend flat plans before allowed paid routes" {
 }
 
 test "sticky wins while eligible and falls back otherwise" {
-    let t = RoutingTable.new([conn(0, .Subscription), conn(1, .Subscription)])?
+    let t = table_of([conn(0, .Subscription), conn(1, .Subscription)])?
     let req = RouteRequest { sticky: t.index_of("c1"), ..ask(.Order) }
     let runtime = healthy(2)
     assert order_of(t, runtime, req) == "c1 c0"
@@ -171,7 +174,7 @@ test "sticky wins while eligible and falls back otherwise" {
 
 test "budgets use the estimated cost of the request" {
     let c = Connection { limits: budget_of(.Some(8000), .None), ..conn(0, .Paid) }
-    let t = RoutingTable.new([move c])?
+    let t = table_of([move c])?
     let runtime = healthy(1)
     let s = t.begin(MODEL)
     // $20/MTok の出力 400 トークンで 8000 マイクロ USD。
@@ -182,7 +185,7 @@ test "budgets use the estimated cost of the request" {
 
 test "OAuth refreshes once per connection and API keys never do" {
     let policy = CooldownPolicy {}
-    let t = RoutingTable.new([conn(0, .Subscription), conn(1, .Subscription)])?
+    let t = table_of([conn(0, .Subscription), conn(1, .Subscription)])?
     let runtime = healthy(2)
     let s = t.begin(MODEL)
     for want in [0u16, 1] {
@@ -191,15 +194,15 @@ test "OAuth refreshes once per connection and API keys never do" {
         assert s.record_failure(.OAuth, mut runtime[i].cooldown, policy, .Unauthorized, NOW) == .RefreshAuth
         assert runtime[i].cooldown == CooldownState {}
         assert s.record_failure(.OAuth, mut runtime[i].cooldown, policy, .Unauthorized, NOW) == .TryNext
-        assert runtime[i].cooldown.has_auth_error()
+        assert runtime[i].cooldown.auth_error
     }
     let k = t.begin(MODEL)
     let fresh = CooldownState {}
-    assert k.record_failure(.ApiKey, mut fresh, policy, .Unauthorized, NOW) == .TryNext && fresh.has_auth_error()
+    assert k.record_failure(.ApiKey, mut fresh, policy, .Unauthorized, NOW) == .TryNext && fresh.auth_error
 }
 
 test "nothing is retried once streaming has started" {
-    let t = RoutingTable.new([conn(0, .Subscription), conn(1, .Subscription)])?
+    let t = table_of([conn(0, .Subscription), conn(1, .Subscription)])?
     for f in [Failure.RateLimited(.None), .QuotaExhausted(.None), .Transient, .Unauthorized, .BadRequest] {
         let runtime = healthy(2)
         let s = t.begin(MODEL)
@@ -213,10 +216,10 @@ test "nothing is retried once streaming has started" {
 }
 
 test "stops name their reason" {
-    let none = RoutingTable.new([mapped(conn(0, .Paid), "openai/*")?])?
+    let none = table_of([mapped(conn(0, .Paid), "openai/*")?])?
     let s = none.begin(MODEL)
     assert (try none.next_dispatch(healthy(1), mut s, ask(.Order), NOW)).err() == .Some(.NoRoute)
-    let t = RoutingTable.new([conn(0, .Paid)])?
+    let t = table_of([conn(0, .Paid)])?
     let q = t.begin(MODEL)
     // 稼働状態が渡されなかった接続は使わない。
     assert (try t.next_dispatch([], mut q, ask(.Order), NOW)).err() == .Some(.NoneEligible)
@@ -224,7 +227,7 @@ test "stops name their reason" {
 }
 
 test "upstream ids drop the prefix unless remapped or kept" {
-    let t = RoutingTable.new([
+    let t = table_of([
         conn(0, .Paid), Connection { keep_provider_prefix: true, ..conn(1, .Paid) },
         mapped(conn(2, .Paid), "$MODEL -> custom/opus")?, mapped(conn(3, .Paid), "-*")?,
     ])?
@@ -235,7 +238,7 @@ test "upstream ids drop the prefix unless remapped or kept" {
 }
 
 test "model names resolve through the catalog and then the mappings" {
-    let t = RoutingTable.new([
+    let t = table_of([
         mapped(Connection { provider: "ollama", ..conn(0, .Free) }, "llama3:8b\nmoonshotai/kimi-k3 -> turbo\nshared")?,
         mapped(Connection { provider: "vllm", ..conn(1, .Free) }, "shared")?,
     ])?
@@ -250,7 +253,7 @@ test "model names resolve through the catalog and then the mappings" {
 }
 
 test "explain reports the primary, the fallbacks and every exclusion" {
-    let t = RoutingTable.new([
+    let t = table_of([
         conn(0, .Subscription), mapped(conn(1, .Credits), "$MODEL -> opus-x")?, mapped(conn(2, .Free), "*\n-anthropic/*")?,
         conn(3, .Paid), conn(4, .Free), conn(5, .Free), conn(6, .Free),
     ])?
@@ -268,7 +271,7 @@ test "explain reports the primary, the fallbacks and every exclusion" {
 }
 
 test "the routing graph covers catalog models and exact rows that have a route" {
-    let t = RoutingTable.new([mapped(conn(0, .Subscription), "anthropic/claude-opus-*\nlocal/llm -> up")?, mapped(conn(1, .Paid), "openai/gpt-4o")?])?
+    let t = table_of([mapped(conn(0, .Subscription), "anthropic/claude-opus-*\nlocal/llm -> up")?, mapped(conn(1, .Paid), "openai/gpt-4o")?])?
     let graph = t.build_routing_graph()
     let models = [e.model.clone() for e in graph]
     assert models.contains(MODEL) && models.contains("local/llm") && models.contains("openai/gpt-4o")
@@ -285,31 +288,31 @@ priv fn scenarios() -> Vec<Scenario> fails { RoutingConfigError } {
     let out: Vec<Scenario> = []
     // 定額が主経路で、許可なし。従量課金は決して使えない。
     for sticky in [Option<u16>.None, .Some(0), .Some(1), .Some(2), .Some(9)] {
-        out.push(Scenario { table: RoutingTable.new([conn(0, .Subscription), conn(1, .Paid), conn(2, .Credits)])?, usable: 0b101, mode: .Order, sticky })
+        out.push(Scenario { table: table_of([conn(0, .Subscription), conn(1, .Paid), conn(2, .Credits)])?, usable: 0b101, mode: .Order, sticky })
     }
     // 定額が主経路で、許可あり。c2 は従量課金の先頭 c1 より高いので使えない。
     for sticky in [Option<u16>.None, .Some(1), .Some(2)] {
         out.push(Scenario {
-            table: RoutingTable.new([paid_ok(conn(0, .Subscription)), priced(conn(1, .Paid), 1000), priced(conn(2, .Paid), 3000)])?
+            table: table_of([paid_ok(conn(0, .Subscription)), priced(conn(1, .Paid), 1000), priced(conn(2, .Paid), 3000)])?
             usable: 0b011, mode: .Order, sticky
         })
     }
     // クレジットが主経路。2 番目の接続の許可は効かない。
-    out.push(Scenario { table: RoutingTable.new([conn(0, .Credits), paid_ok(conn(1, .Subscription)), conn(2, .Paid)])?, usable: 0b011, mode: .Smart, sticky: .None })
+    out.push(Scenario { table: table_of([conn(0, .Credits), paid_ok(conn(1, .Subscription)), conn(2, .Paid)])?, usable: 0b011, mode: .Smart, sticky: .None })
     // 無料が主経路。
-    out.push(Scenario { table: RoutingTable.new([conn(0, .Free), conn(1, .Paid), conn(2, .Paid)])?, usable: 0b001, mode: .LeastUsed, sticky: .Some(1) })
+    out.push(Scenario { table: table_of([conn(0, .Free), conn(1, .Paid), conn(2, .Paid)])?, usable: 0b001, mode: .LeastUsed, sticky: .Some(1) })
     // 従量課金が主経路。同額の c2 と定額の c1 は使えるが、2 倍の c3 は使えない。
     out.push(Scenario {
-        table: RoutingTable.new([priced(conn(0, .Paid), 1000), conn(1, .Subscription), priced(conn(2, .Paid), 1000), priced(conn(3, .Paid), 2000)])?
+        table: table_of([priced(conn(0, .Paid), 1000), conn(1, .Subscription), priced(conn(2, .Paid), 1000), priced(conn(3, .Paid), 2000)])?
         usable: 0b0111, mode: .Order, sticky: .None
     })
     // 主経路が一時停止中。保護は残る。
-    out.push(Scenario { table: RoutingTable.new([in_state(conn(0, .Subscription), .Paused), conn(1, .Paid), conn(2, .Free)])?, usable: 0b100, mode: .Order, sticky: .None })
+    out.push(Scenario { table: table_of([in_state(conn(0, .Subscription), .Paused), conn(1, .Paid), conn(2, .Free)])?, usable: 0b100, mode: .Order, sticky: .None })
     // 無効化した接続は主経路にならない。
-    out.push(Scenario { table: RoutingTable.new([in_state(conn(0, .Subscription), .Disabled), conn(1, .Paid)])?, usable: 0b10, mode: .Order, sticky: .None })
+    out.push(Scenario { table: table_of([in_state(conn(0, .Subscription), .Disabled), conn(1, .Paid)])?, usable: 0b10, mode: .Order, sticky: .None })
     // OAuth の接続を含む。
     out.push(Scenario {
-        table: RoutingTable.new([Connection { auth: .OAuth, ..conn(0, .Subscription) }, Connection { auth: .OAuth, ..conn(1, .Subscription) }, conn(2, .Paid)])?
+        table: table_of([Connection { auth: .OAuth, ..conn(0, .Subscription) }, Connection { auth: .OAuth, ..conn(1, .Subscription) }, conn(2, .Paid)])?
         usable: 0b011, mode: .Smart, sticky: .Some(1)
     })
     out
@@ -317,7 +320,7 @@ priv fn scenarios() -> Vec<Scenario> fails { RoutingConfigError } {
 
 /// 試行上限を超える件数の接続。状態数を抑えるため、別の探索に分ける。
 priv fn long_scenarios() -> Vec<Scenario> fails { RoutingConfigError } {
-    let table = RoutingTable.new([conn(0, .Subscription), conn(1, .Free), conn(2, .Free), conn(3, .Free), conn(4, .Free), conn(5, .Paid)])?
+    let table = table_of([conn(0, .Subscription), conn(1, .Free), conn(2, .Free), conn(3, .Free), conn(4, .Free), conn(5, .Paid)])?
     [Scenario { table, usable: 0b011111, mode: .Order, sticky: .None }]
 }
 
@@ -650,7 +653,7 @@ priv fn precedes(a: (u64, u64), b: (u64, u64)) -> bool { a.0 < b.0 || a.0 == b.0
 priv fn routes_are_sound(mut t: std.Tape) -> bool {
     let list: Vec<Connection> = []
     for i in 0..t.uint_span(1, 7) { list.push(draw_connection(mut t, i)) }
-    let .Ok(table) = try RoutingTable.new(move list) else { return false }
+    let .Ok(table) = try table_of(move list) else { return false }
     let runtime: Vec<AccountRuntime> = []
     for _ in 0..table.len() { runtime.push(draw_runtime(mut t)) }
     let mode: SelectionMode = match t.pick(3) { 0 => .Order, 1 => .Smart, _ => .LeastUsed }
@@ -709,7 +712,7 @@ test "routes respect the primary, the mode and the priority (200 trials)" {
 priv fn policy_ignores_health(mut t: std.Tape) -> bool {
     let list: Vec<Connection> = []
     for i in 0..t.uint_span(1, 5) { list.push(draw_connection(mut t, i)) }
-    let .Ok(table) = try RoutingTable.new(move list) else { return false }
+    let .Ok(table) = try table_of(move list) else { return false }
     let denied = table.explain_route(healthy(table.len()), ask(.Order), NOW)
     let runtime: Vec<AccountRuntime> = []
     for _ in 0..table.len() { runtime.push(draw_runtime(mut t)) }
@@ -735,7 +738,7 @@ priv fn route_once(t: RoutingTable, runtime: [AccountRuntime], req: RouteRequest
 }
 
 test "routing and the paid decision allocate nothing" {
-    let t = RoutingTable.new([conn(0, .Subscription), conn(1, .Paid), conn(2, .Credits)])?
+    let t = table_of([conn(0, .Subscription), conn(1, .Paid), conn(2, .Credits)])?
     let runtime = healthy(3)
     runtime[0].cooldown = cooling()
     for mode in [SelectionMode.Order, .Smart, .LeastUsed] {
@@ -758,5 +761,5 @@ test "user prices override the catalog but not the connection" {
     assert t.pricing(2, MODEL) is .None
     // 単価を足しただけでは、接頭辞のない名前をそのモデルとは解釈しない。
     assert (try t.resolve_model("tiny")).err() == .Some(.Unknown)
-    assert RoutingTable.new([conn(0, .Paid)])?.pricing(0, MODEL) == catalog_pricing("", MODEL)
+    assert table_of([conn(0, .Paid)])?.pricing(0, MODEL) == catalog_pricing("", MODEL)
 }

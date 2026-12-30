@@ -1,0 +1,245 @@
+/// コマンドラインの構成。`///` の説明がそのまま `--help` に出るので、英語で書く。
+///
+/// 秘密値を受け取るオプションは用意しない。プロセスの一覧やシェルの履歴に残るため、標準入力から読む。
+namespace vamp.cli
+
+/// `vamp` の引数。
+@derive(cli.Command)
+@cli.Command(name: "vamp", about: "Personal LLM gateway (experimental)")
+pub struct Args { pub command: Command }
+
+@derive(cli.Command)
+pub enum Command {
+    /// Create the master key and the database
+    Init { args: InitArgs }
+    /// Run the gateway on a loopback address
+    Serve { args: ServeArgs }
+    /// Register a subscription or an API key
+    Login { args: LoginArgs }
+    /// Import the logins of the Codex, Claude Code and Gemini CLIs
+    Import { args: ImportArgs }
+    /// Show accounts, limits and cooldowns
+    Status { args: StatusArgs }
+    /// Summarize tokens and cost
+    Usage { args: UsageArgs }
+    /// Show the routing graph, or explain one model
+    Graph { args: GraphArgs }
+    /// Send a tiny request to an account or a model
+    Check { args: CheckArgs }
+}
+
+@derive(cli.Command)
+pub struct InitArgs {
+    /// Database file [default: ~/.config/vamp/vamp.db]
+    pub db: Option<str>
+    /// Master key file [default: ~/.config/vamp/master.key]
+    pub key_file: Option<str>
+}
+
+@derive(cli.Command)
+pub struct ServeArgs {
+    /// Loopback address to listen on
+    @cli.Command(default: "127.0.0.1")
+    pub addr: str
+    /// Port to listen on, 0 to pick a free one
+    @cli.Command(default: "8787")
+    pub port: u16
+    /// Requests handled at the same time (1-256)
+    @cli.Command(default: "32")
+    pub workers: u64
+    /// Database file [default: ~/.config/vamp/vamp.db]
+    pub db: Option<str>
+    /// Master key file [default: ~/.config/vamp/master.key]
+    pub key_file: Option<str>
+}
+
+@derive(cli.Command)
+pub struct LoginArgs { pub command: LoginCommand }
+
+@derive(cli.Command)
+pub enum LoginCommand {
+    /// ChatGPT subscription, with a browser or a device code
+    Codex { args: CodexArgs }
+    /// Claude subscription, with a token from `claude setup-token` read from standard input
+    Claude { args: ClaudeArgs }
+    /// Claude subscription, through a logged-in `claude` command
+    ClaudeCli { args: ClaudeCliArgs }
+    /// Gemini subscription, with a browser
+    Gemini { args: GeminiArgs }
+    /// Gemini API key with AI Pro or Ultra credits, read from standard input
+    GeminiKey { args: GeminiKeyArgs }
+    /// API key of any other provider, read from standard input
+    ApiKey { args: ApiKeyArgs }
+}
+
+@derive(cli.Command)
+pub struct CodexArgs {
+    /// Credential ID
+    @cli.Command(default: "codex")
+    pub id: str
+    /// Show a code to enter on another device instead of opening a browser here
+    pub device: bool
+    /// Do not create a connection
+    pub no_connection: bool
+    /// Database file [default: ~/.config/vamp/vamp.db]
+    pub db: Option<str>
+    /// Master key file [default: ~/.config/vamp/master.key]
+    pub key_file: Option<str>
+}
+
+@derive(cli.Command)
+pub struct ClaudeArgs {
+    /// Credential ID
+    @cli.Command(default: "claude")
+    pub id: str
+    /// Do not create a connection
+    pub no_connection: bool
+    /// Database file [default: ~/.config/vamp/vamp.db]
+    pub db: Option<str>
+    /// Master key file [default: ~/.config/vamp/master.key]
+    pub key_file: Option<str>
+}
+
+@derive(cli.Command)
+pub struct ClaudeCliArgs {
+    /// Credential ID
+    @cli.Command(default: "claude-cli")
+    pub id: str
+    /// Absolute path of the `CLAUDE_CONFIG_DIR` where the account is logged in
+    pub config_dir: str
+    /// Absolute path of the `claude` command
+    pub binary: str
+    /// Do not create a connection
+    pub no_connection: bool
+    /// Database file [default: ~/.config/vamp/vamp.db]
+    pub db: Option<str>
+    /// Master key file [default: ~/.config/vamp/master.key]
+    pub key_file: Option<str>
+}
+
+@derive(cli.Command)
+pub struct GeminiArgs {
+    /// Credential ID
+    @cli.Command(default: "gemini")
+    pub id: str
+    /// Do not create a connection
+    pub no_connection: bool
+    /// Database file [default: ~/.config/vamp/vamp.db]
+    pub db: Option<str>
+    /// Master key file [default: ~/.config/vamp/master.key]
+    pub key_file: Option<str>
+}
+
+@derive(cli.Command)
+pub struct GeminiKeyArgs {
+    /// Credential ID
+    @cli.Command(default: "gemini-key")
+    pub id: str
+    /// Do not create a connection
+    pub no_connection: bool
+    /// Database file [default: ~/.config/vamp/vamp.db]
+    pub db: Option<str>
+    /// Master key file [default: ~/.config/vamp/master.key]
+    pub key_file: Option<str>
+}
+
+@derive(cli.Command)
+pub struct ApiKeyArgs {
+    /// Credential ID
+    pub id: str
+    /// Provider name, such as `openai` or `openrouter`
+    pub provider: str
+    /// The only origin the key may be sent to, such as `https://api.openai.com`
+    pub origin: str
+    /// Database file [default: ~/.config/vamp/vamp.db]
+    pub db: Option<str>
+    /// Master key file [default: ~/.config/vamp/master.key]
+    pub key_file: Option<str>
+}
+
+@derive(cli.Command)
+pub struct ImportArgs {
+    /// Home directory to search [default: $HOME]
+    pub home: Option<str>
+    /// `codex`, `claude` or `gemini`. Repeat for several. All of them when omitted
+    pub vendor: Vec<str>
+    /// Do not create connections
+    pub no_connection: bool
+    /// Database file [default: ~/.config/vamp/vamp.db]
+    pub db: Option<str>
+    /// Master key file [default: ~/.config/vamp/master.key]
+    pub key_file: Option<str>
+}
+
+@derive(cli.Command)
+pub struct StatusArgs {
+    /// Ask the running gateway, which also knows the cooldowns. Needs VAMP_ADMIN_TOKEN
+    pub live: bool
+    /// Port of the running gateway
+    @cli.Command(default: "8787")
+    pub port: u16
+    /// Print JSON
+    pub json: bool
+    /// Database file [default: ~/.config/vamp/vamp.db]
+    pub db: Option<str>
+    /// Master key file [default: ~/.config/vamp/master.key]
+    pub key_file: Option<str>
+}
+
+@derive(cli.Command)
+pub struct UsageArgs {
+    /// `today`, `yesterday`, `last_7_days`, `last_30_days`, `this_month` or `all`, in UTC
+    @cli.Command(default: "this_month")
+    pub period: str
+    /// `total`, `day`, `connection` or `model`
+    @cli.Command(default: "connection")
+    pub by: str
+    /// Only this connection
+    pub connection: Option<str>
+    /// Only this `provider/model`
+    pub model: Option<str>
+    /// Print JSON
+    pub json: bool
+    /// Database file [default: ~/.config/vamp/vamp.db]
+    pub db: Option<str>
+    /// Master key file [default: ~/.config/vamp/master.key]
+    pub key_file: Option<str>
+}
+
+@derive(cli.Command)
+pub struct GraphArgs {
+    /// Only this `provider/model`
+    pub model: Option<str>
+    /// Explain which accounts would serve `--model`, and why the others would not
+    pub explain: bool
+    /// Ask the running gateway, which also knows the cooldowns. Needs VAMP_ADMIN_TOKEN
+    pub live: bool
+    /// Port of the running gateway
+    @cli.Command(default: "8787")
+    pub port: u16
+    /// Print JSON
+    pub json: bool
+    /// Database file [default: ~/.config/vamp/vamp.db]
+    pub db: Option<str>
+    /// Master key file [default: ~/.config/vamp/master.key]
+    pub key_file: Option<str>
+}
+
+@derive(cli.Command)
+pub struct CheckArgs {
+    /// Test only this connection
+    pub connection: Option<str>
+    /// `provider/model` to request. Uses the normal fallback order without `--connection`
+    pub model: Option<str>
+    /// Ask the running gateway, so that the request counts toward usage and budgets. Needs VAMP_ADMIN_TOKEN
+    pub live: bool
+    /// Port of the running gateway
+    @cli.Command(default: "8787")
+    pub port: u16
+    /// Print JSON
+    pub json: bool
+    /// Database file [default: ~/.config/vamp/vamp.db]
+    pub db: Option<str>
+    /// Master key file [default: ~/.config/vamp/master.key]
+    pub key_file: Option<str>
+}

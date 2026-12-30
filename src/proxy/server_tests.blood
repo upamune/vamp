@@ -242,7 +242,7 @@ test "only the client token opens the inference api and only the admin token ope
         let o = play(Scenario { peers: chat_peers(["a"]), replies: [], requests })?
         let codes: Vec<str> = []
         for a in o.answers { codes.push(status_of(a)) }
-        assert std.text.join(codes, " ") == "401 401 401 401 401 200 200 401 401 404 401"
+        assert std.text.join(codes, " ") == "401 401 401 401 401 200 200 401 401 400 401"
         assert o.received.is_empty() && o.events.is_empty()
     }
 }

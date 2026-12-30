@@ -114,7 +114,7 @@ pub fn run_mock(m: Mock, replies: Vec<str>) needs { std.sys.Net, std.sys.Poll, s
 }
 
 /// 1 リクエストを送り、閉じられるまで読む。
-priv fn call(port: u16, request: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn call(port: u16, request: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let dialed = try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 5, nsec: 0 }))
     let .Ok(fd) = move dialed else { return "" }
     let opened = try http.Socket.from_fd(move fd)
@@ -125,6 +125,17 @@ priv fn call(port: u16, request: str) -> str needs { std.sys.Net, std.sys.Poll, 
     // 本文の長さを偽る応答は、本物のクライアントでは読めない。
     let length = header_of(answer, "Content-Length")
     if length.is_empty() || length.trim_view() == "${body_of(answer).len()}" { answer } else { "" }
+}
+
+/// 送ってから少し待ち、応答を読まずに切断する。
+pub fn call_and_leave(port: u16, request: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let dialed = try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 5, nsec: 0 }))
+    let .Ok(fd) = move dialed else { return }
+    let opened = try http.Socket.from_fd(move fd)
+    let .Ok(socket) = move opened else { return }
+    let _ = write_out(mut socket, request)
+    std.sys.Clock.sleep(std.time.millis(300))
+    socket.close()
 }
 
 priv fn seed(peers: [Peer], port: u16, vault: vamp.store.Vault, now: u64) needs { sql.Db, std.sys.Random } fails { sql.Error, vamp.store.RepoError, vamp.store.VaultError } {
@@ -195,7 +206,7 @@ priv fn play(s: Scenario) -> Observed
     defer close_mock(move issuer)
     let issuer_port = issuer.port()?
     let tokens = vamp.store.AuthTokens.new(.Some(CLIENT_TOKEN), .Some(ADMIN_TOKEN))?
-    provide { sql.sqlite.Open(path, vamp.store.open_options()), http.DnsLookup, McpEndpoint.Absent } {
+    provide { sql.sqlite.Open(path, vamp.store.open_options()), http.DnsLookup } {
         vamp.store.configure_session()?
         let now = vamp.store.now_ms()
         let auth = vamp.auth.AuthManager.new(vamp.store.Vault.from_text("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")?, mock_auth_config(s.vendor, mock_port, issuer_port))
@@ -206,12 +217,14 @@ priv fn play(s: Scenario) -> Observed
         defer hub.release()
         let server = Server.bind(ServerConfig { workers: if s.at_once { s.requests.len() } else { 2 }, timeouts: s.timeouts })?
         defer server.close()
+        let tools = vamp.mcp.ToolState.new(vamp.mcp.ToolOptions { home: "" })?
+        defer tools.close()
         let answers: Vec<str> = []
         scope {
             let writer = fork { hub.run() }
             let upstream = fork { run_mock(mock, s.replies) }
             let tokens_mock = fork { run_mock(issuer, s.token_replies) }
-            let gateway = fork { server.run(hub, auth, tokens) }
+            let gateway = fork { server.run(hub, auth, tokens, tools) }
             if s.at_once { answers = call_all(server.port(), s.requests) } else { for r in s.requests { answers.push(call(server.port(), r)) } }
             server.stop()
             std.tasks.Task.join_ok(move gateway)
@@ -262,14 +275,14 @@ pub fn reply_with(status: u16, body: str, extra: str) -> str {
 
 priv fn stream_reply(events: str) -> str { "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n$events" }
 
-priv fn status_of(answer: str) -> str { if answer.len() >= 12 { answer[9..12].clone() } else { "" } }
+pub fn status_of(answer: str) -> str { if answer.len() >= 12 { answer[9..12].clone() } else { "" } }
 
 pub fn body_of(answer: str) -> str {
     let at = answer.find("\r\n\r\n") ?? return ""
     answer[at + 4..].clone()
 }
 
-priv fn header_of(answer: str, name: str) -> str {
+pub fn header_of(answer: str, name: str) -> str {
     let head = answer[..answer.find("\r\n\r\n") ?? answer.len()].clone()
     for line in head.split("\r\n") {
         let colon = line.find(":") ?? continue

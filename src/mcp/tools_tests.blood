@@ -1,0 +1,227 @@
+/// ツールとリソースのテスト。設定の変更が、次の推論リクエストの担当に反映されるところまで確かめる。
+namespace vamp.mcp
+
+priv fn audit_text() -> str needs { sql.Db } fails { sql.Error } {
+    let out = ""
+    for r in vamp.store.list_audit(100)? { out.push("$r\n") }
+    out
+}
+
+test "changes made with tools route the next request" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        with_site([vamp.proxy.reply(200, PONG) for _ in 0..9]) { s =>
+            assert who_answers(s) == "a"
+            // 優先度。
+            let moved = use_tool(s, "set_priority", "{\"id\":\"b\",\"priority\":0}")
+            assert json_field(moved, ["order"]) == "[\"b\",\"a\"]" && json_field(moved, ["connection", "priority"]) == "0"
+            assert who_answers(s) == "b"
+            // 状態。
+            assert json_field(use_tool(s, "set_connection_state", "{\"id\":\"b\",\"action\":\"pause\",\"pause_seconds\":3600}"), ["connection", "state"]) == "paused"
+            assert who_answers(s) == "a"
+            assert json_field(use_tool(s, "set_connection_state", "{\"id\":\"b\",\"action\":\"resume\"}"), ["connection", "state"]) == "active"
+            assert who_answers(s) == "b"
+            let _ = use_tool(s, "set_connection_state", "{\"id\":\"b\",\"action\":\"deactivate\"}")
+            assert who_answers(s) == "a"
+            let _ = use_tool(s, "set_connection_state", "{\"id\":\"b\",\"action\":\"activate\"}")
+            // マッピング。
+            let _ = use_tool(s, "update_connection", "{\"id\":\"b\",\"mapping\":\"test/other\"}")
+            assert who_answers(s) == "a"
+            // 追加と削除。
+            let added = use_tool(s, "add_connection", "{\"id\":\"c\",\"provider\":\"test\",\"protocol\":\"openai-chat\",\"billing\":\"free\",\"base_url\":\"http://127.0.0.1:${s.upstream}\",\"mapping\":\"test/m1 -> up-c\",\"priority\":0}")
+            assert json_field(added, ["order"]) == "[\"c\",\"b\",\"a\"]"
+            assert who_answers(s) == "c"
+            assert json_field(use_tool(s, "remove_connection", "{\"id\":\"c\"}"), ["order"]) == "[\"b\",\"a\"]"
+            assert who_answers(s) == "a"
+            // 上限に達した接続には送らない。
+            let _ = use_tool(s, "update_connection", "{\"id\":\"b\",\"mapping\":\"test/m1 -> up-b\"}")
+            let limited = use_tool(s, "set_account_limits", "{\"connection_id\":\"b\",\"rpm\":0,\"daily_budget_usd\":2.5}")
+            assert !limited.starts_with("refused")
+            assert json_field(limited, ["connection", "limits", "rpm"]) == "0" && json_field(limited, ["connection", "limits", "daily_budget_usd"]) == "2.5"
+            assert who_answers(s) == "a"
+            let lifted = use_tool(s, "set_account_limits", "{\"connection_id\":\"b\",\"rpm\":null}")
+            assert json_field(lifted, ["connection", "limits", "rpm"]) == "null" && json_field(lifted, ["connection", "limits", "daily_budget_usd"]) == "2.5"
+        }?
+    }
+}
+
+test "read-only tools and resources describe the gateway" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        with_site([vamp.proxy.reply(429, "{}"), vamp.proxy.reply(200, PONG)]) { s =>
+            assert who_answers(s) == "b"
+            // 使用量。
+            let usage = use_tool(s, "get_usage", "{\"period\":\"today\",\"group_by\":\"connection\"}")
+            assert json_field(usage, ["total", "requests"]) == "1" && json_field(usage, ["total", "fallbacks"]) == "1" && json_field(usage, ["total", "input_tokens"]) == "10"
+            assert json_field(usage, ["groups", "0", "key"]) == "b"
+            assert json_field(use_tool(s, "get_usage", "{\"period\":\"all\",\"group_by\":\"model\"}"), ["groups", "0", "key"]) == "test/m1"
+            assert json_field(use_tool(s, "get_usage", "{\"connection_id\":\"a\"}"), ["total", "requests"]) == "0"
+            assert use_tool(s, "get_usage", "{\"from_ms\":5,\"to_ms\":1}").starts_with("refused")
+            assert use_tool(s, "get_usage", "{\"period\":\"forever\"}").starts_with("refused")
+            let recent = use_tool(s, "get_recent_requests", "{}")
+            assert json_field(recent, ["requests", "0", "connection_id"]) == "b" && json_field(recent, ["requests", "0", "fallback_count"]) == "1"
+            // クールダウンと、その理由。
+            let limits = use_tool(s, "get_limits_status", "{\"connection_id\":\"a\"}")
+            assert json_field(limits, ["connections", "0", "cooldowns", "0", "status"]) == "cooling" && !json_field(limits, ["connections", "0", "cooldowns", "0", "until_ms"]).is_empty()
+            let why = use_tool(s, "explain_route", "{\"model\":\"test/m1\",\"protocol\":\"anthropic-messages\",\"thread_id\":\"t1\"}")
+            assert json_field(why, ["routes", "0", "connection_id"]) == "b" && json_field(why, ["routes", "0", "upstream_model"]) == "up-b" && json_field(why, ["routes", "0", "translated"]) == "true"
+            assert json_field(why, ["excluded", "0", "connection_id"]) == "a" && json_field(why, ["primary"]) == "a"
+            let graph = use_tool(s, "get_routing_graph", "{\"model\":\"test/m1\"}")
+            assert json_field(graph, ["models", "0", "model"]) == "test/m1" && json_field(graph, ["models", "0", "routes", "1", "connection_id"]) == "b"
+            let policy = use_tool(s, "set_routing_policy", "{\"mode\":\"least-used\",\"allowed_fails\":2,\"cooldown_sec\":30,\"sticky_enabled\":false,\"sticky_ttl_sec\":60}")
+            assert json_field(policy, ["mode"]) == "least-used" && json_field(policy, ["allowed_fails"]) == "2" && json_field(policy, ["cooldown_sec"]) == "30"
+            assert json_field(use_tool(s, "get_routing_graph", "{}"), ["mode"]) == "least-used"
+            assert use_tool(s, "set_routing_policy", "{\"allowed_fails\":9}").starts_with("refused")
+            // リソース。
+            for (uri, path) in [(CONNECTIONS_URI, "connections"), (GRAPH_URI, "models"), (USAGE_URI, "month_by_connection"), (LIMITS_URI, "connections")] {
+                let read = modern(s, "resources/read", "\"uri\":\"$uri\",", uri)
+                assert status(read) == "200"
+                let text = field(read, ["result", "contents", "0", "text"])
+                assert !json_field(text, [path.clone(), "0"]).is_empty()
+                assert !text.contains("private-") && !text.contains(DUMMY_SECRET)
+            }
+            for text in [usage, recent, limits, why, graph] { assert !text.contains("private-") }
+        }?
+    }
+}
+
+test "destinations and credentials cannot be chosen freely" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        with_site([]) { s =>
+            let add = "{\"id\":\"x\",\"provider\":\"openai\",\"protocol\":\"openai-chat\",\"billing\":\"paid\",\"mapping\":\"openai/*\",\"base_url\":\"BASE\"CRED}"
+            for (base, cred) in [
+                ("https://evil.test", ",\"credential_ref\":\"key-1\""), ("https://api.example.test.evil.test", ",\"credential_ref\":\"key-1\""), ("https://api.example.test", ",\"credential_ref\":\"nope\"")
+                ("https://api.example.test", ""), ("http://10.0.0.1", ""), ("http://127.0.0.1@evil.test", ""), ("https://api.example.test", ",\"credential_ref\":\"key-1\",\"auth\":\"oauth\"")
+                ("https://api.example.test", ",\"credential_ref\":\"key-1\",\"headers\":{\"authorization\":\"x\"}"), ("https://api.example.test", ",\"api_key\":\"$DUMMY_SECRET\""), ("https://api.example.test", ",\"credential_ref\":\"$$HOME\"")
+            ] {
+                let answer = use_tool(s, "add_connection", add.replace("BASE", base).replace("CRED", cred))
+                assert answer.starts_with("refused") && !answer.contains(DUMMY_SECRET)
+            }
+            let ok = use_tool(s, "add_connection", add.replace("BASE", "https://api.example.test/v1").replace("CRED", ",\"credential_ref\":\"key-1\",\"pricing\":{\"input\":1.5,\"output\":2},\"max_cost_multiplier\":2"))
+            assert json_field(ok, ["connection", "credential", "ref_id"]) == "key-1" && json_field(ok, ["connection", "max_cost_multiplier"]) == "2.0"
+            assert !ok.contains(DUMMY_SECRET)
+            assert use_tool(s, "update_connection", "{\"id\":\"x\",\"base_url\":\"https://evil.test\"}").starts_with("refused")
+            assert use_tool(s, "update_connection", "{\"id\":\"a\",\"base_url\":\"http://evil.test\"}").starts_with("refused")
+            assert use_tool(s, "update_connection", "{\"id\":\"a\",\"credential_ref\":\"key-1\"}").starts_with("refused")
+            assert use_tool(s, "update_connection", "{\"id\":\"a\",\"mapping\":\"test/* -> one\"}").contains("line 1")
+            for (name, args) in [
+                ("add_connection", add.replace("\"x\"", "\"a\"").replace("BASE", "http://127.0.0.1:1").replace("CRED", "")), ("remove_connection", "{\"id\":\"nope\"}"), ("set_priority", "{\"id\":\"nope\",\"priority\":0}")
+                ("set_connection_state", "{\"id\":\"a\",\"action\":\"resume\"}"), ("set_connection_state", "{\"id\":\"a\",\"action\":\"pause\",\"pause_seconds\":0}"), ("set_connection_state", "{\"id\":\"a\",\"action\":\"activate\",\"pause_seconds\":5}")
+                ("set_account_limits", "{\"connection_id\":\"a\",\"daily_budget_usd\":-1}"), ("set_account_limits", "{\"connection_id\":\"a\",\"max_cost_multiplier\":1e300}"), ("check_access", "{}"), ("check_access", "{\"connection_id\":\"nope\"}"), ("explain_route", "{\"model\":\"\"}")
+                ("get_limits_status", "{\"connection_id\":\"nope\"}"), ("complete_subscription_login", "{\"session_id\":\"nope\"}"), ("start_subscription_login", "{\"vendor\":\"claude\",\"credential_ref\":\"c\"}")
+            ] { assert use_tool(s, name, args).starts_with("refused") }
+        }?
+    }
+}
+
+test "a check of one connection never falls back" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        with_site([vamp.proxy.reply(200, PONG), vamp.proxy.reply(500, "{}")]) { s =>
+            // モデルを省くと、マッピングにあるものを使う。
+            let good = use_tool(s, "check_access", "{\"connection_id\":\"b\"}")
+            assert json_field(good, ["ok"]) == "true" && json_field(good, ["connection_id"]) == "b" && json_field(good, ["model"]) == "test/m1"
+            assert json_field(good, ["attempts", "0", "upstream_model"]) == "up-b" && !good.contains("private-answer")
+            let bad = use_tool(s, "check_access", "{\"connection_id\":\"a\",\"model\":\"test/m1\"}")
+            assert json_field(bad, ["ok"]) == "false" && json_field(bad, ["attempts", "0", "error"]) == "upstream" && json_field(bad, ["attempts", "1"]).is_empty()
+            // 送れない理由。
+            let _ = use_tool(s, "set_connection_state", "{\"id\":\"a\",\"action\":\"deactivate\"}")
+            let off = use_tool(s, "check_access", "{\"connection_id\":\"a\",\"model\":\"test/m1\"}")
+            assert json_field(off, ["ok"]) == "false" && json_field(off, ["attempts"]) == "[]" && !json_field(off, ["excluded", "0", "reason"]).is_empty()
+        }?
+    }
+}
+
+priv fn put_private(dir: str, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = "$dir/${name[..name.find("/") ?? 0]}"
+    if !std.sys.Fs.exists(parent)? { std.sys.Fs.create_dir_mode(parent, 0o700)? }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$dir/$name"), .CreateNew, 0o600)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text)?
+}
+
+test "logins of other clis are imported from the configured home only" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        with_site([]) { s =>
+            put_private(s.dir, ".claude/.credentials.json", "{\"claudeAiOauth\":{\"accessToken\":\"dummy-a2\",\"refreshToken\":\"dummy-r2\",\"expiresAt\":4102444800000}}")?
+            put_private(s.dir, ".gemini/oauth_creds.json", "not json")?
+            let out = use_tool(s, "import_cli_subscriptions", "{}")
+            assert json_field(out, ["results", "0", "status"]) == "not_found"
+            assert json_field(out, ["results", "1", "status"]) == "imported" && json_field(out, ["results", "1", "connection_id"]) == "claude-import"
+            assert json_field(out, ["results", "2", "status"]) == "failed"
+            assert !out.contains("dummy-")
+            let why = use_tool(s, "explain_route", "{\"model\":\"anthropic/claude-x\"}")
+            assert json_field(why, ["routes", "0", "connection_id"]) == "claude-import"
+            // もう一度取り込んでも、接続は増えない。
+            let again = use_tool(s, "import_cli_subscriptions", "{\"vendors\":[\"claude\"]}")
+            assert json_field(again, ["results", "0", "status"]) == "imported" && json_field(again, ["results", "1"]).is_empty()
+            assert json_field(use_tool(s, "list_connections", "{}"), ["connections", "3"]).is_empty()
+            assert use_tool(s, "import_cli_subscriptions", "{\"home\":\"/\"}").starts_with("refused")
+        }?
+    }
+}
+
+test "a subscription login starts and completes without recording its secrets" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { sql.sqlite.MemoryWith(vamp.store.memory_options()), http.DnsLookup, http.tls.Live } {
+            let _ = vamp.store.migrate()?
+            let issuer = vamp.proxy.Mock.open()?
+            defer vamp.proxy.close_mock(move issuer)
+            let base = "http://127.0.0.1:${issuer.port()?}"
+            let config = vamp.auth.default_config("", "")
+            config.codex = vamp.auth.codex_client_at("https://codex.test", base)
+            config.network = vamp.auth.Network { allow_private_host: true }
+            let auth = vamp.auth.AuthManager.new(vamp.store.Vault.from_text(VAULT_KEY)?, config)
+            defer auth.close()
+            let hub = vamp.store.Hub.open(vamp.store.now_ms())?
+            defer hub.release()
+            let state = ToolState.new(ToolOptions { home: "" })?
+            defer state.close()
+            let jobs: std.sync.Channel<vamp.auth.BridgeJob> = std.sync.Channel.new(1)
+            defer std.sync.Channel.close_drain(move jobs) { move job => job.discard() }
+            let tokens = vamp.proxy.reply(200, "{\"access_token\":\"dummy-access\",\"refresh_token\":\"dummy-refresh\",\"expires_in\":3600}")
+            scope {
+                let peer = fork {
+                    vamp.proxy.run_mock(issuer, [tokens.clone(), vamp.proxy.reply(200, "{\"device_auth_id\":\"dev-1\",\"user_code\":\"ABCD-1234\",\"interval\":\"30\"}")])
+                }
+                defer std.tasks.Task.cancel(move peer)
+                provide { vamp.auth.Live(auth, jobs) } {
+                    let p = run_text(state, hub, auth, "start_subscription_login", "{\"vendor\":\"codex\",\"credential_ref\":\"codex-1\"}")
+                    let url = json_field(p, ["url"])
+                    let secret = std.url.query_param(url[(url.find("?") ?? 0) + 1..], "state")?
+                    let id = json_field(p, ["session_id"])
+                    assert run_text(state, hub, auth, "complete_subscription_login", "{\"session_id\":\"$id\",\"callback_url\":\"http://localhost:1455/auth/callback?error=access_denied\"}").starts_with("refused")
+                    let done = run_text(state, hub, auth, "complete_subscription_login", "{\"session_id\":\"$id\",\"callback_url\":\"http://localhost:1455/auth/callback?code=code-1&state=$secret\"}")
+                    assert json_field(done, ["status"]) == "done" && json_field(done, ["connection_id"]) == "codex-1" && json_field(done, ["renewable"]) == "true"
+                    let device = run_text(state, hub, auth, "start_subscription_login", "{\"vendor\":\"codex\",\"method\":\"device\",\"credential_ref\":\"codex-2\"}")
+                    assert json_field(device, ["user_code"]) == "ABCD-1234"
+                    assert json_field(run_text(state, hub, auth, "complete_subscription_login", "{\"session_id\":\"${json_field(device, ["session_id"])}\"}"), ["status"]) == "pending"
+                    let audit = audit_text()?
+                    assert audit.contains("codex-1")
+                    for text in [done, audit] { for hidden in [secret.clone(), "dummy-access", "dummy-refresh", "code-1", "dev-1"] { assert !text.contains(hidden) } }
+                }
+            }
+        }
+    }
+}
+
+/// ソケットを通さずにツールを呼ぶ。
+priv fn run_text(state: ToolState, hub: vamp.store.Hub, auth: vamp.auth.AuthManager, name: str, args: str) -> str
+    needs { sql.Db, vamp.proxy.AuthProvider, http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    match try run_tool(state, hub, auth, name, args) {
+        .Ok(r) => if r.structured is .Some(s) { s.as_str().to_owned() } else { "" }
+        .Err(e) => "refused: ${e.message}"
+    }
+}
+
+test "settings changed by another process are noticed" {
+    provide { std.sys.Host } {
+        provide { sql.sqlite.MemoryWith(vamp.store.memory_options()) } {
+            let _ = vamp.store.migrate()?
+            let hub = vamp.store.Hub.open(2_000)?
+            defer hub.release()
+            assert !hub.reload_if_due(2_000)?
+            vamp.store.add_connection(vamp.store.ConnectionSpec { id: "n", provider: "test", protocol: .OpenAiChat, auth: .ApiKey, billing: .Free, mapping_text: "test/m1", base_url: "http://127.0.0.1:1", allow_private_host: true }, .None, BY)?
+            assert hub.accounts(2_000).is_empty()
+            assert hub.reload_if_due(2_000)? && hub.accounts(2_000).len() == 1
+            assert !hub.reload_if_due(2_000)?
+        }
+    }
+}

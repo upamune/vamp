@@ -1,0 +1,164 @@
+/// 実際のソケットを通した、2 世代の MCP の適合テスト。
+namespace vamp.mcp
+
+test "2026-07-28 methods answer with the modern envelope" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        with_site([]) { s =>
+            let discover = modern(s, "server/discover", "", "")
+            assert status(discover) == "200" && field(discover, ["result", "supportedVersions"]).contains("2026-07-28")
+            let list = modern(s, "tools/list", "", "")
+            let resources = modern(s, "resources/list", "", "")
+            let read = modern(s, "resources/read", "\"uri\":\"vamp://connections\",", "vamp://connections")
+            for a in [discover, list.clone(), resources.clone(), read.clone()] {
+                assert status(a) == "200" && vamp.proxy.header_of(a, "content-type") == "application/json"
+                assert field(a, ["id"]) == "7" && field(a, ["result", "resultType"]) == "complete"
+                assert field(a, ["result", "ttlMs"]) == "60000" && field(a, ["result", "cacheScope"]) == "private"
+                assert field(a, ["result", "_meta", "io.modelcontextprotocol/serverInfo", "name"]) == "vamp"
+                // セッションは始まらない。
+                assert vamp.proxy.header_of(a, "mcp-session-id").is_empty()
+            }
+            let tools_json = field(list, ["result", "tools"])
+            let tools_seen: Vec<mcp.Tool> = tools()?
+            assert tools_seen.len() == 17
+            for i in 0..17 {
+                let name = json_field(tools_json, ["$i", "name"])
+                assert name == tools_seen[i].name
+                assert json_field(tools_json, ["$i", "inputSchema", "type"]) == "object"
+                assert json_field(tools_json, ["$i", "inputSchema", "additionalProperties"]) == "false"
+                assert json_field(tools_json, ["$i", "outputSchema", "type"]) == "object"
+            }
+            for uri in [CONNECTIONS_URI, GRAPH_URI, USAGE_URI, LIMITS_URI] { assert field(resources, ["result", "resources"]).contains("\"$uri\"") }
+            assert field(read, ["result", "contents", "0", "mimeType"]) == "application/json"
+            assert json_field(field(read, ["result", "contents", "0", "text"]), ["connections", "0", "id"]) == "a"
+            // ツールの構造化した結果と、同じ内容の文。
+            let call = modern(s, "tools/call", "\"name\":\"list_connections\",\"arguments\":{},", "=?base64?bGlzdF9jb25uZWN0aW9ucw==?=")
+            assert status(call) == "200" && field(call, ["result", "resultType"]) == "complete"
+            assert field(call, ["result", "structuredContent", "connections", "1", "id"]) == "b"
+            assert json_field(field(call, ["result", "content", "0", "text"]), ["connections", "1", "id"]) == "b"
+        }?
+    }
+}
+
+test "2026-07-28 errors use the http status and code of the specification" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        with_site([]) { s =>
+            let list = modern_body("tools/list", "")
+            let mismatch = raw_post(s, "$BASE_HEADERS${MODERN}mcp-method: tools/call\r\n", list)
+            assert status(mismatch) == "400" && field(mismatch, ["error", "code"]) == "-32020" && field(mismatch, ["id"]) == "7"
+            let no_name = raw_post(s, "$BASE_HEADERS${MODERN}mcp-method: tools/call\r\n", modern_body("tools/call", "\"name\":\"list_connections\","))
+            assert status(no_name) == "400" && field(no_name, ["error", "code"]) == "-32020"
+            let unknown = raw_post(s, "${BASE_HEADERS}mcp-protocol-version: 2099-01-01\r\nmcp-method: tools/list\r\n", list.replace("2026-07-28", "2099-01-01"))
+            assert status(unknown) == "400" && field(unknown, ["error", "code"]) == "-32022"
+            assert field(unknown, ["error", "data", "supported"]).contains("2026-07-28") && field(unknown, ["error", "data", "requested"]) == "2099-01-01"
+            let missing = modern(s, "tasks/list", "", "")
+            assert status(missing) == "404" && field(missing, ["error", "code"]) == "-32601"
+            let prompt = modern(s, "prompts/get", "\"name\":\"x\",", "x")
+            assert status(prompt) == "404" && field(prompt, ["error", "code"]) == "-32601"
+            let tool = modern(s, "tools/call", "\"name\":\"nope\",\"arguments\":{},", "nope")
+            assert status(tool) == "400" && field(tool, ["error", "code"]) == "-32602"
+            let resource = modern(s, "resources/read", "\"uri\":\"vamp://nope\",", "vamp://nope")
+            assert status(resource) == "400" && field(resource, ["error", "code"]).starts_with("-32")
+            let broken = raw_post(s, BASE_HEADERS, "{")
+            assert status(broken) == "400" && field(broken, ["error", "code"]) == "-32700"
+            // 応答のいらない通知。
+            let note = raw_post(s, "$BASE_HEADERS${MODERN}mcp-method: notifications/cancelled\r\n", "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":1,\"_meta\":{$META}}}")
+            assert status(note) == "202" && vamp.proxy.body_of(note).is_empty()
+            // 引数の誤りは、値を繰り返さずにツールの結果として伝える。
+            let bad = use_tool(s, "set_priority", "{\"id\":\"a\",\"priority\":0,\"api_key\":\"$DUMMY_SECRET\"}")
+            assert bad.starts_with("refused: ") && !bad.contains(DUMMY_SECRET)
+        }?
+    }
+}
+
+priv fn old_request(method: str, params: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"$method\",\"params\":$params}" }
+
+test "2025-11-25 sessions start, serve and end" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        with_site([]) { s =>
+            for version in ["2025-11-25", "2025-06-18"] {
+                let hello = raw_post(s, BASE_HEADERS, old_request("initialize", "{\"protocolVersion\":\"$version\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"0\"}}"))
+                assert status(hello) == "200" && field(hello, ["result", "protocolVersion"]) == version
+                let id = vamp.proxy.header_of(hello, "mcp-session-id")
+                assert id.len() == 43
+                let with_id = "${BASE_HEADERS}mcp-session-id: $id\r\nmcp-protocol-version: $version\r\n"
+                let ready = raw_post(s, with_id, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+                assert status(ready) == "202" && vamp.proxy.body_of(ready).is_empty()
+                let list = raw_post(s, with_id, old_request("tools/list", "{}"))
+                assert status(list) == "200" && field(list, ["result", "tools", "0", "name"]) == "list_connections"
+                assert field(list, ["result", "resultType"]).is_empty()
+                let call = raw_post(s, with_id, old_request("tools/call", "{\"name\":\"get_limits_status\",\"arguments\":{}}"))
+                assert field(call, ["result", "structuredContent", "connections", "0", "connection_id"]) == "a"
+                // この世代では、知らないメソッドも HTTP としては成功する。
+                let missing = raw_post(s, with_id, old_request("tasks/list", "{}"))
+                assert status(missing) == "200" && field(missing, ["error", "code"]) == "-32601"
+                assert status(raw_post(s, "${BASE_HEADERS}mcp-protocol-version: $version\r\n", old_request("tools/list", "{}"))) == "400"
+                assert status(raw_post(s, "${BASE_HEADERS}mcp-session-id: ${id}x\r\n", old_request("tools/list", "{}"))) == "404"
+                let end = "DELETE /mcp HTTP/1.1\r\nhost: 127.0.0.1\r\nauthorization: Bearer $ADMIN\r\nmcp-session-id: $id\r\n\r\n"
+                assert status(vamp.proxy.call(s.port, end)) == "200"
+                assert status(vamp.proxy.call(s.port, end)) == "404"
+                let after = raw_post(s, with_id, old_request("tools/list", "{}"))
+                assert status(after) == "404" && field(after, ["error", "code"]) == "-32001"
+            }
+            assert status(vamp.proxy.call(s.port, "DELETE /mcp HTTP/1.1\r\nhost: 127.0.0.1\r\nauthorization: Bearer $ADMIN\r\n\r\n")) == "400"
+        }?
+    }
+}
+
+test "only local and authorized callers reach the endpoint" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        with_site([]) { s =>
+            let get = vamp.proxy.call(s.port, "GET /mcp HTTP/1.1\r\nhost: 127.0.0.1\r\nauthorization: Bearer $ADMIN\r\naccept: text/event-stream\r\n\r\n")
+            assert status(get) == "405" && vamp.proxy.header_of(get, "allow") == "POST, DELETE"
+            let body = modern_body("tools/list", "")
+            let good = "$BASE_HEADERS${MODERN}mcp-method: tools/list\r\n"
+            assert status(raw_post(s, good, body)) == "200"
+            assert status(raw_post(s, "${good}origin: http://localhost:3000\r\n", body)) == "200"
+            for origin in ["http://evil.test", "https://127.0.0.1", "null", "http://127.0.0.1.evil.test"] { assert status(raw_post(s, "${good}origin: $origin\r\n", body)) == "403" }
+            for host in ["evil.test", "127.0.0.1.evil.test:80", "10.0.0.1"] { assert status(raw_post(s, good.replace("host: 127.0.0.1", "host: $host"), body)) == "403" }
+            assert status(raw_post(s, good.replace(ADMIN, CLIENT), body)) == "401"
+            assert status(raw_post(s, good.replace("authorization: Bearer $ADMIN\r\n", ""), body)) == "401"
+            assert status(raw_post(s, good.replace("content-type: application/json", "content-type: text/plain"), body)) == "415"
+            assert status(raw_post(s, good.replace("accept: application/json, text/event-stream", "accept: text/html"), body)) == "406"
+        }?
+    }
+}
+
+test "a check reports its progress on a stream" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // 1 つ目の接続は失敗し、2 つ目が応答する。
+        with_site([vamp.proxy.reply(500, "{}"), vamp.proxy.reply(200, PONG), vamp.proxy.reply(200, PONG)]) { s =>
+            let params = "\"name\":\"check_access\",\"arguments\":{\"model\":\"test/m1\"},"
+            let headers = "$BASE_HEADERS${MODERN}mcp-method: tools/call\r\nmcp-name: check_access\r\n"
+            let body = modern_body("tools/call", params).replace("\"_meta\":{", "\"_meta\":{\"progressToken\":\"p1\",")
+            let stream = raw_post(s, headers, body)
+            assert status(stream) == "200" && vamp.proxy.header_of(stream, "content-type").starts_with("text/event-stream")
+            assert vamp.proxy.header_of(stream, "x-accel-buffering") == "no"
+            let events: Vec<str> = []
+            for line in vamp.proxy.body_of(stream).split("\n") { if line.starts_with("data: ") { events.push(line[6..].trim_view().to_owned()) } }
+            assert events.len() >= 3
+            let last = events[events.len() - 1].clone()
+            for i in 0..events.len() - 1 {
+                assert json_field(events[i], ["method"]) == "notifications/progress" && json_field(events[i], ["params", "progressToken"]) == "p1"
+            }
+            assert json_field(last, ["id"]) == "7" && json_field(last, ["result", "resultType"]) == "complete"
+            let result = json_field(last, ["result", "structuredContent"])
+            assert json_field(result, ["ok"]) == "true" && json_field(result, ["connection_id"]) == "b" && json_field(result, ["response_model"]) == "up-real"
+            assert json_field(result, ["attempts", "0", "connection_id"]) == "a" && json_field(result, ["attempts", "0", "status"]) == "500"
+            assert !stream.contains("private-answer")
+            // ストリームを受け付けないか、進捗を求めなければ、1 つの JSON で返す。
+            let plain = raw_post(s, headers.replace(", text/event-stream", ""), body)
+            assert vamp.proxy.header_of(plain, "content-type") == "application/json" && field(plain, ["result", "structuredContent", "ok"]) == "true"
+        }?
+    }
+}
+
+test "a client that leaves cancels its check" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        with_site(["HANG"]) { s =>
+            let body = modern_body("tools/call", "\"name\":\"check_access\",\"arguments\":{\"connection_id\":\"a\",\"model\":\"test/m1\"},").replace("\"_meta\":{", "\"_meta\":{\"progressToken\":1,")
+            vamp.proxy.call_and_leave(s.port, "POST /mcp HTTP/1.1\r\n$BASE_HEADERS${MODERN}mcp-method: tools/call\r\nmcp-name: check_access\r\ncontent-length: ${body.len()}\r\n\r\n$body")
+            // 上流の待ち時間より先に打ち切られ、使用量に残る。
+            assert last_error(s) == "client_closed"
+        }?
+    }
+}

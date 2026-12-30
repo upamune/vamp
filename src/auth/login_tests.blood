@@ -15,6 +15,8 @@ priv fn mock_config(port: u16) -> AuthConfig {
 
 priv fn query_of(url: str, key: str) -> str { (try std.url.query_param(url[(url.find("?") ?? 0) + 1..], key)).ok() ?? "" }
 
+priv fn callback_of(code: str, state: str) -> Callback { Callback { code: secret_copy(code), state: secret_copy(state) } }
+
 /// 認証サーバーが `replies` を順に返す間に `body` を実行し、届いたリクエストを返す。
 @inline
 priv fn with_issuer(replies: Vec<str>, body: (AuthManager) -> () fails E) -> Vec<str>
@@ -41,13 +43,13 @@ test "a browser login exchanges its code once and stores encrypted tokens" {
                 challenge = query_of(p.url, "code_challenge")
                 let state = query_of(p.url, "state")
                 // 違う `state` では終わらず、正しいコールバックは後からでも使える。
-                assert (try m.complete_browser_login(p.session_id, Callback.new("code-1", "wrong"), BY)) == .Err(.StateMismatch)
-                assert (try m.complete_browser_login("unknown", Callback.new("code-1", state), BY)) == .Err(.UnknownSession)
+                assert (try m.complete_browser_login(p.session_id, callback_of("code-1", "wrong"), BY)) == .Err(.StateMismatch)
+                assert (try m.complete_browser_login("unknown", callback_of("code-1", state), BY)) == .Err(.UnknownSession)
                 assert (try m.poll_device_login(p.session_id, BY)) == .Err(.UnknownSession)
-                let info = m.complete_browser_login(p.session_id, Callback.new("code-1", state), BY)?
+                let info = m.complete_browser_login(p.session_id, callback_of("code-1", state), BY)?
                 assert info.ref_id == "codex-1" && info.renewable
                 // 使い終えたセッションは再利用できない。
-                assert (try m.complete_browser_login(p.session_id, Callback.new("code-1", state), BY)) == .Err(.UnknownSession)
+                assert (try m.complete_browser_login(p.session_id, callback_of("code-1", state), BY)) == .Err(.UnknownSession)
                 assert stored_text(m, "codex-1", "https://codex.test/x")? == "dummy-access dummy-refresh "
             }?
             assert seen.len() == 1 && seen[0].starts_with("POST /oauth/token HTTP/1.1\r\n")
@@ -65,7 +67,7 @@ test "a refused code ends the login" {
             let seen = with_issuer([vamp.proxy.reply(400, "{\"error\":\"invalid_grant\"}")]) { m =>
                 let p = m.start_browser_login(.Gemini, "g", "http://127.0.0.1:40000/oauth2callback")?
                 assert query_of(p.url, "access_type") == "offline"
-                assert (try m.complete_browser_login(p.session_id, Callback.new("c", query_of(p.url, "state")), BY)) == .Err(.Denied)
+                assert (try m.complete_browser_login(p.session_id, callback_of("c", query_of(p.url, "state")), BY)) == .Err(.Denied)
                 assert m.login_count(vamp.store.now_ms()) == 0
             }?
             assert vamp.proxy.body_of(seen[0]).contains("client_secret=dummy-secret")

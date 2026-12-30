@@ -1,0 +1,175 @@
+/// ヘッダの検査のテスト。
+namespace vamp.mcp
+
+priv fn headers_of(lines: str) -> McpHeaders { read_headers(lines) }
+
+test "only loopback origins and hosts are local" {
+    for ok in ["http://127.0.0.1", "http://127.0.0.1:8787", "http://localhost:3000", "http://[::1]", "http://[::1]:80", "http://LOCALHOST"] { assert is_local_origin(ok) }
+    for bad in [
+        "", "null", "http://", "https://127.0.0.1", "http://127.0.0.1.evil.test", "http://127.0.0.1:", "http://127.0.0.1:0", "http://127.0.0.1:65536", "http://127.0.0.1:99999999999999999999"
+        "http://127.0.0.1:80/", "http://127.0.0.1@evil.test", "http://evil.test", "http://localhost.evil.test", "http://[::1]x", "http://[::1", "http://10.0.0.1", "http://0.0.0.0", "file://127.0.0.1", " http://127.0.0.1"
+    ] { assert !is_local_origin(bad) }
+}
+
+test "a request needs a local host and at most one local origin" {
+    assert is_local_source(headers_of("Host: 127.0.0.1:8787\r\n"))
+    assert is_local_source(headers_of("HOST: localhost\r\nOrigin: http://localhost:5173\r\n"))
+    for bad in ["", "host: evil.test\r\n", "host: 127.0.0.1\r\nhost: evil.test\r\n", "host: 127.0.0.1\r\norigin: http://evil.test\r\n", "host: 127.0.0.1\r\norigin: http://127.0.0.1\r\norigin: http://127.0.0.1\r\n", "host: 127.0.0.1\r\norigin: \r\n"] {
+        assert !is_local_source(headers_of(bad))
+    }
+}
+
+test "base64 header values are decoded strictly" {
+    assert decode_header_value("plain") == .Some("plain")
+    assert decode_header_value("=?base64?dmFtcDovL2Nvbm5lY3Rpb25z?=") == .Some("vamp://connections")
+    assert decode_header_value("=?base64?44GC?=") == .Some("あ")
+    assert decode_header_value("=?base64??=") == .Some("")
+    // 印は小文字に限る。違えば、ただの値として扱う。
+    assert decode_header_value("=?BASE64?44GC?=") == .Some("=?BASE64?44GC?=")
+    for bad in ["=?base64?44G?=", "=?base64?!!!!?=", "=?base64?_-8=?=", "=?base64?/w==?=", "=?base64?44GC\n?="] { assert decode_header_value(bad).is_none() }
+}
+
+test "the accept header selects the response format" {
+    let both = headers_of("accept: application/json, text/event-stream\r\n")
+    assert accepts(both, "application/json") && accepts_stream(both)
+    let any = headers_of("accept: */*\r\n")
+    assert accepts(any, "application/json") && !accepts_stream(any)
+    assert accepts(headers_of(""), "application/json") && !accepts_stream(headers_of(""))
+    assert accepts(headers_of("accept: Application/JSON;q=0.5\r\n"), "application/json")
+    assert !accepts(headers_of("accept: text/html\r\n"), "application/json")
+    assert is_json(headers_of("content-type: application/json; charset=utf-8\r\n"))
+    for form in ["", "content-type: text/plain\r\n", "content-type: application/x-www-form-urlencoded\r\n"] { assert !is_json(headers_of(form)) }
+}
+
+priv fn verdict(headers: str, body: str) -> str {
+    let checked = try check_text(headers, body)
+    match checked {
+        .Ok(era) => if era is .Modern { "modern" } else { "handshake" }
+        .Err(f) => "${f.status} ${f.code}"
+    }
+}
+
+priv fn check_text(headers: str, body: str) -> Era fails { Fault } { check_message(headers_of(headers), read_message(body)?)? }
+
+test "headers must agree with the message" {
+    let list = modern_body("tools/list", "")
+    let call = modern_body("tools/call", "\"name\":\"get_usage\",")
+    let read = modern_body("resources/read", "\"uri\":\"vamp://connections\",")
+    let v = "mcp-protocol-version: 2026-07-28\r\n"
+    assert verdict("${v}mcp-method: tools/list\r\n", list) == "modern"
+    assert verdict("${v}mcp-method: tools/call\r\nmcp-name: get_usage\r\n", call) == "modern"
+    assert verdict("${v}mcp-method: tools/call\r\nmcp-name: =?base64?Z2V0X3VzYWdl?=\r\n", call) == "modern"
+    assert verdict("${v}mcp-method: resources/read\r\nmcp-name: vamp://connections\r\n", read) == "modern"
+    for bad in [
+        "", v.clone(), "mcp-method: tools/list\r\n", "mcp-protocol-version: 2025-11-25\r\nmcp-method: tools/list\r\n", "${v}mcp-method: tools/call\r\n", "${v}mcp-method: Tools/List\r\n"
+        "${v}${v}mcp-method: tools/list\r\n", "${v}mcp-method: tools/list\r\nmcp-method: tools/list\r\n"
+    ] { assert verdict(bad, list) == "400 -32020" }
+    for bad in ["", "mcp-name: get_limits_status\r\n", "mcp-name: =?base64?!?=\r\n", "mcp-name: get_usage\r\nmcp-name: get_usage\r\n"] { assert verdict("${v}mcp-method: tools/call\r\n$bad", call) == "400 -32020" }
+    // 本文に名前がなければ、ヘッダが何でも一致しない。
+    assert verdict("${v}mcp-method: tools/call\r\nmcp-name: x\r\n", modern_body("tools/call", "")) == "400 -32020"
+}
+
+test "the era follows the protocol version" {
+    let old = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}"
+    assert verdict("", old) == "handshake"
+    assert verdict("mcp-protocol-version: 2025-06-18\r\n", old) == "handshake"
+    assert verdict("", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}") == "handshake"
+    assert verdict("mcp-protocol-version: 1999-01-01\r\n", old) == "400 -32022"
+    assert verdict("mcp-protocol-version: 2026-07-28\r\nmcp-method: tools/list\r\n", old) == "400 -32602"
+    assert verdict("mcp-protocol-version: 2099-01-01\r\nmcp-method: tools/list\r\n", modern_body("tools/list", "").replace("2026-07-28", "2099-01-01")) == "400 -32022"
+    // ハンドシェイクが必要な版は、リクエストごとの形式では使えない。
+    assert verdict("mcp-protocol-version: 2025-11-25\r\nmcp-method: tools/list\r\n", modern_body("tools/list", "").replace("2026-07-28", "2025-11-25")) == "400 -32022"
+}
+
+test "malformed and ambiguous messages are refused" {
+    assert verdict("", "") == "400 -32700"
+    assert verdict("", "{") == "400 -32700"
+    for bad in ["[]", "1", "{}", "{\"id\":{},\"method\":\"x\"}", "{\"id\":1.5,\"method\":\"x\"}", "{\"id\":1,\"method\":2}", "{\"method\":\"a\",\"method\":\"b\"}", "{\"method\":\"a\",\"params\":{\"name\":\"x\",\"name\":\"y\"}}"] {
+        assert verdict("", bad) == "400 -32600"
+    }
+}
+
+test "sessions expire and the oldest gives way" {
+    provide { std.sys.Host } {
+        let t = SessionTable.new()?
+        defer t.close()
+        let first = t.start(.V2025_11_25, 0)?
+        let second = t.start(.V2025_06_18, 1)?
+        assert first != second && first.len() == 43
+        assert t.touch(first, SESSION_TTL_MS - 1) == .Some(.V2025_11_25)
+        assert t.touch(second, SESSION_TTL_MS + 1).is_none()
+        assert t.touch("unknown", 0).is_none()
+        for i in 0..MAX_SESSIONS { let _ = t.start(.V2025_11_25, SESSION_TTL_MS + i)? }
+        assert t.entries.with { mut all => all.len() } == MAX_SESSIONS
+        assert t.touch(first, SESSION_TTL_MS).is_none()
+        let last = t.start(.V2025_11_25, SESSION_TTL_MS)?
+        assert t.end(last, SESSION_TTL_MS) && !t.end(last, SESSION_TTL_MS)
+    }
+}
+
+// ---- 任意の入力 ----
+
+priv fn draw_text(mut t: std.Tape, parts: [str], longest: u64) -> str {
+    let out = ""
+    for _ in 0..t.pick(longest) { out.push(parts[t.pick(parts.len())]) }
+    out
+}
+
+/// 受け付けた送信元は、必ずループバックの表記から始まり、残りはポートだけになる。
+priv fn authority_is_strict(mut t: std.Tape) -> bool {
+    let text = draw_text(mut t, ["http://", "https://", "127.0.0.1", "localhost", "LocalHost", "[::1]", ":", "80", "0", "65536", "99999999999", ".", "@", "/", "evil.test", " ", "\n", "あ"], 8)
+    if is_local_origin(text) {
+        let rest = text[7..].clone().ascii_lower_str()
+        let host = ""
+        for h in ["127.0.0.1", "localhost", "[::1]"] { if rest.starts_with(h) { host = h.clone() } }
+        if host.is_empty() { return false }
+        for c in rest[host.len()..].clone().into_bytes().view_of() { if c != ':' && (c < '0' || c > '9') { return false } }
+    }
+    let bytes: [u8] = text
+    let _ = is_local_authority(bytes)
+    true
+}
+
+test "origins and hosts never trap" { verify.property(seed: 51, trials: 200) { mut t => authority_is_strict(mut t) } }
+
+test "origins and hosts never trap (fuzz)" (seed: u64, mut t: std.Tape) { assert authority_is_strict(mut t) }
+
+/// 値を符号化して戻すと元に戻り、任意の文字列でも止まらない。
+priv fn sentinel_round_trips(mut t: std.Tape) -> bool {
+    let value = draw_text(mut t, ["a", "あ", " ", "\t", "\r\n", "?=", "=?base64?", "/", "+", "=", "\u{0}", "😀"], 12)
+    let encoded = "=?base64?${std.enc.base64_str(value, .Standard)}?="
+    if decode_header_value(encoded) != .Some(value.clone()) { return false }
+    let raw = "${["", "=?base64?", "=?BASE64?", "=?"][t.pick(4)]}${draw_text(mut t, ["A", "Zg", "==", "=", "/", "_", "?", "?=", " ", "あ"], 10)}${["", "?=", "="][t.pick(3)]}"
+    let _ = decode_header_value(raw)
+    true
+}
+
+test "header sentinels round trip" { verify.property(seed: 52, trials: 200) { mut t => sentinel_round_trips(mut t) } }
+
+test "header sentinels round trip (fuzz)" (seed: u64, mut t: std.Tape) { assert sentinel_round_trips(mut t) }
+
+/// 検査を通った `2026-07-28` のリクエストでは、ヘッダと本文のメソッドが必ず一致する。
+priv fn header_checks_are_total(mut t: std.Tape) -> bool {
+    let lines = draw_text(mut t, [
+        "mcp-protocol-version: 2026-07-28\r\n", "mcp-protocol-version: 2025-11-25\r\n", "mcp-protocol-version:\r\n", "mcp-method: tools/call\r\n", "Mcp-Method: tools/list\r\n", "mcp-name: a\r\n", "mcp-name: =?base64?YQ==?=\r\n"
+        "mcp-name: =?base64?\r\n", "mcp-session-id: x\r\n", "origin: http://localhost\r\n", "host: [::1]:1\r\n", "accept: a/b;q=1,,*/*\r\n", "accept: /\r\n", "accept: ;\r\n", ":", "\n", "\r", "mcp-method", "あ: い\r\n", "content-type: application/json;\r\n"
+    ], 10)
+    let h = headers_of(lines)
+    let _ = is_local_source(h)
+    let _ = accepts(h, "application/json")
+    let _ = accepts_stream(h)
+    let _ = is_json(h)
+    let body = draw_text(mut t, ["{", "}", "\"jsonrpc\":\"2.0\",", "\"id\":1,", "\"id\":\"\\ud800\",", "\"method\":\"tools/call\"", "\"method\":\"tools/list\"", ",", "\"params\":{", "\"name\":\"a\"", "\"uri\":1", "\"_meta\":{", "\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"", "\"progressToken\":1", "[", "]", "null", "あ"], 14)
+    let whole = [body, "{\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"a\",\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"}}}"][t.pick(2)].clone()
+    let read = try read_message(whole)
+    if read is .Ok(m) {
+        let checked = try check_message(h, m)
+        if checked is .Ok(.Modern) && m.id.is_some() && h.method != .One(m.method.clone()) { return false }
+    }
+    let _ = status_of_reply(.Modern, whole)
+    true
+}
+
+test "header checks never trap" { verify.property(seed: 53, trials: 200) { mut t => header_checks_are_total(mut t) } }
+
+test "header checks never trap (fuzz)" (seed: u64, mut t: std.Tape) { assert header_checks_are_total(mut t) }

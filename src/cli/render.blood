@@ -1,0 +1,99 @@
+/// 結果を人が読む行にする。
+namespace vamp.cli
+
+/// 小数点以下 4 桁の USD。
+priv fn money(amount: f64) -> str {
+    if !amount.is_finite() || amount < 0.0 || amount > 1_000_000_000_000.0 { return "$$?" }
+    let units = (amount * 10_000.0 + 0.5).to_u64()
+    let cents = "${units % 10_000}"
+    "$$${units / 10_000}.${"0000"[cents.len()..]}$cents"
+}
+
+/// 0〜1 の割合。
+priv fn percent(share: f64) -> str {
+    if !share.is_finite() || share < 0.0 || share > 1_000_000.0 { return "?" }
+    "${(share * 100.0 + 0.5).to_u64()}%"
+}
+
+/// 今から `at_ms` までの長さ。
+priv fn time_left(at_ms: u64, now_ms: u64) -> str {
+    if at_ms <= now_ms { return "now" }
+    let sec = (at_ms - now_ms) / 1_000
+    if sec < 60 { "in ${sec}s" } else if sec < 3_600 { "in ${sec / 60}m" } else if sec < 86_400 { "in ${sec / 3_600}h ${sec % 3_600 / 60}m" } else { "in ${sec / 86_400}d ${sec % 86_400 / 3_600}h" }
+}
+
+priv fn status_lines(c: vamp.mcp.ConnectionOut, l: vamp.mcp.LimitStatusOut, now_ms: u64) -> Vec<str> {
+    let state = if c.auth_error { "LOGIN REQUIRED" } else if c.pause_until_ms is .Some(at) { "${c.state}, resumes ${time_left(at, now_ms)}" } else { c.state.clone() }
+    let out = ["${c.priority}. ${c.id}  [$state]  ${c.billing}  ${c.protocol}  ${c.base_url}"]
+    if c.credential is .Some(k) { out.push("   credential  ${k.ref_id} (${k.kind}) ${k.preview}") }
+    out.push("   month       ${c.month.requests} requests, ${c.month.input_tokens} in, ${c.month.output_tokens} out, ${money(c.month.cost_usd)}, cache ${percent(c.month.cache_hit_rate)}")
+    if l.daily_remaining_usd is .Some(left) { out.push("   daily       ${money(l.daily_spent_usd)} spent, ${money(left)} left") }
+    if l.monthly_remaining_usd is .Some(left) { out.push("   monthly     ${money(l.monthly_spent_usd)} spent, ${money(left)} left") }
+    for (name, quota) in [("5-hour", l.short_quota), ("weekly", l.weekly_quota)] {
+        if quota is .Some(q) { out.push("   $name      ${percent(q.remaining)} left, resets ${time_left(q.resets_at_ms, now_ms)}") }
+    }
+    for k in l.cooldowns {
+        let until = if k.until_ms is .Some(at) { ", available ${time_left(at, now_ms)}" } else { "" }
+        out.push("   cooldown    ${if k.model.is_empty() { "all models" } else { k.model.clone() }}: ${k.status}$until")
+    }
+    out
+}
+
+priv fn usage_table(r: vamp.mcp.UsageReport) -> Vec<str> {
+    let rows: Vec<Vec<str>> = [["", "requests", "errors", "429", "fallback", "input", "output", "cache", "cost"]]
+    for g in r.groups { rows.push(usage_row(if g.key.is_empty() { "(none)" } else { g.key.clone() }, g.usage)) }
+    rows.push(usage_row("total", r.total))
+    let widths: Vec<u64> = [0 for _ in rows[0]]
+    for row in rows { for i in 0..row.len() { widths[i] = std.num.max(widths[i], row[i].len()) } }
+    let out: Vec<str> = []
+    for row in rows {
+        let line = row[0].clone()
+        for _ in row[0].len()..widths[0] { line.push(" ") }
+        for i in 1..row.len() {
+            for _ in row[i].len()..widths[i] + 2 { line.push(" ") }
+            line.push(row[i])
+        }
+        out.push(line)
+    }
+    if r.total.unpriced_requests > 0 { out.push("The cost of ${r.total.unpriced_requests} requests is unknown and not included.") }
+    out
+}
+
+priv fn usage_row(name: str, u: vamp.mcp.UsageOut) -> Vec<str> {
+    [name.clone(), "${u.requests}", "${u.errors}", "${u.rate_limited}", "${u.fallbacks}", "${u.input_tokens}", "${u.output_tokens}", percent(u.cache_hit_rate), money(u.cost_usd)]
+}
+
+priv fn route_lines(r: vamp.mcp.RouteOut, now_ms: u64) -> Vec<str> {
+    let out = ["${r.model}${if r.paid_allowed { "" } else { "  (no paid fallback)" }}"]
+    for i in 0..r.routes.len() {
+        let s = r.routes[i].clone()
+        out.push("  ${i + 1}. ${s.connection_id} -> ${s.upstream_model}  ${s.billing}, ${s.protocol}, ${s.reason}")
+    }
+    if r.routes.is_empty() { out.push("  no account can serve this model") }
+    for line in excluded_lines(r.excluded, now_ms) { out.push(line.clone()) }
+    out
+}
+
+priv fn excluded_lines(all: Vec<vamp.mcp.ExcludedOut>, now_ms: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in all {
+        let line = "  -  ${e.connection_id}: ${e.reason}"
+        if e.mapping_line is .Some(n) { line.push(" (mapping line $n)") }
+        if e.until_ms is .Some(at) { line.push(", available ${time_left(at, now_ms)}") }
+        out.push(line)
+    }
+    out
+}
+
+priv fn check_lines(r: vamp.mcp.CheckOut, now_ms: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in r.attempts {
+        if t.error is .Some(kind) { out.push("FAILED  ${t.connection_id} (${t.upstream_model}): $kind${if t.status is .Some(s) { ", HTTP $s" } else { "" }}, ${t.latency_ms} ms") }
+    }
+    if r.ok { out.push("OK      ${r.connection_id ?? ""} answered ${r.model} as ${r.response_model ?? "an unnamed model"} in ${r.latency_ms ?? 0} ms") }
+    if r.attempts.is_empty() {
+        out.push("No account can serve ${r.model} now.")
+        for line in excluded_lines(r.excluded, now_ms) { out.push(line.clone()) }
+    }
+    out
+}

@@ -107,6 +107,8 @@ pub struct SnapshotData {
     pub runtime: Vec<StoredRuntime>
     /// 期限付きの一時停止が最初に解ける時刻。
     pub resumes_at_ms: Option<u64>
+    /// 読んだ時点の `config_revision`。
+    pub revision: u64
 }
 
 @derive(sql.Row)
@@ -478,7 +480,9 @@ priv fn check_duration(field: str, ms: u64) fails { RepoError } {
 }
 
 /// 組み込みカタログにないモデルの単価を加えるか、既存の単価を上書きする。
-pub fn set_model_pricing(provider: str, model: str, pricing: vamp.core.ModelPricing, by: Stamp) needs { sql.Db } fails { sql.Error, RepoError } {
+///
+/// 接続ごとの単価は接続の設定で足りるので、CLI と MCP からはまだ呼ばない。
+priv fn set_model_pricing(provider: str, model: str, pricing: vamp.core.ModelPricing, by: Stamp) needs { sql.Db } fails { sql.Error, RepoError } {
     if !is_provider(provider) { fail .InvalidProvider }
     if !vamp.core.is_model_id(model) { fail .InvalidId }
     let json = std.json.encode(pricing)
@@ -491,7 +495,7 @@ pub fn set_model_pricing(provider: str, model: str, pricing: vamp.core.ModelPric
 }
 
 /// 上書きをやめ、組み込みカタログの単価に戻す。
-pub fn delete_model_pricing(provider: str, model: str, by: Stamp) needs { sql.Db } fails { sql.Error, RepoError } {
+priv fn delete_model_pricing(provider: str, model: str, by: Stamp) needs { sql.Db } fails { sql.Error, RepoError } {
     sql.tx_write { mut tx =>
         if tx.exec(sql"DELETE FROM model_catalog WHERE provider = $provider AND model = $model")? == 0 { fail RepoError.NotFound }
         write_audit(tx, by, .CatalogChanged, "$provider/$model", .Empty)?
@@ -532,14 +536,6 @@ priv fn save_runtime(tx: sql.Tx, states: [StoredRuntime], now_ms: u64) needs { s
                 weekly_quota_used_permille = excluded.weekly_quota_used_permille, weekly_quota_resets_at_ms = excluded.weekly_quota_resets_at_ms,
                 auth_error = excluded.auth_error, updated_at_ms = excluded.updated_at_ms")?
     }
-}
-
-pub fn save_runtime_states(states: [StoredRuntime], now_ms: u64) needs { sql.Db } fails { sql.Error } {
-    sql.tx_write { mut tx => save_runtime(tx, states, now_ms)? }?
-}
-
-pub fn load_runtime_states() -> Vec<StoredRuntime> needs { sql.Db } fails { sql.Error } {
-    runtime_of(select_runtime().query_as<RuntimeRow>()?)
 }
 
 priv fn select_runtime() -> sql.Query {
@@ -584,7 +580,9 @@ pub fn load_snapshot_data(now_ms: u64) -> SnapshotData needs { sql.Db } fails { 
     let catalog_rows: Vec<CatalogRow> = []
     let runtime_rows: Vec<RuntimeRow> = []
     let settings_row: Option<SettingsRow> = .None
+    let revision: u64 = 0
     sql.tx { mut tx =>
+        revision = tx.scalar<u64>(select_revision())?
         connection_rows = tx.query_as<ConnectionRow>(select_connections(sql""))?
         limit_rows = tx.query_as<LimitsRow>(sql"SELECT connection_id, daily_micros, monthly_micros, rpm, itpm, otpm FROM account_limits")?
         catalog_rows = tx.query_as<CatalogRow>(sql"SELECT provider, model, pricing_json FROM model_catalog ORDER BY provider, model")?
@@ -647,5 +645,6 @@ pub fn load_snapshot_data(now_ms: u64) -> SnapshotData needs { sql.Db } fails { 
         settings: decode_settings(settings_row)?
         runtime: runtime_of(runtime_rows)
         resumes_at_ms
+        revision
     }
 }

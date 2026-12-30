@@ -1,0 +1,516 @@
+/// ツールの引数と結果。ここから JSON Schema を作るので、説明は MCP クライアントが読む英語で書く。
+///
+/// 引数に知らない項目があれば断る。秘密値を受け取る項目と、認証ヘッダを変える項目は用意しない。
+namespace vamp.mcp
+
+// ---- 選択肢 ----
+
+@derive(Copy, Eq, std.Json, std.JsonSchema)
+@std.Json(rename_all: "kebab-case")
+pub enum ProtocolArg { OpenaiChat, OpenaiResponses, AnthropicMessages, GoogleGenai }
+
+@derive(Copy, Eq, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+pub enum AuthArg { ApiKey, Oauth }
+
+@derive(Copy, Eq, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+pub enum BillingArg { Subscription, Credits, Free, Paid }
+
+@derive(Copy, Eq, std.Json, std.JsonSchema)
+@std.Json(rename_all: "kebab-case")
+pub enum ModeArg { Order, Smart, LeastUsed }
+
+@derive(Copy, Eq, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+pub enum StateAction { Activate, Deactivate, Pause, Resume }
+
+@derive(Copy, Eq, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+pub enum VendorArg { Codex, Claude, Gemini }
+
+@derive(Copy, Eq, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+pub enum LoginMethod { Browser, Device }
+
+@derive(Copy, Eq, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+pub enum UsagePeriod {
+    Today
+    Yesterday
+    @std.Json(rename: "last_7_days")
+    Last7Days
+    @std.Json(rename: "last_30_days")
+    Last30Days
+    ThisMonth
+    All
+}
+
+@derive(Copy, Eq, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+pub enum GroupBy { Total, Day, Connection, Model }
+
+// ---- 引数 ----
+
+@derive(std.Json, std.JsonSchema, Copy)
+@std.Json(deny_unknown_fields: true)
+pub struct NoArgs {}
+
+/// Prices in USD per one million tokens.
+@derive(std.Json, std.JsonSchema, Copy)
+@std.Json(deny_unknown_fields: true)
+pub struct PricingArg {
+    pub input: f64
+    pub output: f64
+    pub cache_read: f64 = 0.0
+    pub cache_write: f64 = 0.0
+}
+
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields: true)
+pub struct AddConnectionArgs {
+    /// Unique connection ID (letters, digits, `-`, `_`, `.`).
+    pub id: str
+    /// Provider name used before the `/` in model IDs, such as `openai`, `anthropic`, `google` or `openrouter`.
+    pub provider: str
+    pub protocol: ProtocolArg
+    pub auth: AuthArg = .ApiKey
+    pub billing: BillingArg
+    /// Upstream base URL. Its origin must equal the origin stored with the credential.
+    pub base_url: str
+    /// ID of a credential registered beforehand with `vamp login`. Omit only for a server on this machine (loopback address).
+    pub credential_ref: Option<str> = .None
+    /// Model mapping, one rule per line: `openai/*`, `-openai/o1`, `openai/gpt-5.5 -> gpt-5.5-turbo`. The last matching line wins.
+    pub mapping: str
+    /// Position in the priority order. 0 is the highest. Appended to the end when omitted.
+    pub priority: Option<u32> = .None
+    /// Send the full `provider/model` ID upstream (needed by OpenRouter-style gateways).
+    pub keep_provider_prefix: bool = false
+    /// Allow plain HTTP and private addresses. Applies only to the origin registered with the credential.
+    pub allow_private_host: bool = false
+    /// When this connection is the primary route, allow falling back to paid connections.
+    pub allow_paid_fallback: bool = false
+    /// Highest cost of another paid connection relative to this one. Defaults to 1.0.
+    pub max_cost_multiplier: Option<f64> = .None
+    pub pricing: Option<PricingArg> = .None
+}
+
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields: true)
+pub struct UpdateConnectionArgs {
+    pub id: str
+    /// Replaces the whole mapping text.
+    pub mapping: Option<str> = .None
+    pub priority: Option<u32> = .None
+    pub billing: Option<BillingArg> = .None
+    /// The new origin must still match the credential.
+    pub base_url: Option<str> = .None
+    pub credential_ref: Option<str> = .None
+    pub keep_provider_prefix: Option<bool> = .None
+    pub allow_paid_fallback: Option<bool> = .None
+    pub max_cost_multiplier: Option<f64> = .None
+    /// `null` returns to the built-in catalog prices.
+    pub pricing: std.FieldPatch<PricingArg> = .Unchanged
+}
+
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields: true)
+pub struct RemoveConnectionArgs { pub id: str }
+
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields: true)
+pub struct ImportArgs {
+    /// Vendors to import. Every detected file is imported when empty.
+    pub vendors: Vec<VendorArg> = []
+    /// Also create a connection for each imported account that has none.
+    pub create_connections: bool = true
+}
+
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields: true)
+pub struct StartLoginArgs {
+    pub vendor: VendorArg
+    /// `browser` uses OAuth with PKCE. `device` shows a code to enter on another device (Codex only).
+    pub method: LoginMethod = .Browser
+    /// Credential ID to create or replace.
+    pub credential_ref: str
+}
+
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields: true)
+pub struct CompleteLoginArgs {
+    pub session_id: str
+    /// Browser login: the full URL the browser was redirected to. Omit for device login.
+    pub callback_url: Option<str> = .None
+    /// Also create a connection when none uses this credential.
+    pub create_connection: bool = true
+}
+
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields: true)
+pub struct SetPriorityArgs {
+    pub id: str
+    /// 0 is the highest. Other connections shift automatically.
+    pub priority: u32
+}
+
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields: true)
+pub struct SetStateArgs {
+    pub id: str
+    pub action: StateAction
+    /// With `pause`: resume automatically after this many seconds. Paused until `resume` when omitted.
+    pub pause_seconds: Option<u64> = .None
+}
+
+@derive(std.Json, std.JsonSchema, Copy)
+@std.Json(deny_unknown_fields: true)
+pub struct SetPolicyArgs {
+    pub mode: Option<ModeArg> = .None
+    /// Failures within the window that stop a connection (1-8).
+    pub allowed_fails: Option<u8> = .None
+    pub cooldown_sec: Option<u64> = .None
+    /// Keep a conversation on the connection that served it.
+    pub sticky_enabled: Option<bool> = .None
+    pub sticky_ttl_sec: Option<u64> = .None
+}
+
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields: true)
+pub struct GraphArgs {
+    /// Show only this `provider/model`.
+    pub model: Option<str> = .None
+}
+
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields: true)
+pub struct ExplainArgs {
+    /// Model name as a client would send it.
+    pub model: str
+    /// Client protocol. Shows whether each route needs translation.
+    pub protocol: Option<ProtocolArg> = .None
+    /// Conversation ID, to include its sticky connection.
+    pub thread_id: Option<str> = .None
+    pub input_tokens: Option<u64> = .None
+    pub max_output_tokens: Option<u64> = .None
+}
+
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields: true)
+pub struct CheckArgs {
+    /// Test only this connection.
+    pub connection_id: Option<str> = .None
+    /// `provider/model` to request. With no `connection_id`, the normal routing and fallback order is used.
+    pub model: Option<str> = .None
+}
+
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields: true)
+pub struct UsageArgs {
+    /// UTC calendar period. Ignored when `from_ms` is given.
+    pub period: UsagePeriod = .ThisMonth
+    /// Start (inclusive), Unix milliseconds.
+    pub from_ms: Option<u64> = .None
+    /// End (exclusive), Unix milliseconds. Defaults to now.
+    pub to_ms: Option<u64> = .None
+    pub group_by: GroupBy = .Total
+    pub connection_id: Option<str> = .None
+    pub model: Option<str> = .None
+}
+
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields: true)
+pub struct LimitsStatusArgs { pub connection_id: Option<str> = .None }
+
+/// Omitted fields keep their value; `null` removes the limit.
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields: true)
+pub struct SetLimitsArgs {
+    pub connection_id: str
+    /// Requests per minute.
+    pub rpm: std.FieldPatch<u32> = .Unchanged
+    /// Input tokens per minute.
+    pub itpm: std.FieldPatch<u32> = .Unchanged
+    /// Output tokens per minute.
+    pub otpm: std.FieldPatch<u32> = .Unchanged
+    pub daily_budget_usd: std.FieldPatch<f64> = .Unchanged
+    pub monthly_budget_usd: std.FieldPatch<f64> = .Unchanged
+    pub allow_paid_fallback: Option<bool> = .None
+    pub max_cost_multiplier: Option<f64> = .None
+}
+
+@derive(std.Json, std.JsonSchema, Copy)
+@std.Json(deny_unknown_fields: true)
+pub struct RecentArgs {
+    /// 1-500. Newest first.
+    pub limit: u32 = 50
+}
+
+// ---- 結果 ----
+
+@derive(std.Json, std.JsonSchema)
+pub struct CredentialOut {
+    pub ref_id: str
+    pub kind: str
+    /// Masked. The secret itself is never returned.
+    pub preview: str
+    pub updated_at_ms: u64
+}
+
+@derive(std.Json, std.JsonSchema, Copy)
+pub struct LimitsOut {
+    pub rpm: Option<u32>
+    pub itpm: Option<u32>
+    pub otpm: Option<u32>
+    pub daily_budget_usd: Option<f64>
+    pub monthly_budget_usd: Option<f64>
+}
+
+@derive(std.Json, std.JsonSchema)
+pub struct CooldownOut {
+    pub model: str
+    /// `cooling`, `auth_error` or `half_open` (the next request is a trial).
+    pub status: str
+    pub until_ms: Option<u64>
+}
+
+@derive(std.Json, std.JsonSchema)
+pub struct UsageOut {
+    pub requests: u64
+    pub errors: u64
+    /// Requests that ended with a rate limit or an exhausted quota.
+    pub rate_limited: u64
+    pub fallbacks: u64
+    pub input_tokens: u64
+    pub output_tokens: u64
+    pub cache_read_tokens: u64
+    pub cache_write_tokens: u64
+    pub cost_usd: f64
+    /// Requests whose cost is unknown and not included in `cost_usd`.
+    pub unpriced_requests: u64
+    /// Cache reads divided by all input tokens (0-1).
+    pub cache_hit_rate: f64
+}
+
+@derive(std.Json, std.JsonSchema)
+pub struct ConnectionOut {
+    pub id: str
+    pub provider: str
+    pub protocol: str
+    pub auth: str
+    pub billing: str
+    pub state: str
+    pub pause_until_ms: Option<u64>
+    pub priority: u32
+    pub base_url: str
+    pub mapping: str
+    pub allow_private_host: bool
+    pub keep_provider_prefix: bool
+    pub allow_paid_fallback: bool
+    pub max_cost_multiplier: f64
+    pub credential: Option<CredentialOut>
+    pub limits: LimitsOut
+    /// The upstream rejected the credential. Log in again.
+    pub auth_error: bool
+    pub cooldowns: Vec<CooldownOut>
+    /// Usage in the current UTC month.
+    pub month: UsageOut
+}
+
+@derive(std.Json, std.JsonSchema)
+pub struct ConnectionsOut { pub connections: Vec<ConnectionOut> }
+
+@derive(std.Json, std.JsonSchema)
+pub struct ChangeOut {
+    /// Version of the routing snapshot that now serves requests.
+    pub config_version: u64
+    /// Connection IDs in priority order.
+    pub order: Vec<str>
+    /// The changed connection, unless it was removed.
+    pub connection: Option<ConnectionOut>
+}
+
+@derive(std.Json, std.JsonSchema)
+pub struct ImportItem {
+    pub vendor: VendorArg
+    pub path: str
+    /// `imported`, `not_found` or `failed`.
+    pub status: str
+    pub reason: str = ""
+    pub credential_ref: Option<str> = .None
+    pub connection_id: Option<str> = .None
+    pub expires_at_ms: Option<u64> = .None
+    /// Whether the token can be refreshed automatically.
+    pub renewable: bool = false
+}
+
+@derive(std.Json, std.JsonSchema)
+pub struct ImportOut { pub config_version: u64, pub results: Vec<ImportItem> }
+
+@derive(std.Json, std.JsonSchema)
+pub struct StartLoginOut {
+    pub session_id: str
+    pub vendor: VendorArg
+    /// Open this in a browser. Treat it as confidential until the login finishes.
+    pub url: str
+    /// Code to enter at `url`. Empty for browser login.
+    pub user_code: str
+    pub expires_at_ms: u64
+    pub poll_interval_ms: u64
+    pub next_step: str
+}
+
+@derive(std.Json, std.JsonSchema)
+pub struct CompleteLoginOut {
+    /// `done`, or `pending` while the device code is not approved yet.
+    pub status: str
+    pub next_poll_ms: Option<u64> = .None
+    pub credential_ref: Option<str> = .None
+    pub connection_id: Option<str> = .None
+    pub expires_at_ms: Option<u64> = .None
+    pub renewable: bool = false
+    pub config_version: Option<u64> = .None
+}
+
+@derive(std.Json, std.JsonSchema)
+pub struct PolicyOut {
+    pub config_version: u64
+    pub mode: str
+    pub allowed_fails: u8
+    pub cooldown_sec: u64
+    pub sticky_enabled: bool
+    pub sticky_ttl_sec: u64
+}
+
+@derive(std.Json, std.JsonSchema)
+pub struct StepOut {
+    pub connection_id: str
+    pub upstream_model: str
+    pub protocol: str
+    pub billing: str
+    /// `sticky`, `primary` or `alternative`.
+    pub reason: str
+    /// Whether the request must be translated from the client protocol. Absent when no protocol was given.
+    pub translated: Option<bool>
+}
+
+@derive(std.Json, std.JsonSchema)
+pub struct ExcludedOut {
+    pub connection_id: str
+    pub reason: str
+    pub until_ms: Option<u64>
+    /// Line of the mapping rule that excluded the model.
+    pub mapping_line: Option<u64>
+}
+
+@derive(std.Json, std.JsonSchema)
+pub struct RouteOut {
+    /// Canonical `provider/model`.
+    pub model: str
+    /// Highest-priority configured connection. It decides whether paid fallback is allowed.
+    pub primary: Option<str>
+    pub paid_allowed: bool
+    /// Connections in the order they would be tried.
+    pub routes: Vec<StepOut>
+    pub excluded: Vec<ExcludedOut>
+}
+
+@derive(std.Json, std.JsonSchema)
+pub struct GraphOut {
+    pub mode: str
+    /// Routes when every connection is healthy.
+    pub models: Vec<RouteOut>
+}
+
+@derive(std.Json, std.JsonSchema)
+pub struct AttemptOut {
+    pub connection_id: str
+    pub upstream_model: str
+    pub response_model: str
+    pub status: Option<u16>
+    pub error: Option<str>
+    pub latency_ms: u64
+}
+
+@derive(std.Json, std.JsonSchema)
+pub struct CheckOut {
+    pub ok: bool
+    pub model: str
+    /// The connection that answered.
+    pub connection_id: Option<str>
+    /// Model name reported by the upstream.
+    pub response_model: Option<str>
+    pub latency_ms: Option<u64>
+    pub attempts: Vec<AttemptOut>
+    /// Why no request could be sent, when `attempts` is empty.
+    pub excluded: Vec<ExcludedOut>
+}
+
+@derive(std.Json, std.JsonSchema)
+pub struct UsageGroupOut {
+    /// Date (`YYYY-MM-DD`, UTC), connection ID or model.
+    pub key: str
+    pub usage: UsageOut
+}
+
+@derive(std.Json, std.JsonSchema)
+pub struct UsageReport {
+    pub from_ms: u64
+    pub to_ms: u64
+    pub total: UsageOut
+    pub groups: Vec<UsageGroupOut>
+}
+
+@derive(std.Json, std.JsonSchema)
+pub struct SummaryOut { pub today: UsageOut, pub month: UsageOut, pub month_by_connection: Vec<UsageGroupOut> }
+
+@derive(std.Json, std.JsonSchema, Copy)
+pub struct QuotaOut {
+    /// Used share of the window (0-1).
+    pub used: f64
+    pub remaining: f64
+    pub resets_at_ms: u64
+}
+
+@derive(std.Json, std.JsonSchema)
+pub struct LimitStatusOut {
+    pub connection_id: str
+    pub limits: LimitsOut
+    pub daily_spent_usd: f64
+    pub daily_remaining_usd: Option<f64>
+    pub monthly_spent_usd: f64
+    pub monthly_remaining_usd: Option<f64>
+    /// Highest share used of any configured limit, including requests in flight (0-1, may exceed 1).
+    pub used: f64
+    /// Subscription 5-hour window, from upstream headers.
+    pub short_quota: Option<QuotaOut>
+    /// Subscription weekly window, from upstream headers.
+    pub weekly_quota: Option<QuotaOut>
+    pub auth_error: bool
+    pub cooldowns: Vec<CooldownOut>
+}
+
+@derive(std.Json, std.JsonSchema)
+pub struct LimitsReport { pub connections: Vec<LimitStatusOut> }
+
+@derive(std.Json, std.JsonSchema)
+pub struct RequestOut {
+    pub ts_ms: u64
+    pub connection_id: str
+    pub model: str
+    pub upstream_model: str
+    pub client_protocol: str
+    pub status: u16
+    pub fallback_count: u8
+    pub ttft_ms: Option<u64>
+    pub latency_ms: u64
+    pub input_tokens: u64
+    pub output_tokens: u64
+    pub cache_read_tokens: u64
+    pub cache_write_tokens: u64
+    pub cost_usd: Option<f64>
+    pub error: Option<str>
+}
+
+@derive(std.Json, std.JsonSchema)
+pub struct RequestsOut { pub requests: Vec<RequestOut> }

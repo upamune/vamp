@@ -1,0 +1,144 @@
+/// 各コマンドの入り口。結果を読みやすい文か JSON で書く。
+namespace vamp.cli
+
+/// 解析を終えたコマンドを実行し、終了コードを返す。失敗の説明は標準エラー出力に書く。
+pub fn execute(command: Command) -> u8
+    needs {
+        std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Unix, std.sys.Process
+        std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.tasks.Tasks
+    } {
+    try {
+        match command {
+            .Init { args } => {
+                init(args)?
+                0
+            }
+            .Serve { args } => {
+                serve_until_signal(args)?
+                0
+            }
+            .Login { args } => {
+                login(args.command)?
+                0
+            }
+            .Import { args } => import(args)?
+            .Status { args } => {
+                status(args)?
+                0
+            }
+            .Usage { args } => {
+                usage(args)?
+                0
+            }
+            .Graph { args } => {
+                graph(args)?
+                0
+            }
+            .Check { args } => check(args)?
+        }
+    } catch {
+        Problem { message } => {
+            std.sys.Stdio.eprintln("vamp: $message")
+            1
+        }
+    }
+}
+
+/// 自分たちが作った JSON なので、読めないのは動いているゲートウェイの版が違うときだけ。
+priv fn read_result<T: std.Json>(text: str) -> T fails { Problem } {
+    std.json.decode<T>(text) catch { _ => fail problem("The gateway sent an unexpected result. Is it another version of vamp?") }
+}
+
+priv fn home_of(given: Option<str>) -> str needs { std.sys.Env } { given.clone() ?? std.sys.Env.var("HOME") ?? "" }
+
+/// どれかの取り込みに失敗したら 1 を返す。
+priv fn import(a: ImportArgs) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Unix, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { Problem } {
+    let vendors: Vec<vamp.mcp.VendorArg> = []
+    for name in a.vendor {
+        vendors.push(match name {
+            "codex" => vamp.mcp.VendorArg.Codex
+            "claude" => vamp.mcp.VendorArg.Claude
+            "gemini" => vamp.mcp.VendorArg.Gemini
+            _ => fail problem("`--vendor` must be `codex`, `claude` or `gemini`.")
+        })
+    }
+    let replies = run_direct(paths_of(a.db, a.key_file)?, home_of(a.home), [tool_call("import_cli_subscriptions", vamp.mcp.ImportArgs { vendors, create_connections: !a.no_connection })])?
+    let out = read_result<vamp.mcp.ImportOut>(replies[0])?
+    let failed = false
+    for r in out.results {
+        match r.status {
+            "imported" => say("imported   ${r.path} as `${r.credential_ref ?? ""}`${if r.connection_id is .Some(id) { ", used by connection `$id`" } else { "" }}${if r.renewable { "" } else { " (cannot be refreshed automatically)" }}")
+            "failed" => {
+                failed = true
+                say("failed     ${r.path}: ${r.reason}")
+            }
+            _ => say("not found  ${r.path}")
+        }
+    }
+    if failed { 1 } else { 0 }
+}
+
+priv fn status(a: StatusArgs)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Unix, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { Problem } {
+    let calls: Vec<ToolCall> = [tool_call("list_connections", vamp.mcp.NoArgs {}), tool_call("get_limits_status", vamp.mcp.LimitsStatusArgs {})]
+    let replies = if a.live { run_live(a.port, calls)? } else { run_direct(paths_of(a.db, a.key_file)?, "", calls)? }
+    if a.json {
+        say("{\"accounts\":${replies[0]},\"limits\":${replies[1]}}")
+        return
+    }
+    let all = read_result<vamp.mcp.ConnectionsOut>(replies[0])?.connections
+    let limits = read_result<vamp.mcp.LimitsReport>(replies[1])?.connections
+    if all.is_empty() { say("No accounts. Register one with `vamp login` or `vamp import`.") }
+    let now = vamp.store.now_ms()
+    for c in all {
+        for l in limits { if l.connection_id == c.id { for line in status_lines(c, l, now) { say(line) } } }
+    }
+    if !a.live && !all.is_empty() { say("Cooldowns and requests in flight are known only to the running gateway. Use `--live` to see them.") }
+}
+
+/// 期間などの値は、ツールが断る。
+@derive(std.Json)
+priv struct UsageQuery { period: str, group_by: str, connection_id: Option<str>, model: Option<str> }
+
+priv fn usage(a: UsageArgs)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Unix, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { Problem } {
+    let query = UsageQuery { period: a.period.clone(), group_by: a.by.clone(), connection_id: a.connection.clone(), model: a.model.clone() }
+    let replies = run_direct(paths_of(a.db, a.key_file)?, "", [tool_call("get_usage", query)])?
+    if a.json {
+        say(replies[0])
+        return
+    }
+    let r = read_result<vamp.mcp.UsageReport>(replies[0])?
+    for line in usage_table(r) { say(line) }
+}
+
+priv fn graph(a: GraphArgs)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Unix, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { Problem } {
+    if a.explain && a.model.is_none() { fail problem("`--explain` needs `--model`.") }
+    let call = if a.explain { tool_call("explain_route", vamp.mcp.ExplainArgs { model: a.model.clone() ?? "" }) } else { tool_call("get_routing_graph", vamp.mcp.GraphArgs { model: a.model.clone() }) }
+    let replies = if a.live { run_live(a.port, [call])? } else { run_direct(paths_of(a.db, a.key_file)?, "", [call])? }
+    if a.json {
+        say(replies[0])
+        return
+    }
+    let now = vamp.store.now_ms()
+    if a.explain {
+        for line in route_lines(read_result<vamp.mcp.RouteOut>(replies[0])?, now) { say(line) }
+        return
+    }
+    let g = read_result<vamp.mcp.GraphOut>(replies[0])?
+    say("Selection mode: ${g.mode}")
+    if g.models.is_empty() { say("No model is named in a mapping or in the catalog of an account.") }
+    for r in g.models { for line in route_lines(r, now) { say(line) } }
+}
+
+/// どの接続も応答しなければ 1 を返す。
+priv fn check(a: CheckArgs) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Unix, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { Problem } {
+    let calls: Vec<ToolCall> = [tool_call("check_access", vamp.mcp.CheckArgs { connection_id: a.connection.clone(), model: a.model.clone() })]
+    let replies = if a.live { run_live(a.port, calls)? } else { run_direct(paths_of(a.db, a.key_file)?, "", calls)? }
+    let r = read_result<vamp.mcp.CheckOut>(replies[0])?
+    if a.json { say(replies[0]) } else { for line in check_lines(r, vamp.store.now_ms()) { say(line) } }
+    if r.ok { 0 } else { 1 }
+}

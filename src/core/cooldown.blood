@@ -74,6 +74,7 @@ pub struct CooldownState {
     priv streak: u8 = 0
     /// 停止の解除時刻。0 なら正常。
     priv until_ms: u64 = 0
+    /// 再ログインが必要か。停止時間が過ぎても、成功するまで `true` のまま。
     priv auth_error: bool = false
 }
 
@@ -85,9 +86,6 @@ pub fn CooldownState.availability(s: CooldownState, now_ms: u64) -> Availability
     if now_ms >= s.until_ms { return .HalfOpen }
     if s.auth_error { .AuthError(s.until_ms) } else { .Cooling(s.until_ms) }
 }
-
-/// 再ログインが必要か。停止時間が過ぎても、成功するまで `true` のまま。
-pub fn CooldownState.has_auth_error(s: CooldownState) -> bool { s.auth_error }
 
 /// 成功を記録する。Half-Open なら正常に戻す。
 ///

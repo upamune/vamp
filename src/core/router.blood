@@ -108,6 +108,8 @@ pub struct RouteSession {
     /// 最後に選んだ接続で OAuth のリフレッシュを済ませたか。
     priv refreshed: bool = false
     priv phase: RoutePhase = .Selecting
+    /// この接続だけを使う。管理者が接続を指定した疎通確認のため。
+    priv only: Option<u16> = .None
 }
 
 @derive(Copy, Eq, Show)
@@ -142,6 +144,8 @@ pub enum NextStep {
 @derive(Copy, Eq, Show)
 pub enum Exclusion {
     Disabled
+    /// 別の接続だけを使うよう指定されている。
+    NotSelected
     Paused
     NotMapped
     ExcludedByRule { line: u64 }
@@ -162,10 +166,6 @@ pub enum Exclusion {
 
 @derive(Copy, Eq, Show)
 pub enum ModelError { Invalid, Unknown, Ambiguous }
-
-pub fn RoutingTable.new(move connections: Vec<Connection>) -> RoutingTable fails { RoutingConfigError } {
-    RoutingTable.with_catalog(move connections, [])?
-}
 
 /// `catalog` は、ユーザーが追加・上書きしたモデルの単価。モデル名の正規化には使わない。
 pub fn RoutingTable.with_catalog(move connections: Vec<Connection>, move catalog: Vec<CatalogEntry>) -> RoutingTable fails { RoutingConfigError } {
@@ -251,7 +251,12 @@ pub fn RoutingTable.begin(t: RoutingTable, model: str) -> RouteSession {
     RouteSession { primary, flat_primary, policy }
 }
 
-pub fn RouteSession.paid_policy(s: RouteSession) -> PaidPolicy { s.policy }
+/// 管理者が指定した接続 `index` だけを使う。指定が従量課金の許可を兼ねるが、予算・レート・停止中の判定は省かない。
+pub fn RoutingTable.begin_only(t: RoutingTable, index: u16, model: str) -> RouteSession {
+    let paid = if t.connection(index) is .Some(c) { c.billing is .Paid } else { false }
+    let policy: PaidPolicy = if paid { .Allowed(.Some(PaidBaseline { connection: index, pricing: t.pricing(index, model), max_multiplier_permille: MULTIPLIER_ONE })) } else { .Denied }
+    RouteSession { primary: .Some(index), flat_primary: !paid, policy, only: .Some(index) }
+}
 
 pub fn RouteSession.primary(s: RouteSession) -> Option<u16> { s.primary }
 
@@ -336,6 +341,7 @@ priv enum Assessment { Eligible { load: Load }, Excluded { reason: Exclusion } }
 priv fn RoutingTable.assess(t: RoutingTable, runtime: [AccountRuntime], s: RouteSession, req: RouteRequest, index: u16, now_ms: u64) -> Assessment {
     let .Some(c) = t.connection(index) else { return .Excluded(.RuntimeMissing) }
     if c.state is .Disabled { return .Excluded(.Disabled) }
+    if s.only is .Some(k) && k != index { return .Excluded(.NotSelected) }
     let rule: u64 = match c.mapping.evaluate(req.model) {
         .Unmatched => return .Excluded(.NotMapped)
         .Excluded(r) => return .Excluded(.ExcludedByRule(c.mapping.rule_line(r)))
@@ -458,8 +464,12 @@ pub struct RouteExplanation {
 
 /// 送信せずに経路を調べる。どの接続も失敗すると仮定し、`next_dispatch` を繰り返して順序を求める。
 pub fn RoutingTable.explain_route(t: RoutingTable, runtime: [AccountRuntime], req: RouteRequest, now_ms: u64) -> RouteExplanation {
-    let s = t.begin(req.model)
-    let start = s
+    t.explain_session(runtime, t.begin(req.model), req, now_ms)
+}
+
+/// `start` は `begin` か `begin_only` で始めたばかりのもの。
+pub fn RoutingTable.explain_session(t: RoutingTable, runtime: [AccountRuntime], start: RouteSession, req: RouteRequest, now_ms: u64) -> RouteExplanation {
+    let s = start
     let routes: Vec<RouteStep> = []
     while (try t.next_dispatch(runtime, mut s, req, now_ms)) is .Ok(d) {
         let c = t.connections[d.connection.to_u64()]

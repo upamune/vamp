@@ -16,6 +16,8 @@ pub struct Snapshot {
     pub settings: RoutingSettings
     /// この時刻を過ぎたら、期限付きの一時停止を解くために読み直す。
     pub resumes_at_ms: Option<u64>
+    /// 読み込んだ DB の `config_revision`。
+    pub revision: u64
 }
 
 /// プロセスに 1 つ。タスク間で共有するため `linear` にはできないので、使い終えたら忘れずに `release` する。
@@ -81,16 +83,22 @@ pub fn Hub.reload(h: Hub, now_ms: u64) -> u64 needs { sql.Db } fails { sql.Error
     }
 }
 
-/// 期限付きの一時停止が解ける時刻を過ぎていれば読み直す。
+/// 期限付きの一時停止が解ける時刻を過ぎたか、別のプロセス（CLI）が設定を変えていれば読み直す。
+///
+/// CLI でログインし直した接続は、認証エラーの停止も解く。
 pub fn Hub.reload_if_due(h: Hub, now_ms: u64) -> bool needs { sql.Db } fails { sql.Error, RepoError } {
     let s = h.snapshot()
-    let due = s.with { snap => if snap.resumes_at_ms is .Some(at) { at <= now_ms } else { false } }
+    let (timed, revision) = s.with { snap => (if snap.resumes_at_ms is .Some(at) { at <= now_ms } else { false }, snap.revision) }
     std.sync.Shared.release(move s)
-    if due { let _ = h.reload(now_ms)? }
-    due
+    let changed = config_revision()? != revision
+    if !timed && !changed { return false }
+    let renewed: Vec<str> = if changed { renewed_by_cli(revision)? } else { [] }
+    let _ = h.reload(now_ms)?
+    for ref_id in renewed { h.reset_credential(ref_id) }
+    true
 }
 
 priv fn snapshot_of(move d: SnapshotData, version: u64) -> Snapshot {
-    let SnapshotData { table, meta, settings, resumes_at_ms, .. } = move d
-    Snapshot { version, table, meta, settings, resumes_at_ms }
+    let SnapshotData { table, meta, settings, resumes_at_ms, revision, .. } = move d
+    Snapshot { version, table, meta, settings, resumes_at_ms, revision }
 }

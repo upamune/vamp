@@ -1,0 +1,325 @@
+/// 設定と稼働状態を、ツールとリソースと CLI が見せる形にする。どの関数も状態を変えない。
+namespace vamp.mcp
+
+/// 操作を断る理由。利用者に見せるので、秘密値と入力の中身を入れない。
+@derive(Eq, Show)
+pub struct Refusal { pub message: str }
+
+priv fn refuse(message: str) -> Refusal { Refusal { message: message.clone() } }
+
+priv fn mapping_problem(kind: vamp.core.MappingErrorKind) -> str {
+    match kind {
+        .TooManyRules => "too many rules"
+        .EmptyPattern => "empty pattern"
+        .InvalidPattern => "invalid pattern"
+        .RemapOnWildcard => "a wildcard cannot be remapped"
+        .RemapOnExclusion => "an exclusion cannot be remapped"
+        .InvalidUpstream => "invalid upstream model"
+    }
+}
+
+// ---- 単位 ----
+
+pub fn usd(micros: u64) -> f64 { micros.to_f64() / 1_000_000.0 }
+
+priv fn usd_opt(micros: Option<u64>) -> Option<f64> { if micros is .Some(m) { .Some(usd(m)) } else { .None } }
+
+/// 金額の上限（USD）。
+priv const MAX_USD: f64 = 1_000_000_000.0
+
+priv fn micros_of(field: str, amount: f64) -> u64 fails { Refusal } {
+    if !amount.is_finite() || amount < 0.0 || amount > MAX_USD { fail refuse("`$field` is out of range.") }
+    (amount * 1_000_000.0 + 0.5).to_u64()
+}
+
+priv fn permille_of(multiplier: f64) -> u32 fails { Refusal } {
+    if !multiplier.is_finite() || multiplier < 0.0 || multiplier > 1_000.0 { fail refuse("`max_cost_multiplier` is out of range.") }
+    (multiplier * 1_000.0 + 0.5).to_u32()
+}
+
+priv fn ratio(permille: u64) -> f64 { permille.to_f64() / 1_000.0 }
+
+priv const DAY_MS: u64 = 86_400_000
+
+/// 今月（UTC）の始まり。
+pub fn month_start(now_ms: u64) -> u64 {
+    // 1970 年からの日数なので、`Date` で表せる範囲を超えることはない。
+    let days = std.num.min(now_ms / DAY_MS, 2_000_000)
+    let today = std.time.civil_from_days(days.to_i64())
+    let day: u8 = today.day
+    (days - (day.to_u64() - 1)) * DAY_MS
+}
+
+// ---- 接続 ----
+
+pub fn connections_view(hub: vamp.store.Hub, now_ms: u64) -> Vec<ConnectionOut> needs { sql.Db } fails { sql.Error, vamp.store.RepoError } {
+    let saved = vamp.store.list_connections()?
+    let credentials = vamp.store.list_credentials()?
+    let usage = vamp.store.usage_totals(.Connection, vamp.store.UsageFilter { from_ms: month_start(now_ms), to_ms: std.u64.MAX })?
+    let accounts = hub.accounts(now_ms)
+    let out: Vec<ConnectionOut> = []
+    for c in saved {
+        let month = vamp.store.UsageTotals { ..no_usage() }
+        for u in usage { if u.bucket == c.spec.id { month = u.clone() } }
+        let credential: Option<CredentialOut> = .None
+        for i in credentials {
+            if c.spec.credential_ref != .Some(i.ref_id.clone()) { continue }
+            credential = .Some(CredentialOut { ref_id: i.ref_id.clone(), kind: i.kind.clone(), preview: i.masked_preview.clone(), updated_at_ms: i.updated_at_ms })
+        }
+        let limits = vamp.core.AccountLimits {}
+        let auth_error = false
+        let cooldowns: Vec<CooldownOut> = []
+        for a in accounts {
+            if a.connection_id != c.spec.id { continue }
+            limits = a.limits
+            auth_error = a.auth_error
+            cooldowns = cooldowns_of(a.cooldowns)
+        }
+        // 期限の過ぎた一時停止は解けている。
+        let resumed = if c.pause_until_ms is .Some(at) { at <= now_ms } else { false }
+        out.push(ConnectionOut {
+            id: c.spec.id.clone()
+            provider: c.spec.provider.clone()
+            protocol: vamp.store.protocol_name(c.spec.protocol)
+            auth: vamp.store.auth_name(c.spec.auth)
+            billing: vamp.store.billing_name(c.spec.billing)
+            state: vamp.store.state_name(if resumed { .Active } else { c.state })
+            pause_until_ms: if resumed { .None } else { c.pause_until_ms }
+            priority: c.priority
+            base_url: c.spec.base_url.clone()
+            mapping: c.spec.mapping_text.clone()
+            allow_private_host: c.spec.allow_private_host
+            keep_provider_prefix: c.spec.keep_provider_prefix
+            allow_paid_fallback: c.spec.allow_paid_fallback
+            max_cost_multiplier: ratio(c.spec.max_cost_multiplier_permille.to_u64())
+            credential, limits: limits_view(limits), auth_error, cooldowns, month: usage_view(month)
+        })
+    }
+    out
+}
+
+priv fn connection_view(hub: vamp.store.Hub, id: str, now_ms: u64) -> ConnectionOut needs { sql.Db } fails { sql.Error, vamp.store.RepoError, Refusal } {
+    for c in connections_view(hub, now_ms)? { if c.id == id { return c.clone() } }
+    fail refuse("There is no connection with this ID.")
+}
+
+priv fn limits_view(l: vamp.core.AccountLimits) -> LimitsOut {
+    LimitsOut {
+        rpm: l.rate.requests, itpm: l.rate.input_tokens, otpm: l.rate.output_tokens
+        daily_budget_usd: usd_opt(l.budget.daily_micros), monthly_budget_usd: usd_opt(l.budget.monthly_micros)
+    }
+}
+
+priv fn cooldowns_of(all: [vamp.store.ModelCooldown]) -> Vec<CooldownOut> {
+    let out: Vec<CooldownOut> = []
+    for c in all {
+        let (status, until_ms): (str, Option<u64>) = match c.availability {
+            .Cooling(at) => ("cooling", .Some(at))
+            .AuthError(at) => ("auth_error", .Some(at))
+            .HalfOpen => ("half_open", .None)
+            .Available => continue
+        }
+        out.push(CooldownOut { model: c.model.clone(), status, until_ms })
+    }
+    out
+}
+
+// ---- 使用量 ----
+
+priv fn no_usage() -> vamp.store.UsageTotals {
+    vamp.store.UsageTotals {
+        bucket: "", requests: 0, errors: 0, rate_limited: 0, fallbacks: 0, input_tokens: 0, output_tokens: 0
+        cache_read_tokens: 0, cache_write_tokens: 0, cache_write_long_tokens: 0, cost_micros: 0, unpriced: 0
+    }
+}
+
+priv fn usage_view(u: vamp.store.UsageTotals) -> UsageOut {
+    let writes = u.cache_write_tokens.saturating_add(u.cache_write_long_tokens)
+    let input = u.input_tokens.saturating_add(u.cache_read_tokens).saturating_add(writes)
+    UsageOut {
+        requests: u.requests, errors: u.errors, rate_limited: u.rate_limited, fallbacks: u.fallbacks
+        input_tokens: u.input_tokens, output_tokens: u.output_tokens, cache_read_tokens: u.cache_read_tokens, cache_write_tokens: writes
+        cost_usd: usd(u.cost_micros), unpriced_requests: u.unpriced
+        cache_hit_rate: if input == 0 { 0.0 } else { u.cache_read_tokens.to_f64() / input.to_f64() }
+    }
+}
+
+/// 期間の始まりと終わり。
+pub fn period_range(a: UsageArgs, now_ms: u64) -> (u64, u64) fails { Refusal } {
+    let today = now_ms / DAY_MS * DAY_MS
+    let end = now_ms.saturating_add(1)
+    let (from, to) = if a.from_ms is .Some(at) { (at, end) } else {
+        match a.period {
+            .Today => (today, end)
+            .Yesterday => (today.saturating_sub(DAY_MS), today)
+            .Last7Days => (today.saturating_sub(6 * DAY_MS), end)
+            .Last30Days => (today.saturating_sub(29 * DAY_MS), end)
+            .ThisMonth => (month_start(now_ms), end)
+            .All => (0u64, end)
+        }
+    }
+    let last = a.to_ms ?? to
+    if last < from { fail refuse("The period ends before it starts.") }
+    (from, last)
+}
+
+pub fn usage_report(a: UsageArgs, now_ms: u64) -> UsageReport needs { sql.Db } fails { sql.Error, Refusal } {
+    let (from_ms, to_ms) = period_range(a, now_ms)?
+    let filter = vamp.store.UsageFilter { from_ms, to_ms, connection_id: a.connection_id.clone(), model: a.model.clone() }
+    let total = vamp.store.usage_totals(.Total, filter)?
+    let group: Option<vamp.store.UsageGroup> = match a.group_by {
+        .Total => .None
+        .Day => .Some(.Day)
+        .Connection => .Some(.Connection)
+        .Model => .Some(.Model)
+    }
+    let groups: Vec<UsageGroupOut> = if group is .Some(g) { groups_of(vamp.store.usage_totals(g, filter)?) } else { [] }
+    UsageReport { from_ms, to_ms, total: usage_view(if total.is_empty() { no_usage() } else { total[0].clone() }), groups }
+}
+
+priv fn groups_of(all: [vamp.store.UsageTotals]) -> Vec<UsageGroupOut> { [UsageGroupOut { key: u.bucket.clone(), usage: usage_view(u) } for u in all] }
+
+pub fn usage_summary(now_ms: u64) -> SummaryOut needs { sql.Db } fails { sql.Error, Refusal } {
+    let month = usage_report(UsageArgs { group_by: .Connection }, now_ms)?
+    SummaryOut { today: usage_report(UsageArgs { period: .Today }, now_ms)?.total.clone(), month: month.total.clone(), month_by_connection: month.groups.clone() }
+}
+
+pub fn recent_view(limit: u32) -> RequestsOut needs { sql.Db } fails { sql.Error, vamp.store.RepoError, Refusal } {
+    if limit == 0 || limit.to_u64() > vamp.store.MAX_LIST_LEN { fail refuse("`limit` must be between 1 and ${vamp.store.MAX_LIST_LEN}.") }
+    let events = vamp.store.recent_requests(limit.to_u64())?
+    let out: Vec<RequestOut> = []
+    for e in events {
+        out.push(RequestOut {
+            ts_ms: e.ts_ms, connection_id: e.connection_id.clone(), model: e.model.clone(), upstream_model: e.upstream_model.clone()
+            client_protocol: vamp.store.protocol_name(e.protocol), status: e.status_code, fallback_count: e.fallback_count, ttft_ms: e.ttft_ms, latency_ms: e.latency_ms
+            input_tokens: e.tokens.input, output_tokens: e.tokens.output, cache_read_tokens: e.tokens.cache_read
+            cache_write_tokens: e.tokens.cache_write.saturating_add(e.tokens.cache_write_long)
+            cost_usd: usd_opt(e.cost_micros), error: if e.error is .Some(k) { .Some(vamp.store.error_kind_name(k)) } else { .None }
+        })
+    }
+    RequestsOut { requests: out }
+}
+
+// ---- 上限 ----
+
+pub fn limits_report(hub: vamp.store.Hub, only: Option<str>, now_ms: u64) -> LimitsReport fails { Refusal } {
+    let out: Vec<LimitStatusOut> = []
+    for a in hub.accounts(now_ms) {
+        if only is .Some(id) && a.connection_id != id { continue }
+        // 終わった期間の消費額は数えない。
+        let spent = vamp.core.AccountUsage.resume(a.spent, now_ms).spent()
+        out.push(LimitStatusOut {
+            connection_id: a.connection_id.clone(), limits: limits_view(a.limits)
+            daily_spent_usd: usd(spent.daily_micros), daily_remaining_usd: remaining(a.limits.budget.daily_micros, spent.daily_micros)
+            monthly_spent_usd: usd(spent.monthly_micros), monthly_remaining_usd: remaining(a.limits.budget.monthly_micros, spent.monthly_micros)
+            used: ratio(a.usage_permille), short_quota: quota_view(a.short_quota, now_ms), weekly_quota: quota_view(a.weekly_quota, now_ms)
+            auth_error: a.auth_error, cooldowns: cooldowns_of(a.cooldowns)
+        })
+    }
+    if only.is_some() && out.is_empty() { fail refuse("There is no connection with this ID.") }
+    LimitsReport { connections: out }
+}
+
+priv fn remaining(limit: Option<u64>, spent: u64) -> Option<f64> { if limit is .Some(l) { .Some(usd(l.saturating_sub(spent))) } else { .None } }
+
+/// 期限を過ぎた枠は回復しているので見せない。
+priv fn quota_view(q: Option<vamp.core.QuotaWindow>, now_ms: u64) -> Option<QuotaOut> {
+    let .Some(w) = q else { return .None }
+    if w.resets_at_ms <= now_ms { return .None }
+    let used = w.used_permille.to_u64()
+    .Some(QuotaOut { used: ratio(used), remaining: ratio(1_000u64.saturating_sub(used)), resets_at_ms: w.resets_at_ms })
+}
+
+// ---- 経路 ----
+
+pub fn graph_view(hub: vamp.store.Hub, model: Option<str>) -> GraphOut fails { Refusal } {
+    let s = hub.snapshot()
+    defer std.sync.Shared.release(move s)
+    let (mode, all) = s.with { snap => (snap.settings.mode, snap.table.build_routing_graph()) }
+    let models: Vec<RouteOut> = []
+    for r in all { if model is .None || model == .Some(r.model.clone()) { models.push(route_view(r, .None)) } }
+    if model.is_some() && models.is_empty() { fail refuse("No connection serves this model by name. Use `explain_route` for models matched by a wildcard.") }
+    GraphOut { mode: vamp.store.mode_name(mode), models }
+}
+
+/// 出力の上限を省略したリクエストと同じ見積もりを使う。
+pub fn explain_view(hub: vamp.store.Hub, a: ExplainArgs, now_ms: u64) -> RouteOut fails { Refusal } {
+    let thread = a.thread_id ?? ""
+    if thread.len() > vamp.core.MAX_THREAD_ID_LEN { fail refuse("`thread_id` is too long.") }
+    let input = vamp.store.RouteInput {
+        model: a.model.clone(), thread: thread.clone()
+        input_tokens: std.num.min(a.input_tokens ?? 0, MAX_TOKENS), max_output_tokens: std.num.min(a.max_output_tokens ?? vamp.core.DEFAULT_MAX_OUTPUT_TOKENS, MAX_TOKENS)
+    }
+    let e = hub.explain_route(input, now_ms) catch { why => fail model_refusal(why) }
+    route_view(e, if a.protocol is .Some(p) { .Some(protocol_of(p)) } else { .None })
+}
+
+priv const MAX_TOKENS: u64 = 1_000_000_000
+
+priv fn model_refusal(e: vamp.core.ModelError) -> Refusal {
+    refuse(match e {
+        .Invalid => "The model name is invalid."
+        .Unknown => "No connection serves this model."
+        .Ambiguous => "The model name matches several providers. Use `provider/model`."
+    })
+}
+
+priv fn route_view(e: vamp.core.RouteExplanation, client: Option<vamp.core.WireProtocol>) -> RouteOut {
+    let routes: Vec<StepOut> = []
+    for r in e.routes {
+        routes.push(StepOut {
+            connection_id: r.connection.clone(), upstream_model: r.upstream_model.clone(), protocol: vamp.store.protocol_name(r.protocol), billing: vamp.store.billing_name(r.billing)
+            reason: match r.reason {
+                .Sticky => "sticky"
+                .Primary => "primary"
+                .Alternative => "alternative"
+            }
+            translated: if client is .Some(p) { .Some(p != r.protocol) } else { .None }
+        })
+    }
+    RouteOut { model: e.model.clone(), primary: e.primary.clone(), paid_allowed: e.policy is .Allowed(_), routes, excluded: excluded_view(e.excluded) }
+}
+
+priv fn excluded_view(all: [vamp.core.ExcludedRoute]) -> Vec<ExcludedOut> {
+    let out: Vec<ExcludedOut> = []
+    for e in all {
+        let (reason, until_ms, mapping_line): (str, Option<u64>, Option<u64>) = match e.reason {
+            .Disabled => ("disabled", .None, .None)
+            .NotSelected => continue
+            .Paused => ("paused", .None, .None)
+            .NotMapped => ("not_mapped", .None, .None)
+            .ExcludedByRule(line) => ("excluded_by_rule", .None, .Some(line))
+            .PaidFallbackDenied => ("paid_fallback_denied", .None, .None)
+            .CostMultiplier => ("cost_multiplier", .None, .None)
+            .PriceUnknown => ("price_unknown", .None, .None)
+            .AlreadyTried => ("already_tried", .None, .None)
+            .AttemptLimit => ("attempt_limit", .None, .None)
+            .RuntimeMissing => ("runtime_missing", .None, .None)
+            .CoolingDown(at) => ("cooling_down", .Some(at), .None)
+            .AuthError(at) => ("auth_error", .Some(at), .None)
+            .QuotaExhausted(at) => ("quota_exhausted", .Some(at), .None)
+            .LimitReached(limit) => (limit_name(limit.kind), limit.retry_at_ms, .None)
+        }
+        out.push(ExcludedOut { connection_id: e.connection.clone(), reason, until_ms, mapping_line })
+    }
+    out
+}
+
+priv fn limit_name(k: vamp.core.LimitKind) -> str {
+    match k {
+        .DailyBudget => "daily_budget"
+        .MonthlyBudget => "monthly_budget"
+        .Requests => "rpm_limit"
+        .InputTokens => "itpm_limit"
+        .OutputTokens => "otpm_limit"
+    }
+}
+
+priv fn protocol_of(p: ProtocolArg) -> vamp.core.WireProtocol {
+    match p {
+        .OpenaiChat => .OpenAiChat
+        .OpenaiResponses => .OpenAiResponses
+        .AnthropicMessages => .AnthropicMessages
+        .GoogleGenai => .GoogleGenAi
+    }
+}

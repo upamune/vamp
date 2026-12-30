@@ -1,0 +1,258 @@
+/// コマンドのテスト。一時ディレクトリの DB と、捕まえた標準入出力だけを使う。
+namespace vamp.cli
+
+priv const CLIENT: str = "client-token-0123456789"
+priv const ADMIN: str = "admin-token-0123456789"
+/// 出力に出てはいけない値。
+priv const DUMMY_KEY: str = "sk-dummy-0123456789-0123456789"
+priv const PONG: str = "{\"id\":\"c1\",\"object\":\"chat.completion\",\"model\":\"up-real\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"private-answer\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}"
+
+@derive(Eq, Show)
+priv struct Ran { priv code: u8, priv out: str, priv err: str }
+
+/// 引数を解析して実行する。出力は呼び出しごとに分ける。
+priv fn vamp_with(args: [str], stdin: str) -> Ran
+    needs {
+        std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Unix, std.sys.Process
+        std.sys.Tty, std.sys.Signals, std.tasks.Tasks
+    } fails { std.Malformed } {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(stdin)
+        let code = vamp.run(args.to_vec())
+        Ran { code, out: std.sys.Stdio.Capture.stdout_text()?, err: std.sys.Stdio.Capture.stderr_text()? }
+    }
+}
+
+/// 一時ディレクトリに鍵と DB を作り、`run` に続けて引数を渡せるようにする。`HOME` も一時ディレクトリにする。
+@inline
+priv fn with_home(body: (str) -> () fails E)
+    needs { std.sys.Env, std.sys.Env.TestControl, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Unix, std.sys.Process, std.sys.Tty, std.sys.Signals, std.tasks.Tasks }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, E } {
+    let dir = std.r#test.TempDir.with_prefix("vamp-cli")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    std.sys.Env.Test.set("HOME", dir.path())
+    assert vamp_with(["init"], "")?.code == 0
+    body(dir.path().clone())?
+}
+
+test "init creates private files once and keeps an existing key" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.sys.Env.Test } {
+        with_home() { home =>
+            for name in ["vamp.db", "master.key"] { assert std.sys.Fs.lstat("$home/.config/vamp/$name")?.mode & 0o777 == 0o600 }
+            let key = std.sys.Fs.read_text("$home/.config/vamp/master.key")?
+            let again = vamp_with(["init"], "")?
+            assert again.code == 0 && again.out.contains("Kept the master key") && !again.out.contains(key.trim_view().to_owned())
+            assert std.sys.Fs.read_text("$home/.config/vamp/master.key")? == key
+            // 場所を変えられる。
+            let other = vamp_with(["init", "--db", "$home/x/v.db", "--key-file", "$home/x/k"], "")?
+            assert other.code == 0 && std.sys.Fs.exists("$home/x/v.db")? && std.sys.Fs.exists("$home/x/k")?
+        }?
+        }
+    }
+}
+
+test "commands explain a missing database, key or value" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.sys.Env.Test } {
+        with_home() { home =>
+            for name in ["status", "usage", "graph", "check", "import"] {
+                let r = vamp_with([name.clone(), "--db", "$home/none.db"], "")?
+                assert r.code == 1 && r.out.is_empty() && r.err.contains("vamp init")
+            }
+            assert !std.sys.Fs.exists("$home/none.db")?
+            assert vamp_with(["status", "--key-file", "$home/none.key"], "")?.err.contains("no master key")
+            assert vamp_with(["usage", "--period", "forever"], "")?.code == 1
+            assert vamp_with(["graph", "--explain"], "")?.err.contains("--model")
+            assert vamp_with(["import", "--vendor", "other"], "")?.code == 1
+            assert vamp_with(["status", "--live", "--port", "1"], "")?.err.contains("VAMP_ADMIN_TOKEN")
+            for line in ["serve --port 99999", "login", "login codex --token x", "nope"] { assert vamp_with(line.split(" "), "")?.code == 2 }
+        }?
+        }
+    }
+}
+
+test "secrets are read from standard input and never shown" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.sys.Env.Test } {
+        with_home() { _ =>
+            let api = ["login", "api-key", "--id", "k1", "--provider", "openai", "--origin", "https://api.example.test"]
+            let stored = vamp_with(api, "$DUMMY_KEY\n")?
+            assert stored.code == 0 && stored.out.contains("`k1`") && !stored.out.contains(DUMMY_KEY)
+            // 同じ ID なら差し替え、別の送信先なら断る。
+            assert vamp_with(api, "$DUMMY_KEY-2\n")?.code == 0
+            assert vamp_with(["login", "api-key", "--id", "k1", "--provider", "openai", "--origin", "https://evil.test"], DUMMY_KEY)?.code == 1
+            for bad in ["https://api.example.test/v1", "api.example.test", ""] { assert vamp_with(["login", "api-key", "--id", "k2", "--provider", "openai", "--origin", bad.clone()], DUMMY_KEY)?.code == 1 }
+            assert vamp_with(api, "\n")?.code == 1
+            let bad = vamp_with(["login", "claude"], "$DUMMY_KEY\n")?
+            assert bad.code == 1 && !bad.err.contains(DUMMY_KEY)
+            let claude = vamp_with(["login", "claude"], "sk-ant-oat01-dummydummydummydummydummydummy\n")?
+            assert claude.code == 0 && claude.out.contains("Connection `claude`") && !claude.out.contains("dummydummy")
+            let key = vamp_with(["login", "gemini-key"], "AIzadummydummydummydummy\n")?
+            assert key.code == 0 && key.out.contains("Connection `gemini-key`")
+            assert vamp_with(["login", "gemini"], "")?.err.contains("VAMP_GEMINI_CLIENT_ID")
+            let status = vamp_with(["status"], "")?
+            assert status.code == 0 && status.out.contains("0. claude  [active]  subscription") && status.out.contains("1. gemini-key") && !status.out.contains("dummydummy")
+        }?
+        }
+    }
+}
+
+test "imported accounts appear in status and graph" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.sys.Env.Test } {
+        with_home() { home =>
+            std.sys.Fs.create_dir_mode("$home/other", 0o700)?
+            std.sys.Fs.create_dir_mode("$home/other/.claude", 0o700)?
+            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$home/other/.claude/.credentials.json"), .CreateNew, 0o600)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, "{\"claudeAiOauth\":{\"accessToken\":\"dummy-a2\",\"refreshToken\":\"dummy-r2\",\"expiresAt\":4102444800000}}")?
+            assert !vamp_with(["import"], "")?.out.contains("imported")
+            let r = vamp_with(["import", "--home", "$home/other"], "")?
+            assert r.code == 0 && r.out.contains("used by connection `claude-import`") && !r.out.contains("dummy-")
+            assert vamp_with(["status"], "")?.out.contains("0. claude-import")
+            let json = vamp_with(["status", "--json"], "")?.out
+            assert std.json.Cursor.new(json).field("accounts")?.field("connections")?.index(0)?.str_or("id", "")? == "claude-import"
+            let why = vamp_with(["graph", "--model", "anthropic/claude-x", "--explain"], "")?
+            assert why.code == 0 && why.out.contains("1. claude-import -> claude-x  subscription")
+            assert vamp_with(["graph"], "")?.out.starts_with("Selection mode: order\n")
+            let usage = vamp_with(["usage", "--period", "today"], "")?
+            assert usage.code == 0 && usage.out.contains("requests") && usage.out.contains("total")
+        }?
+        }
+    }
+}
+
+/// `test/m1` を扱う接続を、データベースに直接加える。
+priv fn add_mock_connection(home: str, id: str, port: u16) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, vamp.store.RepoError } {
+    provide { sql.sqlite.Open("$home/.config/vamp/vamp.db", vamp.store.open_options()) } {
+        vamp.store.add_connection(vamp.store.ConnectionSpec {
+            id: id.clone(), provider: "test", protocol: .OpenAiChat, auth: .ApiKey, billing: .Free, mapping_text: "test/m1 -> up-$id", base_url: "http://127.0.0.1:$port", allow_private_host: true
+        }, .None, vamp.store.Stamp { actor: .Cli, now_ms: 1_000 })?
+    }
+}
+
+test "a check reports who answered" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.sys.Env.Test } {
+        with_home() { home =>
+            let mock = vamp.proxy.Mock.open()?
+            defer vamp.proxy.close_mock(move mock)
+            for id in ["a", "b"] { add_mock_connection(home, id, mock.port()?)? }
+            scope {
+                let peer = fork { vamp.proxy.run_mock(mock, [vamp.proxy.reply(500, "{}"), vamp.proxy.reply(200, PONG), vamp.proxy.reply(500, "{}")]) }
+                defer std.tasks.Task.cancel(move peer)
+                let r = vamp_with(["check", "--model", "test/m1"], "")?
+                assert r.code == 0 && r.out.contains("FAILED  a (up-a): upstream, HTTP 500") && r.out.contains("OK      b answered test/m1 as up-real") && !r.out.contains("private-")
+                let bad = vamp_with(["check", "--connection", "a", "--json"], "")?
+                assert bad.code == 1 && std.json.Cursor.new(bad.out).bool_or("ok", true)? == false
+            }
+            assert vamp_with(["check"], "")?.code == 1
+        }?
+        }
+    }
+}
+
+test "serve refuses unsafe settings before it starts" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.sys.Env.Test } {
+        with_home() { home =>
+            assert vamp_with(["serve", "--port", "0"], "")?.err.contains("VAMP_CLIENT_TOKEN")
+            std.sys.Env.Test.set("VAMP_CLIENT_TOKEN", CLIENT)
+            assert vamp_with(["serve", "--port", "0"], "")?.err.contains("VAMP_ADMIN_TOKEN")
+            std.sys.Env.Test.set("VAMP_ADMIN_TOKEN", CLIENT)
+            assert vamp_with(["serve", "--port", "0"], "")?.err.contains("must differ")
+            std.sys.Env.Test.set("VAMP_ADMIN_TOKEN", ADMIN)
+            for (option, value, part) in [("--addr", "0.0.0.0", "loopback"), ("--workers", "0", "--workers"), ("--key-file", "$home/none", "no master key")] {
+                let r = vamp_with(["serve", "--port", "0", option.clone(), value.clone()], "")?
+                assert r.code == 1 && r.out.is_empty() && r.err.contains(part) && !r.err.contains(ADMIN)
+            }
+        }?
+        }
+    }
+}
+
+test "a running gateway serves clients and live commands" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.sys.Env.Test } {
+        with_home() { home =>
+            let mock = vamp.proxy.Mock.open()?
+            defer vamp.proxy.close_mock(move mock)
+            add_mock_connection(home, "a", mock.port()?)?
+            std.sys.Env.Test.set("VAMP_CLIENT_TOKEN", CLIENT)
+            std.sys.Env.Test.set("VAMP_ADMIN_TOKEN", ADMIN)
+            let seen: Vec<str> = []
+            scope {
+                let peer = fork { vamp.proxy.run_mock(mock, [vamp.proxy.reply(200, PONG), vamp.proxy.reply(429, "{}")]) }
+                defer std.tasks.Task.cancel(move peer)
+                serve(ServeArgs { addr: "127.0.0.1", port: 0, workers: 3, db: .None, key_file: .None }) { url =>
+                    let port = url[(url.rfind(":") ?? 0) + 1..].clone()
+                    for line in ["check --model test/m1", "check --model test/m1", "status", "graph --model test/m1 --explain"] {
+                        let r = try vamp_with("$line --live --port $port".split(" "), "")
+                        seen.push(if r is .Ok(done) { "${done.code} ${done.out}${done.err}" } else { "" })
+                    }
+                    std.sys.Env.Test.set("VAMP_ADMIN_TOKEN", "wrong-token-0123456789")
+                    let r = try vamp_with(["status", "--live", "--port", port], "")
+                    seen.push(if r is .Ok(done) { "${done.code} ${done.err}" } else { "" })
+                }?
+            }
+            assert seen[0].starts_with("0 OK      a answered")
+            assert seen[1].starts_with("1 FAILED  a (up-a): rate_limited, HTTP 429")
+            assert seen[2].starts_with("0 0. a  [active]") && seen[2].contains("cooldown")
+            assert seen[3].contains("no account can serve this model")
+            assert seen[4].starts_with("1 ") && seen[4].contains("rejected")
+            // 止めるときに使用量を書き終えている。確認も使用量に数える。
+            assert std.json.Cursor.new(vamp_with(["usage", "--period", "all", "--json"], "")?.out).field("total")?.u64_or("requests", 0)? == 2
+        }?
+        }
+    }
+}
+
+test "an occupied port is explained" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.sys.Env.Test } {
+        with_home() { _ =>
+            let mock = vamp.proxy.Mock.open()?
+            defer vamp.proxy.close_mock(move mock)
+            std.sys.Env.Test.set("VAMP_CLIENT_TOKEN", CLIENT)
+            std.sys.Env.Test.set("VAMP_ADMIN_TOKEN", ADMIN)
+            assert vamp_with(["serve", "--port", "${mock.port()?}"], "")?.err.contains("already in use")
+        }?
+        }
+    }
+}
+
+/// ブラウザーの代わりに、リダイレクト先へ `requests` を順に送る。
+priv fn play_browser(port: u16, requests: Vec<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    for target in requests { let _ = vamp.proxy.call(port, "GET $target HTTP/1.1\r\nhost: localhost\r\n\r\n") }
+}
+
+test "the callback listener waits for the redirect and ignores other pages" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        for (last, found) in [("/auth/callback?code=c1&state=s1", true), ("/auth/callback?error=access_denied&state=s1", false)] {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            scope {
+                let browser = fork { play_browser(port, ["/favicon.ico", last.clone()]) }
+                let got = wait_for_callback(listener, "/auth/callback", vamp.store.now_ms() + 10_000)
+                assert got.is_some() == found
+                if move got is .Some(c) {
+                    assert c.code.expose_bytes() == b"c1" && c.state.expose_bytes() == b"s1"
+                    c.wipe()
+                }
+                std.tasks.Task.join_ok(move browser)
+            }
+            // 期限が過ぎていれば待たない。
+            let late = wait_for_callback(listener, "/auth/callback", 0)
+            assert late.is_none()
+            if move late is .Some(c) { c.wipe() }
+        }
+    }
+}
+
+test "amounts, shares and times are readable" {
+    assert money(0.0) == "$$0.0000" && money(1.23456) == "$$1.2346" && money(12.5) == "$$12.5000" && money(-1.0) == "$$?"
+    assert percent(0.0) == "0%" && percent(0.426) == "43%" && percent(1.5) == "150%"
+    assert time_left(5, 10) == "now" && time_left(30_000, 0) == "in 30s" && time_left(600_000, 0) == "in 10m" && time_left(5_400_000, 0) == "in 1h 30m" && time_left(180_000_000, 0) == "in 2d 2h"
+}

@@ -41,11 +41,6 @@ pub fn open_options() -> sql.sqlite.OpenOptions {
     sql.sqlite.OpenOptions { readers: 4, busy_ms: 5_000, stmt_cache: .Lru { cap: 64 } }
 }
 
-/// `sql.sqlite.MemoryWith` に渡す、スキーマ適用済みのインメモリ DB の設定。
-pub fn memory_options() -> sql.sqlite.MemoryOptions {
-    sql.sqlite.MemoryOptions { migrations: migrations() }
-}
-
 /// DB ファイルを所有者専用で用意し、スキーマを適用する。
 ///
 /// 並行リーダーは、開いた時点で WAL の DB ファイルがなければ作られない。そのため、`open_options` で開く前にここで作っておく。

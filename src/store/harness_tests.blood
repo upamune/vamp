@@ -1,0 +1,30 @@
+/// テストだけが使う `vamp.store` の部品。ほかの名前空間のテストからも呼ぶ。
+namespace vamp.store
+
+/// `sql.sqlite.MemoryWith` に渡す、スキーマ適用済みのインメモリ DB の設定。
+pub fn memory_options() -> sql.sqlite.MemoryOptions {
+    sql.sqlite.MemoryOptions { migrations: migrations() }
+}
+
+@derive(sql.Row, Eq, Show)
+pub struct AuditRecord {
+    pub ts_ms: u64
+    pub actor: str
+    pub action: str
+    pub target_id: str
+    pub detail_json: str
+}
+
+/// 新しい順。
+pub fn list_audit(limit: u64) -> Vec<AuditRecord> needs { sql.Db } fails { sql.Error } {
+    let n = std.num.min(limit, MAX_LIST_LEN)
+    sql"SELECT ts_ms, actor, action, target_id, detail_json FROM audit_log ORDER BY id DESC LIMIT $n".query_as<AuditRecord>()?
+}
+
+priv fn save_runtime_states(states: [StoredRuntime], now_ms: u64) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write { mut tx => save_runtime(tx, states, now_ms)? }?
+}
+
+priv fn load_runtime_states() -> Vec<StoredRuntime> needs { sql.Db } fails { sql.Error } {
+    runtime_of(select_runtime().query_as<RuntimeRow>()?)
+}

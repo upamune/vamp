@@ -1,0 +1,162 @@
+/// 疎通確認。短い固定の文を 1 つ送り、どの接続がどのモデルで応答したかを調べる。
+///
+/// 通常のリクエストと同じ予約・認証・クールダウン・使用量の記録を通すので、実際に使えるかがそのまま分かる。
+/// 応答の本文は返さず、記録もしない。1 回の送信ごとに呼び出し側へ戻り、進捗の通知と取り消しを挟めるようにする。
+namespace vamp.proxy
+
+/// 確認にかける出力トークンの上限。
+priv const PROBE_MAX_TOKENS: u64 = 16
+
+/// 1 つの接続に送った結果。
+@derive(Eq, Show)
+pub struct ProbeAttempt {
+    pub connection_id: str
+    pub upstream_model: str
+    /// 上流が応答に書いたモデル名。分からなければ空。
+    pub response_model: str = ""
+    /// 上流の HTTP ステータス。応答がなければ `.None`。
+    pub status: Option<u16> = .None
+    /// `.None` なら成功。
+    pub error: Option<vamp.store.ErrorKind> = .None
+    pub latency_ms: u64 = 0
+}
+
+/// 進行中の疎通確認。終わったら `finish` する。
+pub linear struct Probe {
+    priv route: vamp.store.ActiveRoute
+    priv body: std.bytes.Bytes
+    priv info: vamp.core.RequestInfo
+    priv event: vamp.store.UsageEvent
+    priv sent: bool = false
+    priv over: bool = false
+}
+
+/// `only` を渡すと、その接続だけに送る。
+pub fn start_probe(hub: vamp.store.Hub, model: str, only: Option<str>) -> Probe needs { std.sys.Clock } fails { vamp.core.ModelError } {
+    if !vamp.core.is_model_id(model) { fail .Invalid }
+    let body = std.bytes.Bytes.from_vec(std.bytes.of_str("{\"model\":\"$model\",\"max_tokens\":$PROBE_MAX_TOKENS,\"messages\":[{\"role\":\"user\",\"content\":\"Reply with: ok\"}]}"))
+    let info = vamp.core.inspect_request(.OpenAiChat, body.view_of(), .None) catch { _ => fail vamp.core.ModelError.Invalid }
+    let now = vamp.store.now_ms()
+    let route = hub.begin_route(vamp.store.RouteInput { model: model.clone(), input_tokens: info.input_tokens, max_output_tokens: info.max_output_tokens, only: only.clone() }, now)?
+    let event = vamp.store.UsageEvent { ts_ms: now, model: route.model(), protocol: .OpenAiChat, status_code: 503, error: .Some(.NoneEligible) }
+    Probe { route: move route, body, info, event }
+}
+
+/// 正規化した `provider/model`。
+pub fn Probe.model(p: Probe) -> str { p.event.model.clone() }
+
+/// 送信していれば、使用量を 1 件記録する。
+pub fn Probe.finish(move p: Probe, hub: vamp.store.Hub) {
+    let Probe { route, event, sent, .. } = move p
+    route.release()
+    if sent { let _ = hub.record_usage(move event) }
+}
+
+/// 次の接続に 1 回送る。成功した後か、送れる接続が残っていなければ `.None`。
+pub fn Probe.step(mut p: Probe, hub: vamp.store.Hub, timeouts: Timeouts) -> Option<ProbeAttempt>
+    needs { AuthProvider, http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if p.over { return .None }
+    let picked = try hub.dispatch(mut p.route, vamp.store.now_ms())
+    let .Ok(ticket) = move picked else {
+        p.over = true
+        return .None
+    }
+    let started_ns = std.sys.Clock.now()
+    let out = ProbeAttempt { connection_id: ticket.connection_id.clone(), upstream_model: ticket.target.upstream_model.clone() }
+    p.sent = true
+    p.event.connection_id = out.connection_id.clone()
+    p.event.upstream_model = out.upstream_model.clone()
+    p.event.fallback_count = ticket.fallback_count
+    p.send(hub, move ticket, timeouts, mut out)
+    out.latency_ms = elapsed_ms(started_ns)
+    p.over = p.over || out.error.is_none()
+    p.event.latency_ms = p.event.latency_ms.saturating_add(out.latency_ms)
+    p.event.error = out.error
+    p.event.status_code = if out.error.is_none() { 200 } else { out.status ?? 502 }
+    .Some(out)
+}
+
+/// `Run.attempt` と同じ手順。OAuth の更新後だけは同じ接続へもう一度送る。
+priv fn Probe.send(mut p: Probe, hub: vamp.store.Hub, move ticket: vamp.store.Ticket, timeouts: Timeouts, mut out: ProbeAttempt)
+    needs { AuthProvider, http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let target = ticket.target.clone()
+    let backend = vamp.core.backend_of(target.protocol, target.base_url)
+    let t = move ticket
+    let built = try upstream_probe(p, backend, target)
+    let .Ok(body) = move built else {
+        hub.cancel(move t, vamp.store.now_ms())
+        out.error = .Some(.BadRequest)
+        return
+    }
+    let version: u64 = 0
+    loop {
+        let failure: vamp.core.Failure = match move (try open_with_auth(target, backend, body, backend is .Codex, [], timeouts, mut version)) {
+            .Ok(stream) => {
+                let now = vamp.store.now_ms()
+                let limits = limits_of(stream, now)
+                hub.update_quota(t, limits.short_quota, limits.weekly_quota, now)
+                let status = stream.status()
+                out.status = .Some(status)
+                if status >= 200 && status < 300 {
+                    let read = try read_reply(mut stream, backend, timeouts)
+                    http.HttpStream.close(move stream)
+                    match move read {
+                        .Ok(raw) => {
+                            let usage = vamp.core.read_usage(target.protocol, raw.view_of())
+                            if usage is .Some(u) {
+                                p.event.tokens = u
+                                p.event.cost_micros = t.cost_micros(u)
+                            }
+                            out.response_model = response_model(target.protocol, raw.view_of())
+                            hub.succeed(p.route, move t, usage, vamp.store.now_ms())
+                            out.error = .None
+                            return
+                        }
+                        .Err(f) => f
+                    }
+                } else {
+                    let raw = read_capped(mut stream)
+                    http.HttpStream.close(move stream)
+                    let fault = vamp.core.read_fault(raw.view_of())
+                    let reset = limits.reset_at_ms
+                    if reset is .None && fault.retry_after_ms is .Some(ms) { reset = .Some(now.saturating_add(ms)) }
+                    failure_of(status, fault.quota_exhausted, reset)
+                }
+            }
+            .Err(.Refused(_)) => {
+                hub.cancel(move t, vamp.store.now_ms())
+                out.error = .Some(.Upstream)
+                return
+            }
+            .Err(.BadCredential) => .Unauthorized
+            .Err(.Unreachable) | .Err(.TimedOut) => .Transient
+        }
+        if std.tasks.scope_cancelled() {
+            // 依頼した側が切断した。接続の失敗とは数えない。
+            hub.abandon(p.route, move t, .Some(vamp.core.TokenUsage {}), vamp.store.now_ms())
+            p.over = true
+            out.error = .Some(.ClientClosed)
+            return
+        }
+        out.error = .Some(vamp.store.error_kind_of(failure))
+        let after = hub.record_failure(mut p.route, move t, failure, .Some(vamp.core.TokenUsage {}), vamp.store.now_ms())
+        let .Some(again) = after.refresh_ticket() else { return }
+        if !AuthProvider.refresh(target, version) {
+            settle_failure(hub, mut p.route, move again, failure, .Some(vamp.core.TokenUsage {}))
+            return
+        }
+        t = move again
+    }
+}
+
+priv fn upstream_probe(p: Probe, backend: vamp.core.Backend, target: vamp.store.Target) -> std.bytes.Bytes fails { vamp.core.ProtocolError } {
+    vamp.core.fit_backend(backend, vamp.core.upstream_body(.OpenAiChat, target.protocol, p.body.view_of(), p.info, target.upstream_model)?)?
+}
+
+/// 応答に書かれたモデル名。モデル名の形をしていなければ、本文の一部かもしれないので返さない。
+priv fn response_model(protocol: vamp.core.WireProtocol, body: [u8]) -> str {
+    let key = if protocol is .GoogleGenAi { "modelVersion" } else { "model" }
+    let found: Option<str> = try std.json.Cursor.new(body).str_or(key, "")
+    let name = found ?? ""
+    if vamp.core.is_model_id(name) { name } else { "" }
+}

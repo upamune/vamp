@@ -1,0 +1,63 @@
+/// `2025-11-25` 以前のクライアントのセッション。覚えるのは、決めたプロトコルの版と期限だけ。
+///
+/// リクエストのたびに `mcp.Session` を作り直して `initialize` から再生するので、同じセッションの同時のリクエストが待ち合うことはない。
+namespace vamp.mcp
+
+/// 同時に持つセッションの数。超えたら、最も長く使っていないものを捨てる。
+pub const MAX_SESSIONS: u64 = 64
+
+/// 最後に使ってから捨てるまでの時間。
+pub const SESSION_TTL_MS: u64 = 43_200_000
+
+@derive(Copy)
+priv struct SessionEntry { priv version: mcp.Version, priv used_at_ms: u64 }
+
+/// プロセスに 1 つ。使い終えたら `close` する。
+pub struct SessionTable { priv entries: std.sync.Mutex<std.SecureMap<str, SessionEntry>> }
+
+pub fn SessionTable.new() -> SessionTable needs { std.sys.Random } fails { std.os.Errno } {
+    SessionTable { entries: std.sync.Mutex.new(std.SecureMap.with_key<str, SessionEntry>(std.crypto.SipKey.random()?)) }
+}
+
+pub fn SessionTable.close(move t: SessionTable) {
+    let SessionTable { entries } = move t
+    let _ = std.sync.Mutex.into_inner(move entries)
+}
+
+/// 推測できない ID で始める。
+pub fn SessionTable.start(t: SessionTable, version: mcp.Version, now_ms: u64) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let id = std.enc.base64_str(std.sys.Random.bytes(32)?, .UrlNoPad)
+    t.entries.with { mut all =>
+        all.retain { _, e => is_live(e, now_ms) }
+        if all.len() >= MAX_SESSIONS {
+            let keys = all.keys_view()
+            let entries = all.values_view()
+            let oldest: u64 = 0
+            for i in 0..entries.len() { if entries[i].used_at_ms < entries[oldest].used_at_ms { oldest = i } }
+            let victim = keys[oldest].clone()
+            let _ = all.remove(victim)
+        }
+        all.insert(id.clone(), SessionEntry { version, used_at_ms: now_ms })
+    }
+    id
+}
+
+/// 有効なら期限を延ばし、版を返す。
+pub fn SessionTable.touch(t: SessionTable, id: str, now_ms: u64) -> Option<mcp.Version> {
+    t.entries.with { mut all =>
+        let .Some(e) = all.get_cloned_str(id) else { return .None }
+        if !is_live(e, now_ms) {
+            let _ = all.remove(id)
+            return .None
+        }
+        all.insert(id.clone(), SessionEntry { used_at_ms: now_ms, ..e })
+        .Some(e.version)
+    }
+}
+
+/// 終わらせる。なければ `false`。
+pub fn SessionTable.end(t: SessionTable, id: str, now_ms: u64) -> bool {
+    t.entries.with { mut all => if all.remove(id) is .Some(e) { is_live(e, now_ms) } else { false } }
+}
+
+priv fn is_live(e: SessionEntry, now_ms: u64) -> bool { now_ms < e.used_at_ms.saturating_add(SESSION_TTL_MS) }

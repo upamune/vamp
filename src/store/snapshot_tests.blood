@@ -238,7 +238,7 @@ test "removed connections lose their state and do not pass it to a namesake" {
         remove_connection("a", stamp(1))?
         let _ = h.reload(NOW)?
         assert h.accounts(NOW).is_empty()
-        assert h.runtime.with { mut r => r.sticky.len() } == 0
+        assert h.runtime.with { mut r => r.sticky.lookup("thread-1", MODEL, NOW).is_none() }
         add_paid(["a"], .Some(100))?
         let _ = h.reload(NOW)?
         // 前の接続で取った予約の精算は、作り直した接続に影響しない。

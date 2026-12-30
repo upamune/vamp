@@ -54,7 +54,7 @@ pub fn bench_route_least_used(mut b: std.perf.Bencher) -> u64 { bench_route(mut 
 pub fn bench_paid_policy(mut b: std.perf.Bencher) -> u64 {
     let table = bench_table()
     let acc: u64 = 0
-    while b.step() { if table.begin("anthropic/claude-opus-5-6").paid_policy() is .Denied { acc = acc.wrapping_add(1) } }
+    while b.step() { if table.begin("anthropic/claude-opus-5-6").policy is .Denied { acc = acc.wrapping_add(1) } }
     acc.black_box()
 }
 

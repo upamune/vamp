@@ -1,0 +1,51 @@
+# vamp の systemd ユーザーユニットの例。
+#
+#   install -Dm755 build/vamp ~/.local/bin/vamp
+#   install -Dm644 deploy/vamp.service ~/.config/systemd/user/vamp.service
+#   ~/.local/bin/vamp init
+#   (umask 077; printf 'VAMP_CLIENT_TOKEN=%s\nVAMP_ADMIN_TOKEN=%s\n' "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" > ~/.config/vamp/env)
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now vamp
+#
+# 秘密値はこのファイルに書かない。トークンは `env`（0600）、暗号鍵は `master.key`（0600）に置く。
+# ログアウト後も動かすときは `loginctl enable-linger` を使う。
+
+[Unit]
+Description=vamp personal LLM gateway
+Documentation=https://github.com/upamune/vamp
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=exec
+ExecStart=%h/.local/bin/vamp serve --addr 127.0.0.1 --port 8787
+EnvironmentFile=%h/.config/vamp/env
+Restart=on-failure
+RestartSec=2
+# 処理中のリクエストを最長 20 秒待ってから終わる。
+TimeoutStopSec=30
+UMask=0077
+
+# ユーザーユニットは権限を持たずに動くので、CapabilityBoundingSet と、それを使う設定（ProtectClock、PrivateDevices など）は指定できない。
+NoNewPrivileges=yes
+# ファイルの隔離。書き込めるのは DB を置くディレクトリだけにする。
+# 非特権のユーザー名前空間が禁じられた環境（Ubuntu 24.04 以降の既定など）では、systemd は警告せずにこれらを無視する。
+# 効いているかは `systemd-run --user --wait --pipe -p ProtectHome=read-only touch ~/x` が失敗するかで確かめられる。
+# `vamp login claude-cli` を使うなら、`claude` が更新する設定ディレクトリも ReadWritePaths に加える。
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%h/.config/vamp
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=default.target
