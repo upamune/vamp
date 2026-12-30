@@ -33,8 +33,8 @@ pub linear struct Probe {
 
 /// `only` を渡すと、その接続だけに送る。
 pub fn start_probe(hub: vamp.store.Hub, model: str, only: Option<str>) -> Probe needs { std.sys.Clock } fails { vamp.core.ModelError } {
-    if !vamp.core.is_model_id(model) { fail .Invalid }
-    let body = std.bytes.Bytes.from_vec(std.bytes.of_str("{\"model\":\"$model\",\"max_tokens\":$PROBE_MAX_TOKENS,\"messages\":[{\"role\":\"user\",\"content\":\"Reply with: ok\"}]}"))
+    if !vamp.core.is_alias_name(model) { fail .Invalid }
+    let body = std.bytes.Bytes.from_vec(std.bytes.of_str("{\"model\":${std.json.encode(model)},\"max_tokens\":$PROBE_MAX_TOKENS,\"messages\":[{\"role\":\"user\",\"content\":\"Reply with: ok\"}]}"))
     let info = vamp.core.inspect_request(.OpenAiChat, body.view_of(), .None) catch { _ => fail vamp.core.ModelError.Invalid }
     let now = vamp.store.now_ms()
     let route = hub.begin_route(vamp.store.RouteInput { protocol: .OpenAiChat, stream: info.stream, model: model.clone(), input_tokens: info.input_tokens, max_output_tokens: info.max_output_tokens, only: only.clone() }, now)?

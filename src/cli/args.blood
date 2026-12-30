@@ -22,6 +22,8 @@ pub enum Command {
     Status { args: StatusArgs }
     /// Summarize tokens and cost
     Usage { args: UsageArgs }
+    /// List, set or remove model aliases
+    Alias { args: AliasArgs }
     /// Show the CEL routing graph, or explain one request
     Graph { args: GraphArgs }
     /// Send a tiny request to an account or a model
@@ -175,7 +177,7 @@ pub struct ImportArgs {
 
 @derive(cli.Command)
 pub struct StatusArgs {
-    /// Ask the running gateway, which also knows the cooldowns. Needs VAMP_ADMIN_TOKEN
+    /// Use the running gateway. Needs VAMP_ADMIN_TOKEN
     pub live: bool
     /// Port of the running gateway
     @cli.Command(default: "8787")
@@ -210,7 +212,7 @@ pub struct UsageArgs {
 
 @derive(cli.Command)
 pub struct GraphArgs {
-    /// Only this `provider/model`
+    /// Only this model ID or alias
     pub model: Option<str>
     /// Explain which accounts would serve `--model`, and why the others would not
     pub explain: bool
@@ -224,7 +226,7 @@ pub struct GraphArgs {
     pub stream: bool
     /// Conversation ID for CEL and sticky selection with --explain
     pub thread_id: Option<str>
-    /// Ask the running gateway, which also knows the cooldowns. Needs VAMP_ADMIN_TOKEN
+    /// Use the running gateway. Needs VAMP_ADMIN_TOKEN
     pub live: bool
     /// Port of the running gateway
     @cli.Command(default: "8787")
@@ -241,9 +243,58 @@ pub struct GraphArgs {
 pub struct CheckArgs {
     /// Test only this connection
     pub connection: Option<str>
-    /// `provider/model` to request. Uses the normal fallback order without `--connection`
+    /// Model ID or alias to request. Uses the normal fallback order without `--connection`
     pub model: Option<str>
     /// Ask the running gateway, so that the request counts toward usage and budgets. Needs VAMP_ADMIN_TOKEN
+    pub live: bool
+    /// Port of the running gateway
+    @cli.Command(default: "8787")
+    pub port: u16
+    /// Print JSON
+    pub json: bool
+    /// Database file [default: ~/.config/vamp/vamp.db]
+    pub db: Option<str>
+    /// Master key file [default: ~/.config/vamp/master.key]
+    pub key_file: Option<str>
+}
+
+@derive(cli.Command)
+pub struct AliasArgs { pub command: AliasCommand }
+
+@derive(cli.Command)
+pub enum AliasCommand {
+    /// List model aliases
+    List { args: StatusArgs }
+    /// Add or update an alias for a provider/model ID
+    Set { args: AliasSetArgs }
+    /// Remove an alias
+    Remove { args: AliasRemoveArgs }
+}
+
+@derive(cli.Command)
+pub struct AliasSetArgs {
+    @cli.Command(positional: true)
+    pub alias: str
+    @cli.Command(positional: true)
+    pub target_model: str
+    /// Use the running gateway. Needs VAMP_ADMIN_TOKEN
+    pub live: bool
+    /// Port of the running gateway
+    @cli.Command(default: "8787")
+    pub port: u16
+    /// Print JSON
+    pub json: bool
+    /// Database file [default: ~/.config/vamp/vamp.db]
+    pub db: Option<str>
+    /// Master key file [default: ~/.config/vamp/master.key]
+    pub key_file: Option<str>
+}
+
+@derive(cli.Command)
+pub struct AliasRemoveArgs {
+    @cli.Command(positional: true)
+    pub alias: str
+    /// Use the running gateway. Needs VAMP_ADMIN_TOKEN
     pub live: bool
     /// Port of the running gateway
     @cli.Command(default: "8787")

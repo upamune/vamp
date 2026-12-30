@@ -132,7 +132,7 @@ priv fn encode_form(form: web.Form) -> Option<str> {
     let w = std.json.Writer.new()
     let valid = true
     w.object { mut w =>
-        for name in ["id", "connection_id", "provider", "protocol", "billing", "auth", "base_url", "credential_ref", "routing_rule", "model", "thread_id", "action", "mode", "vendor", "method", "session_id", "callback_url"] {
+        for name in ["id", "connection_id", "provider", "protocol", "billing", "auth", "base_url", "credential_ref", "routing_rule", "alias", "target_model", "model", "thread_id", "action", "mode", "vendor", "method", "session_id", "callback_url"] {
             if form.get(name) is .Some(value) && !value.is_empty() { w.field_str(name, value) }
         }
         for name in ["allow_paid_fallback", "sticky_enabled", "stream"] {

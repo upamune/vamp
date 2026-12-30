@@ -12,7 +12,7 @@ pub struct Snapshot {
     pub version: u64
     /// 検証済みの CEL 式もこの版に属する。
     pub table: vamp.core.RoutingTable
-    /// 既定の入力で主経路のあるカタログのモデル。稼働状態には依存しない。
+    /// 既定の入力で主経路のあるカタログのモデルと登録済みの別名。稼働状態には依存しない。
     pub models: Vec<str>
     /// 添字は `table` と同じ。
     pub meta: Vec<ConnectionMeta>
@@ -38,7 +38,7 @@ pub struct Hub {
 /// DB から設定と稼働状態を読んで始める。
 pub fn Hub.open(now_ms: u64) -> Hub needs { sql.Db, std.sys.Random } fails { sql.Error, RepoError, std.os.Errno } {
     let key = std.crypto.SipKey.random()?
-    let data = load_snapshot_data(now_ms)?
+    let data = load_snapshot_data(now_ms, key)?
     let last_id = last_event_id()?
     let runtime = new_runtime(key, data.settings)
     reconcile(mut runtime, data, now_ms)
@@ -73,7 +73,8 @@ pub fn Hub.snapshot(h: Hub) -> std.sync.Shared<Snapshot> { h.current.with { mut 
 /// 続けて使う接続の予算・クールダウン・会話の固定先は引き継ぎ、なくなった接続の分は捨てる。新しい版の番号を返す。
 pub fn Hub.reload(h: Hub, now_ms: u64) -> u64 needs { sql.Db } fails { sql.Error, RepoError } {
     h.reload_gate.with { mut version =>
-        let data = load_snapshot_data(now_ms)?
+        let key = h.runtime.with { mut r => r.key }
+        let data = load_snapshot_data(now_ms, key)?
         // CEL の評価中は稼働状態のロックを取らない。
         let models = data.table.catalog_models()
         version += 1

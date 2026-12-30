@@ -21,6 +21,8 @@ pub enum AuditAction {
     LimitsChanged
     RoutingChanged
     CatalogChanged
+    AliasSet
+    AliasRemoved
 }
 
 /// リクエストが失敗した理由。
@@ -161,5 +163,7 @@ pub fn action_name(a: AuditAction) -> str {
         .LimitsChanged => "limits.set"
         .RoutingChanged => "routing.set"
         .CatalogChanged => "catalog.set"
+        .AliasSet => "alias.set"
+        .AliasRemoved => "alias.remove"
     }
 }

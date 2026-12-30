@@ -7,7 +7,10 @@ namespace vamp.store
 pub fn migrate() -> u64 needs { sql.Db } fails { sql.Error } { sql.migrate(migrations())? }
 
 pub fn migrations() -> Vec<sql.Migration> {
-    [sql.Migration { version: 1, name: "initial_schema", up: INITIAL_SCHEMA }]
+    [
+        sql.Migration { version: 1, name: "initial_schema", up: INITIAL_SCHEMA }
+        sql.Migration { version: 2, name: "model_aliases", up: MODEL_ALIASES }
+    ]
 }
 
 /// `credentials.origin` は、その認証情報を送ってよい唯一の送信先（`scheme://host[:port]`）。
@@ -146,4 +149,12 @@ CREATE TABLE audit_log(
     detail_json TEXT NOT NULL
 ) STRICT;
 CREATE INDEX audit_log_ts ON audit_log(ts_ms);
+"
+
+priv const MODEL_ALIASES: str = r"
+CREATE TABLE model_aliases(
+    alias TEXT PRIMARY KEY NOT NULL,
+    target_model TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+) STRICT;
 "

@@ -492,6 +492,48 @@ priv fn check_duration(field: str, ms: u64) fails { RepoError } {
     if ms == 0 || ms > vamp.core.MAX_RESET_HORIZON_MS { fail .OutOfRange(field.clone()) }
 }
 
+@derive(sql.Row, std.Json, std.JsonSchema, Eq, Show)
+pub struct ModelAlias { pub alias: str, pub target_model: str, pub updated_at_ms: u64 }
+
+priv fn select_aliases() -> sql.Query {
+    // 手動編集で上限を超えていても無制限には読み込まない。
+    let limit = vamp.core.MAX_MODEL_ALIASES + 1
+    sql"SELECT alias, target_model, updated_at_ms FROM model_aliases ORDER BY alias LIMIT $limit"
+}
+
+pub fn list_model_aliases() -> Vec<ModelAlias> needs { sql.Db } fails { sql.Error, RepoError } {
+    let rows = select_aliases().query_as<ModelAlias>()?
+    for r in rows {
+        if rows.len() > vamp.core.MAX_MODEL_ALIASES || !vamp.core.is_alias_name(r.alias) || !vamp.core.is_alias_target(r.target_model) {
+            fail .Corrupt { table: "model_aliases", id: "" }
+        }
+    }
+    rows
+}
+
+pub fn set_model_alias(alias: str, target_model: str, by: Stamp) needs { sql.Db } fails { sql.Error, RepoError } {
+    if !vamp.core.is_alias_name(alias) { fail .OutOfRange("alias") }
+    if !vamp.core.is_alias_target(target_model) { fail .OutOfRange("target_model") }
+    sql.tx_write { mut tx =>
+        // 同じ名前の更新は上限に達した後でも可。件数の確認と書き込みを直列化する。
+        if tx.scalar<u64>(sql"SELECT count(*) FROM model_aliases WHERE alias <> $alias")? >= vamp.core.MAX_MODEL_ALIASES {
+            fail RepoError.OutOfRange("model_aliases")
+        }
+        let _ = tx.exec(sql"INSERT INTO model_aliases(alias, target_model, updated_at_ms)
+            VALUES($alias, $target_model, ${by.now_ms})
+            ON CONFLICT(alias) DO UPDATE SET target_model = excluded.target_model, updated_at_ms = excluded.updated_at_ms")?
+        write_audit(tx, by, .AliasSet, alias, .Empty)?
+    }?
+}
+
+pub fn remove_model_alias(alias: str, by: Stamp) needs { sql.Db } fails { sql.Error, RepoError } {
+    if !vamp.core.is_alias_name(alias) { fail .OutOfRange("alias") }
+    sql.tx_write { mut tx =>
+        if tx.exec(sql"DELETE FROM model_aliases WHERE alias = $alias")? == 0 { fail RepoError.NotFound }
+        write_audit(tx, by, .AliasRemoved, alias, .Empty)?
+    }?
+}
+
 /// 組み込みカタログにないモデルの単価を加えるか、既存の単価を上書きする。
 ///
 /// 接続ごとの単価は接続の設定で足りるので、CLI と MCP からはまだ呼ばない。
@@ -590,9 +632,10 @@ priv fn to_int(n: u64) -> u64 { std.num.min(n, MAX_INT) }
 // ---- データプレーンへ渡す設定 ----
 
 /// 設定一式を 1 つのトランザクションで読む。1 件でも解釈できなければ全体を失敗させ、壊れた設定での中継を防ぐ。
-pub fn load_snapshot_data(now_ms: u64) -> SnapshotData needs { sql.Db } fails { sql.Error, RepoError } {
+pub fn load_snapshot_data(now_ms: u64, key: std.crypto.SipKey) -> SnapshotData needs { sql.Db } fails { sql.Error, RepoError } {
     let connection_rows: Vec<ConnectionRow> = []
     let limit_rows: Vec<LimitsRow> = []
+    let aliases: Vec<ModelAlias> = []
     let catalog_rows: Vec<CatalogRow> = []
     let runtime_rows: Vec<RuntimeRow> = []
     let settings_row: Option<SettingsRow> = .None
@@ -601,6 +644,7 @@ pub fn load_snapshot_data(now_ms: u64) -> SnapshotData needs { sql.Db } fails { 
         revision = tx.scalar<u64>(select_revision())?
         connection_rows = tx.query_as<ConnectionRow>(select_connections(sql""))?
         limit_rows = tx.query_as<LimitsRow>(sql"SELECT connection_id, daily_micros, monthly_micros, rpm, itpm, otpm FROM account_limits")?
+        aliases = tx.query_as<ModelAlias>(select_aliases())?
         catalog_rows = tx.query_as<CatalogRow>(sql"SELECT provider, model, pricing_json FROM model_catalog ORDER BY provider, model")?
         runtime_rows = tx.query_as<RuntimeRow>(select_runtime())?
         settings_row = tx.query_opt<SettingsRow>(select_settings())?
@@ -643,11 +687,14 @@ pub fn load_snapshot_data(now_ms: u64) -> SnapshotData needs { sql.Db } fails { 
             pricing: c.spec.pricing
         })
     }
-    let table = try { vamp.core.RoutingTable.with_catalog(move connections, decode_catalog(catalog_rows)?)? } catch {
+    let table = try { vamp.core.RoutingTable.with_catalog(move connections, decode_catalog(catalog_rows)?, key)? } catch {
         vamp.core.RoutingConfigError.DuplicateId(id) => fail corrupt_connection(id)
         vamp.core.RoutingConfigError.InvalidProvider(id) => fail corrupt_connection(id)
         vamp.core.RoutingConfigError.EmptyId | vamp.core.RoutingConfigError.TooManyConnections => fail corrupt_connection("")
         _ => ?
+    }
+    for a in aliases {
+        if !table.add_alias(a.alias, a.target_model) { fail .Corrupt { table: "model_aliases", id: "" } }
     }
     // 並びは `RoutingTable` が決めるので、添字から引いて揃える。
     let meta: Vec<ConnectionMeta> = []

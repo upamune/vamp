@@ -143,7 +143,8 @@ SQLite と管理 API で `routing_rule` に式を 1 つ保存する。[upamune/c
 - 例として `provider == "anthropic" && input_tokens <= 100000` は入力が 10 万トークン以下の Anthropic モデルを許可する。`model == "moonshotai/kimi-k3" ? "kimi-k3-turbo" : ""` は一致したモデルの上流 ID を変える。
 - `true` は通常の上流 ID を使う。文字列と `optional(string)` は有効なモデル ID のときだけ変換を許す。`dyn` も評価時に同じ判定を行う。その他の静的な型は登録時に拒否する。
 - 式は 4,096 バイトまで。評価コストは 2,000、深さは 32、内包表記の反復は 64 回までとし、上限超過、エラー、未知値、空文字列、`optional.none()`、不正な ID はその接続を除外する。
-- 組み込みカタログのモデル名と別名を正規化する。カタログ外のモデルには `provider/model` が必要。グラフは既定でカタログを対象に、OpenAI Chat、トークン数 0、非ストリーム、会話 ID なしで評価する。モデル指定時はその ID を直接評価する。
+- モデル名は登録した別名の完全一致、組み込みカタログ、直接指定の `provider/model` の順で解決する。別名は前後に空白のない印字可能 ASCII 1〜256 バイト、最大 1,024 件。スナップショットの `std.SecureMap` で一度だけ引き、CEL、Sticky、クールダウン、使用量には正規 ID を使う。
+- `vamp alias`、MCP、管理画面から別名を管理する。`/v1/models` には既定の条件で主経路を持つ別名も載せる。グラフは既定でカタログを対象に、OpenAI Chat、トークン数 0、非ストリーム、会話 ID なしで評価する。モデル指定時はその ID を直接評価する。
 - リクエスト開始時に接続ごとの送信先と単価を確定する。優先度順で最初に許可された接続から課金許可を決めた後で、Sticky と稼働状態を参照する。再試行でも評価結果を使い回す。
 - **同一プロトコル時はゼロロス透過（Passthrough）**、**異種プロトコル時は純粋コアで相互変換**（OpenAI Chat ↔ OpenAI Responses ↔ Anthropic Messages ↔ Gemini、`reasoning effort` マッピング含む）。
 
@@ -212,6 +213,7 @@ MCP トランスポートは **Streamable HTTP (`POST /mcp`)** に一本化し�
 | サブスク連携 | `start_subscription_login` / `complete_subscription_login` | ChatGPT / Claude / Gemini の OAuth / Device-Code ログインURL発行と完了登録 |
 | 優先度・状態 | `set_priority` | 優先度変更（`0` = 最優先、他を自動シフト） |
 | 優先度・状態 | `set_connection_state` | `activate` / `deactivate` / `pause`（期限指定可）/ `resume` |
+| モデル別名 | `list_model_aliases` / `set_model_alias` / `remove_model_alias` | 別名と正規 ID の対応を一覧・登録・更新・削除 |
 | ルーティング設定 | `set_routing_policy` | 選択モード（`order` / `smart` / `least-used`）、LiteLLMクールダウン設定（`allowed_fails` / `cooldown_sec`）、Sticky設定を変更 |
 | ルーティング検証 | `get_routing_graph` | カタログまたは指定モデルの「主経路 → フォールバック経路」の解決グラフを取得 |
 | ルーティング検証 | `explain_route` | 特定 `model`（＋任意で `protocol` / `input_tokens` / `max_output_tokens` / `stream` / `thread_id`）の選択理由・リマップ後ID・フォールバック候補をドライラン表示 |
@@ -231,7 +233,7 @@ MCP トランスポートは **Streamable HTTP (`POST /mcp`)** に一本化し�
 - 単一の `sql.sqlite.Open` プールをタスク共有（WAL モード + 並行リーダー4本 + FIFO ライタ調停 + `busy_ms: 5000` + `StmtCache.Lru { cap: 64 }`）。
 - ホットパスはインメモリ・スナップショットのみで完結し、Usage とランタイム状態はバックグラウンドのバッチライター（`sql.batch()` + `sql.tx_retry`）で非同期永続化。
 - すべて `sql"..."` パラメータ化クエリ・`@derive(sql.Table)`・`sql.migrate` のみ使用（SQLi 構造的排除）。
-- 主要テーブル: `connections`, `oauth_tokens`（暗号化済み access/refresh token・有効期限・アカウント識別子）, `account_limits`, `account_runtime_state`, `usage_events`, `model_catalog`, `routing_settings`, `audit_log`。
+- 主要テーブル: `connections`, `oauth_tokens`（暗号化済み access/refresh token・有効期限・アカウント識別子）, `account_limits`, `account_runtime_state`, `usage_events`, `model_catalog`, `model_aliases`, `routing_settings`, `audit_log`。
 
 ### セキュリティ（個人用 Credential Vault）
 - ループバック限定。推論には `VAMP_CLIENT_TOKEN`、MCP には `VAMP_ADMIN_TOKEN` を必須とする。`--no-mcp` で MCP を停止する場合は推論用トークンだけを検証する。未設定、空文字、同一値なら起動しない。各経路は対応するトークンだけを定数時間比較で検証する。

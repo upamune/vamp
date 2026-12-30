@@ -188,7 +188,7 @@ test "a running gateway serves clients and live commands" {
                 defer std.tasks.Task.cancel(move peer)
                 serve(ServeArgs { addr: "127.0.0.1", port: 0, workers: 3, db: .None, key_file: .None }) { url =>
                     let port = url[(url.rfind(":") ?? 0) + 1..].clone()
-                    for line in ["check --model test/m1", "check --model test/m1", "status", "graph --model test/m1 --explain"] {
+                    for line in ["check --model test/m1", "check --model test/m1", "status", "graph --model test/m1 --explain", "alias set latest test/m1", "alias list", "alias remove latest"] {
                         let r = try vamp_with("$line --live --port $port".split(" "), "")
                         seen.push(if r is .Ok(done) { "${done.code} ${done.out}${done.err}" } else { "" })
                     }
@@ -201,7 +201,9 @@ test "a running gateway serves clients and live commands" {
             assert seen[1].starts_with("1 FAILED  a (up-a): rate_limited, HTTP 429")
             assert seen[2].starts_with("0 0. a  [active]") && seen[2].contains("cooldown")
             assert seen[3].contains("no account can serve this model")
-            assert seen[4].starts_with("1 ") && seen[4].contains("rejected")
+            assert seen[4].starts_with("0 latest → test/m1") && seen[5].starts_with("0 latest → test/m1")
+            assert seen[6].starts_with("0 Removed latest")
+            assert seen[7].starts_with("1 ") && seen[7].contains("rejected")
             // 止めるときに使用量を書き終えている。確認も使用量に数える。
             assert std.json.Cursor.new(vamp_with(["usage", "--period", "all", "--json"], "")?.out).field("total")?.u64_or("requests", 0)? == 2
         }?
@@ -256,4 +258,25 @@ test "amounts, shares and times are readable" {
     assert money(0.0) == "$$0.0000" && money(1.23456) == "$$1.2346" && money(12.5) == "$$12.5000" && money(-1.0) == "$$?"
     assert percent(0.0) == "0%" && percent(0.426) == "43%" && percent(1.5) == "150%"
     assert time_left(5, 10) == "now" && time_left(30_000, 0) == "in 30s" && time_left(600_000, 0) == "in 10m" && time_left(5_400_000, 0) == "in 1h 30m" && time_left(180_000_000, 0) == "in 2d 2h"
+}
+
+test "alias commands persist exact names, update and remove them" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.sys.Env.Test } {
+        with_home() { _ =>
+            let name = "DeepSeek V4.1 Flash Latest"
+            assert vamp_with(["alias", "list"], "")?.out.contains("No model aliases")
+            let added = vamp_with(["alias", "set", name.clone(), "deepseek/deepseek-v4.1-flash", "--json"], "")?
+            assert added.code == 0 && read_result<vamp.mcp.AliasChangeOut>(added.out)?.alias == name
+            assert vamp_with(["alias", "set", name.clone(), "short"], "")?.code == 1
+            assert vamp_with(["alias", "set", name.clone(), "test/updated"], "")?.code == 0
+            let listed = vamp_with(["alias", "list", "--json"], "")?
+            let rows = read_result<vamp.mcp.ModelAliasesOut>(listed.out)?.aliases
+            assert rows.len() == 1 && rows[0].alias == name && rows[0].target_model == "test/updated"
+            assert vamp_with(["alias", "remove", name.clone()], "")?.code == 0
+            assert vamp_with(["alias", "remove", name.clone()], "")?.code == 1
+            assert vamp_with(["alias", "set", name.clone()], "")?.code == 2
+        }?
+        }
+    }
 }

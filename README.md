@@ -40,7 +40,7 @@
 - **API keys and subscriptions side by side** — Mix multiple API keys (OpenAI, Anthropic, Google, OpenRouter, custom/local endpoints) with ChatGPT (`codex`), Claude (`setup-token` / isolated `claude` CLI bridge), and Gemini (AI Pro/Ultra credit keys / Code Assist OAuth) accounts under one routing table.
 - **Proven routing & failover primitives** — per-connection [CEL routing](#cel-routing), LiteLLM-style cooldowns (`429`/`402` instant cooldown, `5xx` sliding window, `401` single-flight OAuth refresh), Magpie selection modes (`order`, `smart`, `least-used`), and sticky sessions for prompt cache locality.
 - **Hard flat-rate protection** — Paid fallback policy is locked from the configured primary route *before* checking cooldowns, budgets, or stickiness (enforced at the type level and exhaustively model-checked). A cooled-down or exhausted subscription will never silently spill over to a pay-as-you-go API key unless you explicitly opt in.
-- **Built-in Streamable HTTP MCP server (`POST /mcp`)** — Dual-era support for MCP `2026-07-28` (stateless) and `2025-11-25` / `2025-06-18` (session handshake), exposing 17 tools and 4 resources so AI agents can manage routes, inspect cooldowns, run live health checks, and query usage.
+- **Built-in Streamable HTTP MCP server (`POST /mcp`)** — Dual-era support for MCP `2026-07-28` (stateless) and `2025-11-25` / `2025-06-18` (session handshake), exposing 20 tools and 4 resources so AI agents can manage routes, inspect cooldowns, run live health checks, and query usage.
 - **Zero native FFI, zero-content, tiny footprint** — Embedded pure-Blood SQLite (WAL + reader pool), Fail-Closed AES-256-GCM vault with origin-bound AAD, strict `NO_CONTENT` storage (prompts and responses are never logged or written to disk), **0.74 ms** median TTFT overhead, and **14–28 MiB** RSS.
 
 ## Quick Start
@@ -169,14 +169,31 @@ Supported `protocol` values: `openai-chat`, `openai-responses`, `anthropic-messa
 | `vamp import` | Import logins from Codex, Claude Code, and Gemini CLIs |
 | `vamp status` | Inspect connections, limits, quota windows, and cooldowns |
 | `vamp usage` | Aggregate tokens, estimated micro-USD cost, cache hits, and errors (`--period`, `--by`) |
+| `vamp alias list` / `set <alias> <target_model>` / `remove <alias>` | Manage client-facing model names |
 | `vamp graph` | Display the routing graph, or dry-run one model with `--explain --model <id>` |
 | `vamp check` | Run a minimal live probe against `--connection <id>` or `--model <id>` |
 
-`status`, `usage`, `graph`, and `check` all support `--json`. By default `status`, `graph`, and `check` read SQLite directly; pass `--live` (requires `VAMP_ADMIN_TOKEN`) to query the running gateway's in-memory state (active cooldowns, live reservations, etc.). Changes made via the CLI are picked up automatically by a running `vamp serve` within ~1 second.
+`status`, `usage`, `alias`, `graph`, and `check` all support `--json`. By default `status`, `alias`, `graph`, and `check` use SQLite directly. Pass `--live` (requires `VAMP_ADMIN_TOKEN`) to use the running gateway. Changes made via the CLI are picked up automatically by a running `vamp serve` within ~1 second.
 
 ## Connecting Clients
 
 Use `$VAMP_CLIENT_TOKEN` for all inference clients. Models use canonical `provider/model` IDs (e.g., `anthropic/claude-opus-5-6`); unprefixed names resolve automatically when present in the built-in catalog.
+
+### Model Aliases
+
+Use **Routing → Model Aliases** in the local dashboard or run the following commands.
+
+```sh
+vamp alias set "DeepSeek V4.1 Flash Latest" deepseek/deepseek-v4.1-flash
+vamp alias set deepseek-v4.1-flash-latest deepseek/deepseek-v4.1-flash
+vamp alias list --json
+vamp graph --explain --model "DeepSeek V4.1 Flash Latest"
+vamp alias remove deepseek-v4.1-flash-latest
+```
+
+Send the exact alias in the JSON `model` field. Names are case-sensitive and take precedence over built-in short names and full IDs. Removing an override restores normal lookup. Each of up to 1,024 aliases accepts 1–256 printable ASCII bytes with no leading or trailing spaces. Use a path-safe name for Gemini URLs.
+
+Targets must be valid `provider/model` IDs. Resolution stops after one mapping. CEL, sticky sessions, cooldowns, usage records and `x-vamp-model` use the canonical ID. For example, `provider == "deepseek"` matches both names above. `GET /v1/models` lists each reachable alias once in name order after the catalog, using the same default CEL inputs.
 
 ### Claude Code
 
@@ -303,10 +320,11 @@ bearer_token_env_var = "VAMP_ADMIN_TOKEN"
 
 `/mcp` requires `VAMP_ADMIN_TOKEN` (client tokens are rejected with `401`), validates loopback `Host` and `Origin` headers (`403` on mismatch), rejects duplicate headers and duplicate JSON keys, never accepts or returns raw secrets, and hot-reloads the data plane immediately after configuration changes.
 
-| Category | Tools (17) |
+| Category | Tools (20) |
 | --- | --- |
 | **Connections** | `list_connections`, `add_connection`, `update_connection`, `remove_connection`, `set_connection_state` |
 | **Subscriptions** | `import_cli_subscriptions`, `start_subscription_login`, `complete_subscription_login` |
+| **Model Aliases** | `list_model_aliases`, `set_model_alias`, `remove_model_alias` |
 | **Routing & Probes** | `set_priority`, `set_routing_policy`, `get_routing_graph`, `explain_route`, `check_access` |
 | **Usage & Limits** | `get_usage`, `get_limits_status`, `set_account_limits`, `get_recent_requests` |
 

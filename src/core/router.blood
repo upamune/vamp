@@ -68,6 +68,7 @@ pub enum RoutingConfigError { EmptyId, DuplicateId { id: str }, InvalidProvider 
 pub struct RoutingTable {
     priv connections: Vec<Connection>
     priv indices: Map<str, u16>
+    priv aliases: std.SecureMap<str, str>
     /// 組み込みカタログより優先する単価。
     priv catalog: Vec<CatalogEntry> = []
 }
@@ -190,7 +191,7 @@ pub enum Exclusion {
 pub enum ModelError { Invalid, Unknown }
 
 /// `catalog` は、ユーザーが追加・上書きしたモデルの単価。モデル名の正規化には使わない。
-pub fn RoutingTable.with_catalog(move connections: Vec<Connection>, move catalog: Vec<CatalogEntry>) -> RoutingTable fails { RoutingConfigError } {
+pub fn RoutingTable.with_catalog(move connections: Vec<Connection>, move catalog: Vec<CatalogEntry>, key: std.crypto.SipKey) -> RoutingTable fails { RoutingConfigError } {
     if connections.len() > MAX_CONNECTIONS { fail .TooManyConnections }
     // 同じ優先度でも順序が入力に依存しないよう、ID で決着をつける。
     connections.sort_by { a, b => match a.priority.cmp(b.priority) { .Equal => a.id.cmp(b.id), order => order } }
@@ -202,7 +203,7 @@ pub fn RoutingTable.with_catalog(move connections: Vec<Connection>, move catalog
         if indices.lookup(c.id).is_some() { fail .DuplicateId(c.id.clone()) }
         indices.insert(c.id.clone(), i.to_u16())
     }
-    RoutingTable { connections, indices, catalog }
+    RoutingTable { connections, indices, catalog, aliases: std.SecureMap.with_key<str, str>(key) }
 }
 
 pub fn RoutingTable.len(t: RoutingTable) -> u64 { t.connections.len() }
@@ -215,8 +216,17 @@ pub fn RoutingTable.index_of(t: RoutingTable, id: str) -> Option<u16> {
     t.indices.lookup(id)
 }
 
-/// CEL 式からモデル名を列挙することはできない。カタログ外では完全な ID が必要。
-pub fn resolve_model(name: str) -> str fails { ModelError } {
+/// スナップショットの構築時にも DB の値を検証する。転送先は別名として引き直さない。
+pub fn RoutingTable.add_alias(mut t: RoutingTable, name: str, target: str) -> bool {
+    if !is_alias_name(name) || !is_alias_target(target) || t.aliases.len() >= MAX_MODEL_ALIASES || t.aliases.contains(name) { return false }
+    t.aliases.insert(name.clone(), catalog_canonical(target) ?? target.clone())
+    true
+}
+
+/// 完全一致のユーザー指定を組み込みカタログと直接指定より優先する。
+pub fn RoutingTable.resolve_model(t: RoutingTable, name: str) -> str fails { ModelError } {
+    if name.len() > MAX_MODEL_ID_LEN { fail .Invalid }
+    if t.aliases.get_view(name) is .Some(target) { return target.to_owned() }
     if !is_model_id(name) { fail .Invalid }
     if move catalog_canonical(name) is .Some(id) { return move id }
     if !name.contains("/") { fail .Unknown }
@@ -534,17 +544,25 @@ priv fn RouteSession.has_tried(s: RouteSession, index: u16) -> bool {
 pub fn RoutingTable.catalog_models(t: RoutingTable) -> Vec<str> {
     let ids: Vec<str> = []
     if t.connections.is_empty() { return ids }
+    // 上書きされた ID は後段で別名として一度だけ判定する。
     for entry in CATALOG {
-        let req = RouteRequest { model: "${entry.provider}/${entry.model}" }
-        let .Some(a) = activation(req) else { continue }
-        for c in t.connections {
-            if !(c.state is .Disabled) && t.evaluate_target(c, req.model, a).is_some() {
-                ids.push(req.model.clone())
-                break
-            }
-        }
+        let id = "${entry.provider}/${entry.model}"
+        if !t.aliases.contains(id) && t.serves(id) { ids.push(move id) }
+    }
+    let names = [name.clone() for name in t.aliases.keys_view()]
+    names.sort_by { a, b => a.cmp(b) }
+    for name in names {
+        if t.aliases.get_view(name) is .Some(target) && t.serves(target) { ids.push(name.clone()) }
     }
     ids
+}
+
+priv fn RoutingTable.serves(t: RoutingTable, model: str) -> bool {
+    let .Some(a) = activation(RouteRequest { model: model.clone() }) else { return false }
+    for c in t.connections {
+        if !(c.state is .Disabled) && t.evaluate_target(c, model, a).is_some() { return true }
+    }
+    false
 }
 
 /// カタログ全体、または指定された 1 モデルを既定のリクエストと正常な稼働状態で調べる。
@@ -552,7 +570,7 @@ pub fn RoutingTable.build_routing_graph(t: RoutingTable, model: Option<str> = .N
     let healthy = Vec.filled<AccountRuntime>(t.len(), AccountRuntime {})
     let graph: Vec<RouteExplanation> = []
     if model is .Some(id) {
-        let .Ok(canonical) = try resolve_model(id) else { return graph }
+        let .Ok(canonical) = try t.resolve_model(id) else { return graph }
         let e = t.explain_route(healthy, RouteRequest { model: move canonical }, 0)
         if e.primary.is_some() { graph.push(move e) }
     } else {

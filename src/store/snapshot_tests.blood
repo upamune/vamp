@@ -358,3 +358,28 @@ test "the number of remembered cooldowns is bounded" {
         assert a.cooldowns.len() == 1
     }
 }
+
+test "alias revisions reload atomically and in-flight routes keep their original targets" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(memory_options()), std.sys.Random.Live } {
+        add_locals(["a"])?
+        let h = Hub.open(NOW)?
+        defer h.release()
+        let input = RouteInput { model: "My model", ..input_of("thread", 10, 10) }
+        set_model_alias("My model", MODEL, stamp(1))?
+        assert h.reload_if_due(NOW + 1)?
+        let route = h.begin_route(input.clone(), NOW + 1)?
+        defer route.release()
+        set_model_alias("My model", "local/large", stamp(2))?
+        assert h.reload_if_due(NOW + 2)?
+        assert route.model() == MODEL
+        assert h.explain_route(input, NOW + 2)?.model == "local/large"
+        assert send_on(h, mut route, tokens(1, 1), NOW + 2) == "a"
+        assert h.explain_route(input_of("thread", 10, 10), NOW + 2)?.routes[0].reason == .Sticky
+        remove_model_alias("My model", stamp(3))?
+        assert h.reload_if_due(NOW + 3)? && !h.reload_if_due(NOW + 4)?
+        assert (try h.explain_route(input, NOW + 4)) is .Err(_)
+        let _ = sql"INSERT INTO model_aliases VALUES('broken', '../x', 5)".exec()?
+        assert try { let _ = h.reload(NOW + 5)?; false } catch { RepoError.Corrupt { table: "model_aliases", .. } => true, _ => ? }
+        assert (try h.explain_route(RouteInput { model: "broken", ..input_of("", 1, 1) }, NOW + 5)) is .Err(_)
+    }
+}

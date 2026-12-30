@@ -47,6 +47,7 @@ priv const PROTOCOLS: [WireProtocol; 4] = [.OpenAiChat, .OpenAiResponses, .Anthr
 
 test "request fields are extracted for every protocol" {
     let chat = inspect_text(.OpenAiChat, r#"{"model":"openai/gpt-6","stream":true,"max_tokens":10,"max_completion_tokens":20,"stream_options":{"include_usage":true},"messages":[]}"#)?
+    assert inspect_text(.OpenAiChat, r#"{"model":"a b"}"#)?.model == "a b"
     assert chat.model == "openai/gpt-6"
     assert chat.stream && chat.include_usage
     assert chat.max_output_tokens == 20
@@ -67,7 +68,7 @@ test "gateway-relevant fields must be unambiguous" {
     for body in [
         r#"{"model":"a","model":"b"}"#, r#"{"model":"a","Model":"b"}"#, r#"{"model":1}"#, r#"{"model":""}"#, r#"{"stream":true}"#,
         r#"{"model":"a","stream":"yes"}"#, r#"{"model":"a","max_tokens":-1}"#, r#"{"model":"a","max_tokens":"9"}"#,
-        r#"{"model":"a b"}"#, r#"{"model":"../a"}"#, r#"[]"#, r#"{"model":"a"} x"#, "", "{", r#"{"model":"a","x":}"#,
+        r#"{"model":" a b"}"#, r#"{"model":"a\nb"}"#, r#"[]"#, r#"{"model":"a"} x"#, "", "{", r#"{"model":"a","x":}"#,
     ] {
         if (try inspect_text(.OpenAiChat, body)).is_ok() { accepted.push(body.clone()) }
     }

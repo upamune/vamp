@@ -99,3 +99,18 @@ test "overview and single connection views agree with the full list across clock
         assert json_field(shifted, ["connections", "0", "month", "requests"]) == "2"
     }
 }
+
+test "local UI manages aliases through the same origin guard without an admin token" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        with_site([]) { s =>
+            let args = r#"{"alias":"My model","target_model":"test/m1"}"#
+            assert status(ui_call(s, "POST", "/api/ui/set_model_alias", LOCAL_UI, args)) == "403"
+            assert json_field(ui_action(s, "set_model_alias", args), ["alias"]) == "My model"
+            let overview_reply = ui_call(s, "GET", "/api/ui/overview", LOCAL_UI)
+            assert field(overview_reply, ["aliases", "0", "target_model"]) == "test/m1"
+            assert json_field(ui_action(s, "explain_route", r#"{"model":"My model"}"#), ["primary"]) == "a"
+            let _ = ui_action(s, "remove_model_alias", r#"{"alias":"My model"}"#)
+            assert json_field(ui_action(s, "list_model_aliases", "{}"), ["aliases"]) == "[]"
+        }?
+    }
+}

@@ -35,3 +35,21 @@ test "routing explanation shows the remap and exclusion without injecting HTML" 
     let html = t.render_html()
     assert html.contains("&lt;script&gt;") && html.contains("Skipped beta") && html.contains("paused")
 }
+
+test "Routing shows escaped aliases and submits exact names and targets" {
+    let t = web.TestApp.new(app(), "{}")?
+    t.send(.Tab("Routing"))
+    let graph_id = t.fetches()[0].0
+    t.reply_text(graph_id, 200, "{\"models\":[]}")
+    let overview_id = t.fetches()[1].0
+    t.reply_text(overview_id, 200, r#"{"aliases":[{"alias":"A <tag>","target_model":"p/old"}]}"#)
+    let html = t.render_html()
+    assert html.contains("Model Aliases") && html.contains("DeepSeek V4.1 Flash Latest")
+    assert html.contains("A &lt;tag&gt;") && html.contains("p/old") && html.contains("Remove")
+    t.send(.Edit("alias", "A <tag>"))
+    assert t.render_html().contains("Update alias")
+    t.send(.Submit("set_model_alias", web.Form.from_urlencoded("alias=A+%3Ctag%3E&target_model=p%2Fnew")))
+    let (_, req) = t.fetches()[2].clone()
+    assert req.url == "/api/ui/set_model_alias" && req.headers.contains(("X-Vamp-UI", "1"))
+    assert req.body is .Json(raw) && text_of(json(raw), "alias") == "A <tag>" && text_of(json(raw), "target_model") == "p/new"
+}

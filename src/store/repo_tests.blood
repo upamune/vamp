@@ -74,7 +74,7 @@ test "migrations are idempotent and create every table" {
         assert migrate()? == migrations().len()
         assert migrate()? == 0
         for name in [
-            "account_limits", "account_runtime_state", "audit_log", "connections", "credentials", "model_catalog", "oauth_tokens",
+            "account_limits", "account_runtime_state", "audit_log", "connections", "credentials", "model_aliases", "model_catalog", "oauth_tokens",
             "routing_settings", "usage_events",
         ] {
             assert count(name)? == 0
@@ -290,10 +290,10 @@ test "limits, settings and prices round-trip and reject out-of-range values" {
 
         let p = vamp.core.ModelPricing { base: vamp.core.Rates { input: 9, output: 9, cache_read: 9, cache_write: 9, cache_write_long: 9 } }
         set_model_pricing("local", "tiny", p, stamp(0))?
-        let data = load_snapshot_data(NOW)?
+        let data = load_snapshot_data(NOW, std.crypto.SipKey.from_bytes([7u8; 16]))?
         assert data.table.begin(vamp.core.RouteRequest { model: "local/tiny" }).target(0) is .Some(target) && target.pricing == .Some(p)
         delete_model_pricing("local", "tiny", stamp(0))?
-        assert load_snapshot_data(NOW)?.table.begin(vamp.core.RouteRequest { model: "local/tiny" }).target(0) is .Some(after) && after.pricing.is_none()
+        assert load_snapshot_data(NOW, std.crypto.SipKey.from_bytes([7u8; 16]))?.table.begin(vamp.core.RouteRequest { model: "local/tiny" }).target(0) is .Some(after) && after.pricing.is_none()
     }
 }
 
@@ -308,12 +308,12 @@ test "snapshot data follows priority order and resolves timed pauses" {
         set_priority("c", 0, stamp(0))?
         set_connection_state("a", .Pause(.Some(NOW + 100)), stamp(0))?
         set_connection_state("b", .Pause(.Some(NOW + 50)), stamp(0))?
-        let early = load_snapshot_data(NOW + 49)?
+        let early = load_snapshot_data(NOW + 49, std.crypto.SipKey.from_bytes([7u8; 16]))?
         assert early.resumes_at_ms == .Some(NOW + 50)
         assert [m.id.clone() for m in early.meta] == ["c", "a", "b"]
         assert (early.table.index_of("a") ?? 9) == 1
         assert state_at(early.table, 2) == .Some(.Paused)
-        let late = load_snapshot_data(NOW + 50)?
+        let late = load_snapshot_data(NOW + 50, std.crypto.SipKey.from_bytes([7u8; 16]))?
         assert state_at(late.table, 2) == .Some(.Active)
         assert late.resumes_at_ms == .Some(NOW + 100)
     }
@@ -329,7 +329,7 @@ test "rows damaged outside the repository are refused, not skipped" {
             sql"UPDATE connections SET routing_rule = 'true', custom_pricing_json = '{' WHERE id = 'b'",
         ] {
             let _ = damage.exec()?
-            assert try { load_snapshot_data(NOW)?; false } catch { RepoError.Corrupt { table: "connections", id: "b" } => true, _ => ? }
+            assert try { load_snapshot_data(NOW, std.crypto.SipKey.from_bytes([7u8; 16]))?; false } catch { RepoError.Corrupt { table: "connections", id: "b" } => true, _ => ? }
         }
     }
 }
@@ -371,5 +371,45 @@ test "every change leaves one audit record without free text" {
         assert log[3].actor == "mcp"
         assert list_audit(2)?.len() == 2
         assert list_audit(std.u64.MAX)?.len() == 6
+    }
+}
+
+test "v1 databases upgrade in place and alias changes are atomic and audited" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        assert sql.migrate([migrations()[0].clone()])? == 1
+        add_locals(["old"])?
+        assert migrate()? == 1 && migrate()? == 0
+        assert check_order()? == "old"
+        let before = config_revision()?
+        for (name, target) in [(" a", "p/m"), ("a", "m"), ("a", "a/../m"), ("a", "x/bad name")] {
+            assert try { set_model_alias(name, target, stamp(1))?; false } catch { RepoError.OutOfRange(_) => true, _ => ? }
+        }
+        assert before == config_revision()? && list_model_aliases()?.is_empty()
+        set_model_alias(HOSTILE, "local/one", stamp(2))?
+        set_model_alias(HOSTILE, "local/two", stamp(3))?
+        assert list_model_aliases()? == [ModelAlias { alias: HOSTILE, target_model: "local/two", updated_at_ms: NOW + 3 }]
+        remove_model_alias(HOSTILE, stamp(4))?
+        assert try { remove_model_alias(HOSTILE, stamp(5))?; false } catch { RepoError.NotFound => true, _ => ? }
+        assert list_model_aliases()?.is_empty() && check_order()? == "old"
+        let log = list_audit(10)?
+        assert log.len() == 4 && log[0].action == "alias.remove" && log[1].action == "alias.set"
+        assert log[0].target_id == HOSTILE && log[0].actor == "cli" && log[0].detail_json == "{}"
+    }
+}
+
+test "alias capacity allows updates but rejects another name" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(memory_options()) } {
+        sql.tx_write { mut tx =>
+            let batch = sql.Batch.with_capacity(vamp.core.MAX_MODEL_ALIASES)
+            for i in 0..vamp.core.MAX_MODEL_ALIASES {
+                let name = "name-$i"
+                let _ = batch.exec(sql"INSERT INTO model_aliases VALUES($name, 'local/first', 1)")
+            }
+            let _ = batch.run_in(tx)?
+        }?
+        set_model_alias("name-0", "local/second", stamp(1))?
+        assert try { set_model_alias("extra", "local/too-many", stamp(2))?; false } catch { RepoError.OutOfRange("model_aliases") => true, _ => ? }
+        let all = list_model_aliases()?
+        assert all.len() == vamp.core.MAX_MODEL_ALIASES && all[0].target_model == "local/second"
     }
 }

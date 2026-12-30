@@ -1,6 +1,6 @@
 namespace dashboard
 
-priv fn input(mut v: web.View<Msg>, name: str, label: str, value: str = "", kind: str = "text", required: bool = true) {
+priv fn input(mut v: web.View<Msg>, name: str, label: str, value: str = "", kind: str = "text", required: bool = true, placeholder: str = "") {
     v.label { mut v =>
         v.text(label)
         v.el(if kind == "textarea" { "textarea" } else { "input" }, .{ key: name }) { mut v =>
@@ -8,6 +8,7 @@ priv fn input(mut v: web.View<Msg>, name: str, label: str, value: str = "", kind
             v.attr("autocomplete", "off")
             if kind != "textarea" { v.attr("type", kind) }
             else { v.attr("placeholder", "provider == 'openai' && input_tokens <= 100000") }
+            if !placeholder.is_empty() { v.attr("placeholder", placeholder) }
             if required { v.attr("required", "") }
             if kind == "number" { v.attr("min", "0"); v.attr("step", "any") }
             v.value(value)

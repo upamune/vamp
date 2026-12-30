@@ -262,16 +262,17 @@ priv fn wants_sse(req: http.Request) -> bool {
 priv fn models_body(hub: vamp.store.Hub) -> str {
     let s = hub.snapshot()
     defer std.sync.Shared.release(move s)
-    s.with { snap => encode_models(snap.models) }
+    s.with { snap => encode_models(snap.models, snap.table) }
 }
 
-priv fn encode_models(ids: [str]) -> str {
+priv fn encode_models(ids: [str], table: vamp.core.RoutingTable) -> str {
     let w = std.json.Writer.new()
     w.object { mut w =>
         w.field_str("object", "list")
         w.field_array("data") { mut w =>
             for id in ids {
-                let slash = id.find("/") ?? 0
+                let canonical = table.resolve_model(id) ?? continue
+                let slash = canonical.find("/") ?? 0
                 w.object { mut w =>
                     w.field_str("id", id)
                     w.field_str("object", "model")
@@ -279,7 +280,7 @@ priv fn encode_models(ids: [str]) -> str {
                     w.field_str("display_name", id)
                     w.field_u64("created", 0)
                     w.field_str("created_at", "1970-01-01T00:00:00Z")
-                    w.field_str("owned_by", id[..slash])
+                    w.field_str("owned_by", canonical[..slash])
                 }
             }
         }

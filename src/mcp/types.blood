@@ -56,6 +56,25 @@ pub enum GroupBy { Total, Day, Connection, Model }
 @std.Json(deny_unknown_fields: true)
 pub struct NoArgs {}
 
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields: true)
+pub struct SetModelAliasArgs {
+    /// Exact client name, 1–256 printable ASCII bytes without leading or trailing spaces.
+    pub alias: str
+    /// Qualified provider/model ID. Alias expansion is not recursive.
+    pub target_model: str
+}
+
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields: true)
+pub struct RemoveModelAliasArgs { pub alias: str }
+
+@derive(std.Json, std.JsonSchema)
+pub struct ModelAliasesOut { pub aliases: Vec<vamp.store.ModelAlias> }
+
+@derive(std.Json, std.JsonSchema)
+pub struct AliasChangeOut { pub alias: str, pub config_version: u64 }
+
 /// Prices in USD per one million tokens.
 @derive(std.Json, std.JsonSchema, Copy)
 @std.Json(deny_unknown_fields: true)
@@ -180,7 +199,7 @@ pub struct SetPolicyArgs {
 @derive(std.Json, std.JsonSchema)
 @std.Json(deny_unknown_fields: true)
 pub struct GraphArgs {
-    /// Show only this `provider/model`.
+    /// Show only this model ID or alias.
     pub model: Option<str> = .None
 }
 
@@ -204,7 +223,7 @@ pub struct ExplainArgs {
 pub struct CheckArgs {
     /// Test only this connection.
     pub connection_id: Option<str> = .None
-    /// `provider/model` to request. With no `connection_id`, the normal routing and fallback order is used.
+    /// Model ID or alias to request. With no `connection_id`, the normal routing and fallback order is used.
     pub model: Option<str> = .None
 }
 

@@ -80,3 +80,32 @@ test "CEL request and remap properties" {
     verify.property(seed: 12, trials: 200) { mut t => cel_remap_safe(mut t) }
     verify.property(seed: 13, trials: 200) { mut t => cel_matches_request(mut t) }
 }
+
+test "aliases allow printable ASCII and interior spaces only" {
+    for name in ["DeepSeek V4.1 Flash Latest", "deepseek-v4.1-flash-latest", "a  b", "!\"#'~", "x".repeat(256)] {
+        assert is_alias_name(name)
+    }
+    for name in ["", " ", " a", "a ", "a\tb", "a\rb", "a\nb", "a\x00b", "a\x7fb", "日本語", "x".repeat(257)] {
+        assert !is_alias_name(name)
+    }
+    for target in ["latest", "/x", "x/", "x/../y", "x/y z", "http://x", "a/b?q"] { assert !is_alias_target(target) }
+}
+
+priv fn aliases_are_safe(mut tape: std.Tape) -> bool {
+    let name = if tape.bool() { tape.utf8(300) } else { "${"A ".repeat(tape.pick(135))}!" }
+    let expected = name.len() > 0 && name.len() <= 256 && !name.starts_with(" ") && !name.ends_with(" ")
+    for i in 0..name.len() { if name.byte(i) < 32 || name.byte(i) > 126 { expected = false } }
+    let .Ok(table) = try table_of([]) else { return false }
+    if is_alias_name(name) != expected || table.add_alias(name, "test/safe") != expected { return false }
+    if expected && (try table.resolve_model(name)) != .Ok("test/safe") { return false }
+    let input = if tape.bool() { name.clone() } else { tape.utf8(300) }
+    match try table.resolve_model(input) {
+        .Ok(id) => is_model_id(id) && id.contains("/")
+        .Err(_) => !is_alias_target(input)
+    }
+}
+
+test "alias validation and resolution are total (fuzz)" (seed: u64, mut t: std.Tape) { assert aliases_are_safe(mut t) }
+test "alias validation and resolution are total" {
+    verify.property(seed: 14, trials: 200) { mut t => aliases_are_safe(mut t) }
+}

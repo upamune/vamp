@@ -127,8 +127,9 @@ pub fn Hub.begin_route(h: Hub, move input: RouteInput, now_ms: u64) -> ActiveRou
 priv fn Hub.start_route(h: Hub, move input: RouteInput, now_ms: u64, explain: bool) -> ActiveRoute fails { vamp.core.ModelError } {
     let snapshot = h.snapshot()
     errdefer std.sync.Shared.release(move snapshot)
+    let resolved = snapshot.with { s => try s.table.resolve_model(input.model) }
     let request = vamp.core.RouteRequest {
-        model: vamp.core.resolve_model(input.model)?
+        model: match move resolved { .Ok(id) => id, .Err(e) => fail e }
         thread: move input.thread
         protocol: input.protocol
         stream: input.stream

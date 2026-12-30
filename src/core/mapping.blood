@@ -3,6 +3,18 @@ namespace vamp.core
 
 pub const MAX_MODEL_ID_LEN: u64 = 256
 
+pub const MAX_MODEL_ALIASES: u64 = 1024
+
+/// クライアント向けの表示名。パスやヘッダーには使わない。
+pub fn is_alias_name(name: str) -> bool {
+    let bytes: [u8] = name
+    if bytes.len() == 0 || bytes.len() > MAX_MODEL_ID_LEN || bytes[0] == ' ' || bytes[bytes.len() - 1] == ' ' { return false }
+    for c in bytes { if c < 0x20 || c > 0x7e { return false } }
+    true
+}
+
+pub fn is_alias_target(id: str) -> bool { is_model_id(id) && id.contains("/") }
+
 /// 上流 URL のパスにも入るため、英数字と一部の記号だけを許し、空・`.`・`..` のセグメントを拒否する。
 pub fn is_model_id(model: str) -> bool {
     let id: [u8] = model

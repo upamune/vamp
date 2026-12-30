@@ -71,7 +71,7 @@ pub fn inspect_request(protocol: WireProtocol, body: [u8], gemini: Option<Gemini
         return RequestInfo { model: g.model.clone(), stream: g.stream, input_tokens: input, max_output_tokens: output }
     }
     let .Some(model) = found.model else { fail .Malformed("model") }
-    if !is_model_id(model) { fail .Malformed("model") }
+    if !is_alias_name(model) { fail .Malformed("model") }
     RequestInfo { model, stream: found.stream ?? false, input_tokens: input, max_output_tokens: output, include_usage: found.include_usage }
 }
 

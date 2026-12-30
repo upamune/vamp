@@ -9,9 +9,10 @@ priv fn routing(mut v: web.View<Msg>, s: State, data: std.json.Value) {
         input(mut v, "cooldown_sec", "Cooldown · seconds", text_of(p, "cooldown_sec"), "number")
         choose(mut v, "sticky_enabled", "Sticky sessions", ["true", "false"], text_of(p, "sticky_enabled"))
     }
+    model_aliases(mut v, s, data)
     line(mut v, "h2", "Explain route")
     form(mut v, "explain_route", "Run dry test") { mut v =>
-        input(mut v, "model", "Model · provider/model")
+        input(mut v, "model", "Model · provider/model or alias")
         choose(mut v, "protocol", "Client protocol", ["openai-chat", "openai-responses", "anthropic-messages", "google-genai"])
         choose(mut v, "stream", "Streaming", ["false", "true"])
         input(mut v, "input_tokens", "Estimated input tokens", "0", "number")
@@ -23,6 +24,50 @@ priv fn routing(mut v: web.View<Msg>, s: State, data: std.json.Value) {
     let models = rows(json(s.graph), "models")
     if models.is_empty() { line(mut v, "p", "No catalog routes match the default inputs. Use Explain route to test other CEL inputs.", "quiet") }
     for model in models { graph(mut v, model) }
+}
+
+priv fn model_aliases(mut v: web.View<Msg>, s: State, data: std.json.Value) {
+    line(mut v, "h2", "Model Aliases")
+    line(mut v, "p", "Names are case-sensitive. An exact match overrides built-in names.", "quiet")
+    let aliases = rows(data, "aliases")
+    let editing = s.editor == "alias"
+    let target = ""
+    if editing {
+        for a in aliases { if text_of(a, "alias") == s.id { target = text_of(a, "target_model") } }
+    }
+    form(mut v, "set_model_alias", if editing { "Update alias" } else { "Save alias" }) { mut v =>
+        if editing {
+            hidden(mut v, "alias", s.id)
+            line(mut v, "code", s.id)
+        } else {
+            input(mut v, "alias", "Alias", "", "text", true, "DeepSeek V4.1 Flash Latest")
+        }
+        input(mut v, "target_model", "Target · provider/model", target, "text", true, "deepseek/deepseek-v4.1-flash")
+    }
+    if editing { v.button("cancel-alias", "Cancel", .Edit("", "")) }
+    if aliases.is_empty() { return }
+    v.div(.{ class: "scroll aliases" }) { mut v =>
+        v.el("table") { mut v =>
+            table_head(mut v, ["Alias", "Target", "Actions"])
+            v.el("tbody") { mut v =>
+                for a in aliases {
+                    let name = text_of(a, "alias")
+                    v.el("tr", .{ key: name }) { mut v =>
+                        line(mut v, "td", name)
+                        line(mut v, "td", text_of(a, "target_model"))
+                        v.el("td") { mut v =>
+                            let edit_label = "Edit $name"
+                            let remove_label = "Remove $name"
+                            v.button("edit", "Edit", .Edit("alias", name.clone()), .{ label: edit_label })
+                            let w = std.json.Writer.new()
+                            w.object { mut w => w.field_str("alias", name) }
+                            v.button("remove", "Remove", .Run("remove_model_alias", w.finish()), .{ class: "danger", label: remove_label })
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 priv fn graph(mut v: web.View<Msg>, model: std.json.Value) {

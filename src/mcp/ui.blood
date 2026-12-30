@@ -10,6 +10,7 @@ priv struct Overview {
     pub month: UsageOut
     pub requests: Vec<RequestOut>
     pub limits: Vec<LimitStatusOut>
+    pub aliases: Vec<vamp.store.ModelAlias>
     pub credentials: Vec<CredentialOut>
 }
 
@@ -32,7 +33,7 @@ priv fn overview(state: ToolState, hub: vamp.store.Hub) -> str
     } else { usage_view(vamp.store.sum_usage(usage)?) }
     let today = usage_report(UsageArgs { period: .Today }, now)?
     std.json.encode(Overview {
-        at_ms: now, policy, credentials, connections, limits, month
+        at_ms: now, policy, aliases: vamp.store.list_model_aliases()?, credentials, connections, limits, month
         today: move today.total, requests: move recent.requests
     })
 }
@@ -82,6 +83,7 @@ priv fn allowed_action(name: str, args: str) -> bool {
             a.credential_ref.is_some()
         }
         "update_connection" | "remove_connection" | "set_connection_state" | "set_priority"
+        | "list_model_aliases" | "set_model_alias" | "remove_model_alias"
         | "set_account_limits" | "set_routing_policy" | "get_routing_graph" | "explain_route"
         | "check_access" | "get_usage" | "get_limits_status" | "get_recent_requests" | "list_connections"
         | "import_cli_subscriptions" | "start_subscription_login" | "complete_subscription_login" => true

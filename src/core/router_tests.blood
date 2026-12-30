@@ -60,7 +60,7 @@ priv fn why(t: RoutingTable, runtime: [AccountRuntime], req: Selection, id: str,
 }
 
 /// 単価の上書きがない経路表。
-priv fn table_of(move connections: Vec<Connection>) -> RoutingTable fails { RoutingConfigError } { RoutingTable.with_catalog(move connections, [])? }
+priv fn table_of(move connections: Vec<Connection>) -> RoutingTable fails { RoutingConfigError } { RoutingTable.with_catalog(move connections, [], std.crypto.SipKey.from_bytes([7u8; 16]))? }
 
 test "order follows priority and ties break by id" {
     let t = table_of([conn(2, .Subscription), conn(0, .Subscription), Connection { id: "b", ..conn(1, .Free) }, Connection { id: "a", ..conn(1, .Free) }])?
@@ -236,12 +236,13 @@ test "upstream ids drop the prefix unless remapped or kept" {
     assert session.target(3).is_none() && session.target(9).is_none()
 }
 
-test "only the catalog can qualify model names" {
-    assert resolve_model("claude-opus-4-6")? == "anthropic/claude-opus-4-6"
-    assert resolve_model("anthropic/claude-haiku-4-5-20251001")? == "anthropic/claude-haiku-4-5"
-    assert resolve_model("any/thing")? == "any/thing"
-    assert (try resolve_model("nope")).err() == .Some(.Unknown)
-    assert (try resolve_model("../etc")).err() == .Some(.Invalid)
+test "without aliases only the catalog can qualify model names" {
+    let t = table_of([])?
+    assert t.resolve_model("claude-opus-4-6")? == "anthropic/claude-opus-4-6"
+    assert t.resolve_model("anthropic/claude-haiku-4-5-20251001")? == "anthropic/claude-haiku-4-5"
+    assert t.resolve_model("any/thing")? == "any/thing"
+    assert (try t.resolve_model("nope")).err() == .Some(.Unknown)
+    assert (try t.resolve_model("../etc")).err() == .Some(.Invalid)
 }
 
 test "explain reports the primary, the fallbacks and every exclusion" {
@@ -781,14 +782,14 @@ test "user prices override the catalog but not the connection" {
         CatalogEntry { provider: "anthropic", model: "claude-opus-5-6", pricing: mine },
         CatalogEntry { provider: "local", model: "tiny", pricing: mine },
     ]
-    let t = RoutingTable.with_catalog([conn(0, .Paid), priced(conn(1, .Paid), 9)], entries)?
+    let t = RoutingTable.with_catalog([conn(0, .Paid), priced(conn(1, .Paid), 9)], entries, std.crypto.SipKey.from_bytes([7u8; 16]))?
     assert price(t, 0, MODEL) == .Some(mine)
     assert price(t, 1, MODEL) == .Some(ModelPricing { base: flat_rates(9) })
     assert price(t, 0, "local/tiny") == .Some(mine)
     assert price(t, 0, "local/other") is .None
     assert price(t, 2, MODEL) is .None
     // 単価を足しただけでは、接頭辞のない名前をそのモデルとは解釈しない。
-    assert (try resolve_model("tiny")).err() == .Some(.Unknown)
+    assert (try t.resolve_model("tiny")).err() == .Some(.Unknown)
     assert price(table_of([conn(0, .Paid)])?, 0, MODEL) == catalog_pricing("", MODEL)
 }
 
@@ -805,4 +806,20 @@ test "only dispatch skips paid targets after a protected first match" {
     assert why(t, healthy(6), ask(.Order), "c3") == .Some(.RuleDenied)
     assert t.next_dispatch(healthy(6), mut s, ask(.Order), NOW)?.connection == 4
     assert t.next_dispatch(healthy(6), mut s, ask(.Order), NOW)?.connection == 5
+}
+
+test "aliases shadow built-ins exactly, do not chain and list only reachable names once" {
+    let t = table_of([mapped(conn(0, .Free), "provider == 'custom'")?])?
+    assert t.add_alias("claude-opus-4-6", "custom/first")
+    assert t.add_alias("custom/first", "blocked/second")
+    assert t.add_alias(MODEL, "custom/third")
+    assert t.add_alias("A Model", "custom/first")
+    assert !t.add_alias("A Model", "custom/other")
+    assert !t.add_alias("bad", "short")
+    assert t.resolve_model("claude-opus-4-6")? == "custom/first"
+    assert t.resolve_model("custom/first")? == "blocked/second"
+    assert t.resolve_model("A Model")? == "custom/first"
+    assert (try t.resolve_model("a model")) is .Err(_)
+    assert t.catalog_models() == ["A Model", MODEL, "claude-opus-4-6"]
+    assert t.build_routing_graph(.Some("A Model"))[0].model == "custom/first"
 }

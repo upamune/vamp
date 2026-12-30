@@ -33,7 +33,7 @@ test "help lists every command" {
         provide { std.sys.Stdio.Capture } {
             assert run(["--help"]) == 0
             let help = std.sys.Stdio.Capture.stdout_text()?
-            for name in ["init", "serve", "login", "import", "status", "usage", "graph", "check"] { assert help.contains("  $name") }
+            for name in ["init", "serve", "login", "import", "status", "usage", "alias", "graph", "check"] { assert help.contains("  $name") }
             assert !help.contains("ServeArgs")
         }
     }

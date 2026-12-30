@@ -190,3 +190,28 @@ test "CEL evaluates client attributes before dispatch and remaps the actual upst
         }?
     }
 }
+
+test "MCP aliases are discoverable and route through CEL with canonical metadata only" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        with_gateway(Plan { upstreams: [[vamp.proxy.reply(200, CHAT_ANSWER)]] }) { s, mocks, _ =>
+            let added = tool(s, "add_connection", "{\"id\":\"deep\",\"provider\":\"test\",\"protocol\":\"openai-chat\",\"billing\":\"free\",\"base_url\":\"${origin_of(s.ports[0])}\",\"allow_private_host\":true,\"credential_ref\":\"key-0\",\"routing_rule\":\"provider == 'deepseek'\"}")
+            assert text_at(added, "connection.id") == "deep"
+            let name = "DeepSeek V4.1 Flash Latest"
+            let target = "deepseek/deepseek-v4.1-flash"
+            assert text_at(tool(s, "set_model_alias", "{\"alias\":\"$name\",\"target_model\":\"$target\"}"), "alias") == name
+            let list = "GET /v1/models HTTP/1.1\r\nhost: 127.0.0.1\r\nauthorization: Bearer $CLIENT\r\n\r\n"
+            let models = vamp.proxy.body_of(vamp.proxy.call(s.mcp.port, list))
+            assert models.contains("\"id\":\"$name\"") && models.contains("\"owned_by\":\"deepseek\"")
+            let answer = ask(s, CHAT, CHAT_ASK.replace("test/m1", name))
+            assert route_of(answer) == "200 deep $target 0"
+            let upstream = mocks[0].requests()[0].clone()
+            assert !upstream.contains(name) && text_at(vamp.proxy.body_of(upstream), "model") == "deepseek-v4.1-flash"
+            let recent = tool(s, "get_recent_requests", "{}")
+            assert text_at(recent, "requests.0.model") == target && !recent.contains(name)
+            let _ = tool(s, "remove_model_alias", "{\"alias\":\"$name\"}")
+            assert !vamp.proxy.call(s.mcp.port, list).contains(name)
+            assert vamp.proxy.status_of(ask(s, CHAT, CHAT_ASK.replace("test/m1", name))) == "400"
+            assert hits(mocks) == [1]
+        }?
+    }
+}

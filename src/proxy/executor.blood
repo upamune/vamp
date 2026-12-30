@@ -52,7 +52,7 @@ pub fn execute(hub: vamp.store.Hub, mut socket: http.Socket, req: http.Request, 
         }
     }
     let run = Run {
-        event: vamp.store.UsageEvent { ts_ms: now, model: info.model.clone(), protocol: call.protocol, status_code: 0 }
+        event: vamp.store.UsageEvent { ts_ms: now, model: "", protocol: call.protocol, status_code: 0 }
         info, protocol: call.protocol, started_ns, headers: RouteHeaders {}
     }
     run.route_and_send(hub, mut socket, req, timeouts)

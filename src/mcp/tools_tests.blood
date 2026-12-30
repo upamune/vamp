@@ -242,3 +242,29 @@ test "the models endpoint follows snapshot changes and includes paused primaries
         }?
     }
 }
+
+test "model alias tools resolve quoted names for explanations, graphs and probes immediately" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        with_site([vamp.proxy.reply(200, PONG)]) { s =>
+            for args in [r#"{"alias":"x","target_model":"short"}"#, r#"{"alias":" x","target_model":"test/m1"}"#, r#"{"alias":"x","target_model":"test/m1","extra":1}"#] {
+                assert use_tool(s, "set_model_alias", args).starts_with("refused")
+            }
+            let added = use_tool(s, "set_model_alias", r#"{"alias":"A \"model\"","target_model":"test/m1"}"#)
+            assert !json_field(added, ["config_version"]).is_empty()
+            assert json_field(use_tool(s, "list_model_aliases", "{}"), ["aliases", "0", "target_model"]) == "test/m1"
+            let model = r#"{"model":"A \"model\""}"#
+            assert json_field(use_tool(s, "explain_route", model), ["model"]) == "test/m1"
+            assert json_field(use_tool(s, "get_routing_graph", model), ["models", "0", "model"]) == "test/m1"
+            let checked = use_tool(s, "check_access", model)
+            assert json_field(checked, ["ok"]) == "true" && json_field(checked, ["model"]) == "test/m1"
+            let _ = use_tool(s, "set_model_alias", r#"{"alias":"blocked","target_model":"test/blocked"}"#)
+            let _ = use_tool(s, "set_model_alias", r#"{"alias":"test/blocked","target_model":"test/m1"}"#)
+            let blocked = use_tool(s, "check_access", r#"{"model":"blocked"}"#)
+            assert json_field(blocked, ["model"]) == "test/blocked" && json_field(blocked, ["excluded", "0", "reason"]) == "rule_denied"
+            let remove = r#"{"alias":"A \"model\""}"#
+            assert !use_tool(s, "remove_model_alias", remove).starts_with("refused")
+            assert use_tool(s, "remove_model_alias", remove).starts_with("refused")
+            assert use_tool(s, "explain_route", model).starts_with("refused")
+        }?
+    }
+}

@@ -25,7 +25,8 @@ priv fn bench_table() -> RoutingTable {
             billing: if i < 4 { .Subscription } else { .Paid }
         })
     }
-    RoutingTable.with_catalog(move list, []) ?? RoutingTable { connections: [], indices: Map.new() }
+    let key = std.crypto.SipKey.from_bytes([7u8; 16])
+    RoutingTable.with_catalog(move list, [], key) ?? RoutingTable { connections: [], indices: Map.new(), aliases: std.SecureMap.with_key<str, str>(key) }
 }
 
 /// 先頭の 2 接続が停止中。主経路が定額なので、従量課金の 8 接続は除外される。

@@ -62,6 +62,20 @@ pub fn run_tool(state: ToolState, hub: vamp.store.Hub, auth: vamp.auth.AuthManag
                 mcp.Tool.Result.structured(applied(hub, .Some(a.id.clone()), now)?)?
             }
             "set_routing_policy" => mcp.Tool.Result.structured(policy_tool(state, hub, std.json.decode<SetPolicyArgs>(args)?, by)?)?
+            "list_model_aliases" => {
+                let _ = std.json.decode<NoArgs>(args)?
+                mcp.Tool.Result.structured(ModelAliasesOut { aliases: vamp.store.list_model_aliases()? })?
+            }
+            "set_model_alias" => {
+                let a = std.json.decode<SetModelAliasArgs>(args)?
+                vamp.store.set_model_alias(a.alias, a.target_model, by)?
+                mcp.Tool.Result.structured(AliasChangeOut { alias: move a.alias, config_version: hub.reload(now)? })?
+            }
+            "remove_model_alias" => {
+                let a = std.json.decode<RemoveModelAliasArgs>(args)?
+                vamp.store.remove_model_alias(a.alias, by)?
+                mcp.Tool.Result.structured(AliasChangeOut { alias: move a.alias, config_version: hub.reload(now)? })?
+            }
             "get_routing_graph" => mcp.Tool.Result.structured(graph_view(hub, std.json.decode<GraphArgs>(args)?.model)?)?
             "explain_route" => mcp.Tool.Result.structured(explain_view(hub, std.json.decode<ExplainArgs>(args)?, now)?)?
             "check_access" => {
@@ -87,6 +101,10 @@ pub fn run_tool(state: ToolState, hub: vamp.store.Hub, auth: vamp.auth.AuthManag
         Refusal { message } => fail Refusal { message }
         // 項目名と期待した型だけで、送られた値は入らない。
         std.json.Bad { field, expected, .. } => fail refuse(if field is .Some(f) { "Invalid argument `$f`: expected $expected." } else { "Invalid arguments: expected $expected." })
+        vamp.store.RepoError.NotFound if name == "remove_model_alias" => fail refuse("There is no such model alias.")
+        vamp.store.RepoError.OutOfRange("alias") => fail refuse("Use 1–256 printable ASCII characters without leading or trailing spaces.")
+        vamp.store.RepoError.OutOfRange("target_model") => fail refuse("Use a valid provider/model ID for the target.")
+        vamp.store.RepoError.OutOfRange("model_aliases") => fail refuse("The model alias limit has been reached.")
         vamp.store.RepoError.NotFound => fail refuse("There is no connection or credential with this ID.")
         vamp.store.RepoError.AlreadyExists => fail refuse("This ID is already in use.")
         vamp.store.RepoError.InvalidId => fail refuse("An ID may contain only letters, digits, `-`, `_` and `.`, and must start with a letter or digit.")
@@ -431,6 +449,7 @@ priv fn complete_login_tool(state: ToolState, hub: vamp.store.Hub, auth: vamp.au
 /// 進行中の `check_access`。1 回の送信ごとに戻るので、呼び出し側が進捗を知らせられる。終わったら `finish` する。
 pub linear struct Check {
     priv probe: vamp.proxy.Probe
+    priv requested: str
     priv only: Option<str>
     priv attempts: Vec<vamp.proxy.ProbeAttempt>
 }
@@ -439,7 +458,7 @@ pub fn begin_check(hub: vamp.store.Hub, a: CheckArgs) -> Check needs { std.sys.C
     if a.connection_id.is_none() && a.model.is_none() { fail refuse("Give `connection_id`, `model` or both.") }
     let model = a.model ?? default_model(hub, a.connection_id ?? "")?
     let probe = vamp.proxy.start_probe(hub, model, a.connection_id) catch { e => fail if a.connection_id.is_some() && e is .Unknown { refuse("There is no such connection, or the model name is unknown.") } else { model_refusal(e) } }
-    Check { probe: move probe, only: a.connection_id.clone(), attempts: [] }
+    Check { probe: move probe, requested: model.clone(), only: a.connection_id.clone(), attempts: [] }
 }
 
 pub fn Check.step(mut c: Check, hub: vamp.store.Hub, timeouts: vamp.proxy.Timeouts) -> Option<AttemptOut>
@@ -451,7 +470,7 @@ pub fn Check.step(mut c: Check, hub: vamp.store.Hub, timeouts: vamp.proxy.Timeou
 }
 
 pub fn Check.finish(move c: Check, hub: vamp.store.Hub) -> CheckOut needs { std.sys.Clock } {
-    let Check { probe, only, attempts } = move c
+    let Check { probe, requested, only, attempts } = move c
     let model = probe.model()
     probe.finish(hub)
     let out = CheckOut { ok: false, model: model.clone(), connection_id: .None, response_model: .None, latency_ms: .None, attempts: [attempt_view(t) for t in attempts], excluded: [] }
@@ -463,7 +482,8 @@ pub fn Check.finish(move c: Check, hub: vamp.store.Hub) -> CheckOut needs { std.
         if !t.response_model.is_empty() { out.response_model = .Some(t.response_model.clone()) }
     }
     if attempts.is_empty() {
-        let input = vamp.store.RouteInput { model, input_tokens: 0, max_output_tokens: 1, only }
+        // 転送先の ID 自体に別名が登録されていても二重に解決しない。
+        let input = vamp.store.RouteInput { model: requested, input_tokens: 0, max_output_tokens: 1, only }
         if (try hub.explain_route(input, vamp.store.now_ms())) is .Ok(e) { out.excluded = excluded_view(e.excluded) }
     }
     out
@@ -485,7 +505,8 @@ priv fn default_model(hub: vamp.store.Hub, id: str) -> str fails { Refusal } {
         let found: Option<str> = .None
         let lowest: u64 = 0
         for model in snap.models {
-            let session = snap.table.begin_only(i, vamp.core.RouteRequest { model: model.clone() })
+            let canonical = snap.table.resolve_model(model) ?? continue
+            let session = snap.table.begin_only(i, vamp.core.RouteRequest { model: move canonical })
             let .Some(target) = session.target(i) else { continue }
             let price = if target.pricing is .Some(p) { p.base.output } else { std.u64.MAX }
             if found.is_none() || price < lowest {

@@ -30,6 +30,10 @@ pub fn execute(command: Command) -> u8
                 usage(args)?
                 0
             }
+            .Alias { args } => {
+                aliases(args.command)?
+                0
+            }
             .Graph { args } => {
                 graph(args)?
                 0
@@ -163,4 +167,24 @@ priv fn check(a: CheckArgs) -> u8
     let r = read_result<vamp.mcp.CheckOut>(replies[0])?
     if a.json { say(replies[0]) } else { for line in check_lines(r, vamp.store.now_ms()) { say(line) } }
     if r.ok { 0 } else { 1 }
+}
+
+priv fn aliases(command: AliasCommand)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Unix, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { Problem } {
+    let (call, live, port, json, db, key) = match command {
+        .List(a) => (tool_call("list_model_aliases", vamp.mcp.NoArgs {}), a.live, a.port, a.json, a.db.clone(), a.key_file.clone())
+        .Set(a) => (tool_call("set_model_alias", vamp.mcp.SetModelAliasArgs { alias: a.alias.clone(), target_model: a.target_model.clone() }), a.live, a.port, a.json, a.db.clone(), a.key_file.clone())
+        .Remove(a) => (tool_call("remove_model_alias", vamp.mcp.RemoveModelAliasArgs { alias: a.alias.clone() }), a.live, a.port, a.json, a.db.clone(), a.key_file.clone())
+    }
+    let replies = if live { run_live(port, [call])? } else { run_direct(paths_of(db, key)?, "", [call])? }
+    if json { say(replies[0]); return }
+    match command {
+        .List(_) => {
+            let rows = read_result<vamp.mcp.ModelAliasesOut>(replies[0])?.aliases
+            if rows.is_empty() { say("No model aliases.") }
+            for row in rows { say("${row.alias} → ${row.target_model}") }
+        }
+        .Set(a) => say("${a.alias} → ${a.target_model}")
+        .Remove(a) => say("Removed ${a.alias}.")
+    }
 }

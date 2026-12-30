@@ -31,6 +31,9 @@ pub fn tools() -> Vec<mcp.Tool> fails { mcp.Error } {
         tool<SetPriorityArgs, ChangeOut>("set_priority", "Move an account in the priority order. 0 is the highest.", .Change)?
         tool<SetStateArgs, ChangeOut>("set_connection_state", "Activate, deactivate, pause (optionally for a limited time) or resume an account.", .Change)?
         tool<SetPolicyArgs, PolicyOut>("set_routing_policy", "Change the selection mode, the failure cooldown and sticky conversations. Omitted fields keep their value.", .Change)?
+        tool<NoArgs, ModelAliasesOut>("list_model_aliases", "List registered model aliases and their provider/model targets in name order.", .Read)?
+        tool<SetModelAliasArgs, AliasChangeOut>("set_model_alias", "Add or replace an exact model alias. It takes precedence over built-in names immediately.", .Change)?
+        tool<RemoveModelAliasArgs, AliasChangeOut>("remove_model_alias", "Remove a model alias and restore normal model resolution immediately.", .Destroy)?
         tool<GraphArgs, GraphOut>("get_routing_graph", "Show the primary and fallback route of catalog models or one specified model with healthy accounts and default CEL inputs.", .Read)?
         tool<ExplainArgs, RouteOut>("explain_route", "Evaluate CEL with request attributes and explain route order, upstream IDs and exclusions. Sends nothing.", .Read)?
         tool<CheckArgs, CheckOut>("check_access", "Send a tiny live request to one account, or through the normal routing of a model, and report who answered. Counts toward usage and budgets.", .Network)?
