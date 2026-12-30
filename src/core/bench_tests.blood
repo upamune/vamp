@@ -25,8 +25,7 @@ priv fn bench_table() -> RoutingTable {
             billing: if i < 4 { .Subscription } else { .Paid }
         })
     }
-    // 優先度順に並べてあるので、検証と並べ替えを通さずに組み立てる。
-    RoutingTable { connections: list }
+    RoutingTable.with_catalog(move list, []) ?? RoutingTable { connections: [], indices: Map.new() }
 }
 
 /// 先頭の 2 接続が停止中。主経路が定額なので、従量課金の 8 接続は除外される。
@@ -166,4 +165,32 @@ pub fn bench_reply_messages_to_chat(mut b: std.perf.Bencher) -> u64 {
         if out is .Some(o) { acc = acc.wrapping_add(o.len()) }
     }
     acc.black_box()
+}
+
+/// ツール呼び出しと結果が 500 組ある会話履歴。
+pub fn bench_tool_history(mut b: std.perf.Bencher) -> u64 {
+    let body = std.bytes.Bytes.new()
+    body.push_str(r#"{"model":"test/m","messages":["#)
+    for i in 0..500 {
+        if i > 0 { body.push_str(",") }
+        body.push_str(r#"{"role":"assistant","tool_calls":[{"type":"function","id":"ID","function":{"name":"read","arguments":"{}"}}]},{"role":"tool","tool_call_id":"ID","content":"{}"}"#.replace("ID", "call_$i"))
+    }
+    body.push_str("]}")
+    let info = inspect_request(.OpenAiChat, body.view_of(), .None) ?? return 0
+    let n: u64 = 0
+    while b.step() {
+        let sent = upstream_body(.OpenAiChat, .GoogleGenAi, body.view_of(), info, "m") ?? return 0
+        n = n.wrapping_add(sent.len())
+    }
+    n.black_box()
+}
+
+pub fn bench_catalog_list(mut b: std.perf.Bencher) -> u64 {
+    let table = bench_table()
+    let n: u64 = 0
+    while b.step() {
+        let ids = [r.model.clone() for r in table.build_routing_graph()]
+        n = n.wrapping_add(ids.len())
+    }
+    n.black_box()
 }

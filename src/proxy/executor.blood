@@ -57,7 +57,7 @@ pub fn execute(hub: vamp.store.Hub, mut socket: http.Socket, req: http.Request, 
     }
     run.route_and_send(hub, mut socket, req, timeouts)
     run.event.latency_ms = elapsed_ms(started_ns)
-    let _ = hub.record_usage(run.event.clone())
+    let _ = hub.record_usage(move run.event)
 }
 
 priv fn elapsed_ms(since_ns: u64) -> u64 needs { std.sys.Clock } { std.sys.Clock.now().saturating_sub(since_ns) / 1_000_000 }
@@ -142,21 +142,22 @@ priv fn Run.attempt(mut run: Run, hub: vamp.store.Hub, mut socket: http.Socket, 
     run.event.upstream_model = target.upstream_model.clone()
     run.event.fallback_count = ticket.fallback_count
     let backend = vamp.core.backend_of(target.protocol, target.base_url)
-    let body = try {
-        vamp.core.fit_backend(backend, vamp.core.upstream_body(run.protocol, target.protocol, req.body_bytes(), run.info, target.upstream_model)?)?
-    } catch {
-        vamp.core.ProtocolError.Malformed(field) | vamp.core.ProtocolError.Unsupported(field) => {
-            hub.cancel(move ticket, vamp.store.now_ms())
-            return .Missed(.Inexpressible(field))
-        }
-    }
     let passed = passed_headers(run.protocol, target.protocol) { name => req.header(name) }
     // Codex はストリームでしか返さない。クライアントが望まなければ、こちらでまとめる。
     let streamed = run.info.stream || backend is .Codex
     let version: u64 = 0
     let t = move ticket
     loop {
-        let failure: vamp.core.Failure = match move (try open_with_auth(target, backend, body, streamed, passed, timeouts, mut version)) {
+        // 本文は送信側に渡し、OAuth 更新後の再送時にだけ作り直す。
+        let body = try {
+            vamp.core.fit_backend(backend, vamp.core.upstream_body(run.protocol, target.protocol, req.body_bytes(), run.info, target.upstream_model)?)?
+        } catch {
+            vamp.core.ProtocolError.Malformed(field) | vamp.core.ProtocolError.Unsupported(field) => {
+                hub.cancel(move t, vamp.store.now_ms())
+                return .Missed(.Inexpressible(field))
+            }
+        }
+        let failure: vamp.core.Failure = match move (try open_with_auth(target, backend, move body, streamed, passed, timeouts, mut version)) {
             .Ok(stream) => {
                 let now = vamp.store.now_ms()
                 let limits = limits_of(stream, now)
@@ -198,7 +199,7 @@ priv fn Run.attempt(mut run: Run, hub: vamp.store.Hub, mut socket: http.Socket, 
 }
 
 /// `version` には、送った認証の `Grant.version` を入れる。
-priv fn open_with_auth(target: vamp.store.Target, backend: vamp.core.Backend, body: std.bytes.Bytes, stream: bool, passed: [vamp.core.HeaderField], timeouts: Timeouts, mut version: u64) -> http.HttpStream
+priv fn open_with_auth(target: vamp.store.Target, backend: vamp.core.Backend, move body: std.bytes.Bytes, stream: bool, passed: [vamp.core.HeaderField], timeouts: Timeouts, mut version: u64) -> http.HttpStream
     needs { AuthProvider, http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SendError } {
     version = 0
     let grant = AuthProvider.grant(target) catch {
@@ -208,8 +209,8 @@ priv fn open_with_auth(target: vamp.store.Target, backend: vamp.core.Backend, bo
     version = grant.version
     let sent = if backend is .CodeAssist {
         // 読めない本文は、ここに来る前に断っている。
-        try { vamp.core.code_assist_body(body.view_of(), target.upstream_model, grant.project)? } catch { std.json.Bad { .. } => body.clone() }
-    } else { body.clone() }
+        try { vamp.core.code_assist_body(body.view_of(), target.upstream_model, grant.project)? } catch { std.json.Bad { .. } => move body }
+    } else { move body }
     open_upstream(target, move grant, move sent, stream, passed, timeouts)?
 }
 
@@ -321,9 +322,9 @@ priv fn Run.relay_reply(
     }
     let usage: Option<vamp.core.TokenUsage> = .None
     let body: Option<std.bytes.Bytes> = .None
-    if raw is .Some(bytes) {
+    if move raw is .Some(bytes) {
         usage = vamp.core.read_usage(upstream, bytes.view_of())
-        body = if upstream == run.protocol { .Some(bytes.clone()) }
+        body = if upstream == run.protocol { .Some(move bytes) }
             else { (try vamp.core.downstream_body(run.protocol, upstream, bytes.view_of(), run.info.model, vamp.store.now_ms())).ok() }
     }
     run.bill(t, usage)

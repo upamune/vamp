@@ -12,6 +12,8 @@ pub struct Snapshot {
     pub version: u64
     /// 検証済みの CEL 式もこの版に属する。
     pub table: vamp.core.RoutingTable
+    /// 既定の入力で主経路のあるカタログのモデル。稼働状態には依存しない。
+    pub models: Vec<str>
     /// 添字は `table` と同じ。
     pub meta: Vec<ConnectionMeta>
     pub settings: RoutingSettings
@@ -40,8 +42,9 @@ pub fn Hub.open(now_ms: u64) -> Hub needs { sql.Db, std.sys.Random } fails { sql
     let last_id = last_event_id()?
     let runtime = new_runtime(key, data.settings)
     reconcile(mut runtime, data, now_ms)
+    let models = data.table.catalog_models()
     Hub {
-        current: std.sync.Mutex.new(std.sync.Shared.new(snapshot_of(move data, 1)))
+        current: std.sync.Mutex.new(std.sync.Shared.new(snapshot_of(move data, 1, move models)))
         runtime: std.sync.Mutex.new(move runtime)
         reload_gate: std.sync.Mutex.new(1)
         queue: std.sync.Channel.new(QUEUE_CAPACITY)
@@ -71,12 +74,14 @@ pub fn Hub.snapshot(h: Hub) -> std.sync.Shared<Snapshot> { h.current.with { mut 
 pub fn Hub.reload(h: Hub, now_ms: u64) -> u64 needs { sql.Db } fails { sql.Error, RepoError } {
     h.reload_gate.with { mut version =>
         let data = load_snapshot_data(now_ms)?
+        // CEL の評価中は稼働状態のロックを取らない。
+        let models = data.table.catalog_models()
         version += 1
         let next = version
         h.runtime.with { mut r =>
             reconcile(mut r, data, now_ms)
             // 稼働状態と設定が食い違って見えないよう、同じロックの中で差し替える。
-            let fresh = std.sync.Shared.new(snapshot_of(move data, next))
+            let fresh = std.sync.Shared.new(snapshot_of(move data, next, move models))
             let old = h.current.with { mut s => std.mem.replace(mut s, move fresh) }
             std.sync.Shared.release(move old)
         }
@@ -99,7 +104,7 @@ pub fn Hub.reload_if_due(h: Hub, now_ms: u64) -> bool needs { sql.Db } fails { s
     true
 }
 
-priv fn snapshot_of(move d: SnapshotData, version: u64) -> Snapshot {
+priv fn snapshot_of(move d: SnapshotData, version: u64, move models: Vec<str>) -> Snapshot {
     let SnapshotData { table, meta, settings, resumes_at_ms, revision, .. } = move d
-    Snapshot { version, table, meta, settings, resumes_at_ms, revision }
+    Snapshot { version, table, models, meta, settings, resumes_at_ms, revision }
 }

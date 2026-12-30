@@ -18,7 +18,7 @@ priv enum Block {
     Thinking { text: str, signature: str }
     /// `arguments` は JSON のオブジェクト。
     ToolCall { id: str, name: str, arguments: str }
-    ToolResult { id: str, name: str, content: str, is_error: bool }
+    ToolResult { id: str, content: str, is_error: bool }
 }
 
 @derive(Eq, Show)
@@ -106,14 +106,6 @@ priv fn Chat.check_choice(c: Chat) fails { ProtocolError } {
         _ => true
     }
     if !ok { fail .Unsupported("tool_choice") }
-}
-
-/// 履歴から、呼び出し ID に対応するツール名を引く。
-priv fn Chat.tool_name(c: Chat, id: str) -> Option<view str> from { c } {
-    for t in c.turns {
-        for b in t.blocks { if b is .ToolCall { id: call, name, .. } && call == id { return .Some(name) } }
-    }
-    .None
 }
 
 /// 本文が文字列か、`text` を持つ部品の配列。
@@ -249,9 +241,8 @@ priv fn read_chat(v: std.json.Value) -> Chat fails { ProtocolError } {
             }
             "tool" => {
                 let id = str_of(m, "tool_call_id").to_owned()
-                let name = if c.tool_name(id) is .Some(s) { s.to_owned() } else { "" }
                 let text = if content is .Some(x) { plain_text(x, "messages")? } else { "" }
-                c.add(.User, .ToolResult { id, name, content: text, is_error: false })
+                c.add(.User, .ToolResult { id, content: text, is_error: false })
             }
             _ => fail ProtocolError.Malformed("role")
         }
@@ -402,9 +393,8 @@ priv fn read_responses_item(mut c: Chat, item: std.json.Value) fails { ProtocolE
         }
         "function_call_output" | "custom_tool_call_output" => {
             let id = str_of(item, "call_id").to_owned()
-            let name = if c.tool_name(id) is .Some(s) { s.to_owned() } else { "" }
             let text = if present(item, "output") is .Some(x) { plain_text(x, "output")? } else { "" }
-            c.add(.User, .ToolResult { id, name, content: text, is_error: false })
+            c.add(.User, .ToolResult { id, content: text, is_error: false })
         }
         "reasoning" | "web_search_call" | "file_search_call" | "code_interpreter_call" | "image_generation_call" => {}
         _ => fail ProtocolError.Unsupported("input")
@@ -533,7 +523,6 @@ priv fn read_messages_media(b: std.json.Value) -> Block fails { ProtocolError } 
 /// 結果の中の画像を置けない形式が多いので、結果の直後に並べる。
 priv fn read_tool_result(mut c: Chat, b: std.json.Value) fails { ProtocolError } {
     let id = str_of(b, "tool_use_id").to_owned()
-    let name = if c.tool_name(id) is .Some(s) { s.to_owned() } else { "" }
     let text = ""
     let media: Vec<Block> = []
     if present(b, "content") is .Some(content) {
@@ -548,7 +537,7 @@ priv fn read_tool_result(mut c: Chat, b: std.json.Value) fails { ProtocolError }
             }
         }
     }
-    c.add(.User, .ToolResult { id, name, content: text, is_error: is_true(b, "is_error") })
+    c.add(.User, .ToolResult { id, content: text, is_error: is_true(b, "is_error") })
     for m in move media { c.add(.User, m) }
 }
 
@@ -601,7 +590,7 @@ priv fn read_gemini(v: std.json.Value) -> Chat fails { ProtocolError } {
                 }
                 if id.is_empty() { fail .Malformed("functionResponse") }
                 let text = if present(r, "response") is .Some(x) { x.encode() } else { "" }
-                c.add(.User, .ToolResult { id, name, content: text, is_error: false })
+                c.add(.User, .ToolResult { id, content: text, is_error: false })
             }
             else if present(p, "executableCode").is_some() || present(p, "codeExecutionResult").is_some() {}
             else { fail ProtocolError.Unsupported("parts") }
@@ -802,7 +791,7 @@ priv fn write_chat_assistant(mut w: std.json.Writer, blocks: [Block]) {
 priv fn write_chat_user(mut w: std.json.Writer, blocks: [Block]) {
     let rest: u64 = 0
     for b in blocks {
-        let .ToolResult { id, content, is_error, .. } = b else {
+        let .ToolResult { id, content, is_error } = b else {
             rest += 1
             continue
         }
@@ -1023,7 +1012,7 @@ priv fn write_responses_turn(mut w: std.json.Writer, t: Turn) {
                 w.field_str("arguments", arguments)
                 w.end_object()
             }
-            .ToolResult { id, content, is_error, .. } => {
+            .ToolResult { id, content, is_error } => {
                 w.begin_object()
                 w.field_str("type", "function_call_output")
                 w.field_str("call_id", id)
@@ -1220,7 +1209,7 @@ priv fn write_messages_turn(mut w: std.json.Writer, t: Turn) {
                 w.field_str("name", name)
                 put_json(mut w, "input", arguments)
             }
-            .ToolResult { id, content, is_error, .. } => {
+            .ToolResult { id, content, is_error } => {
                 w.field_str("type", "tool_result")
                 w.field_str("tool_use_id", claude_id(id))
                 w.field_str("content", content)
@@ -1272,7 +1261,9 @@ priv fn write_gemini(mut w: std.json.Writer, c: Chat, model: str) fails { Protoc
     }
     w.key("contents")
     w.begin_array()
-    for t in c.turns { write_gemini_turn(mut w, t)? }
+    // 名前による照合が必要なのは Gemini への変換だけ。同一 ID は先に現れた呼び出しを使う。
+    let calls: Map<str, str> = Map.new()
+    for t in c.turns { write_gemini_turn(mut w, t, mut calls)? }
     w.end_array()
     if !c.tools.is_empty() {
         w.key("tools")
@@ -1335,7 +1326,7 @@ priv fn write_gemini_effort(mut w: std.json.Writer, e: Effort, name: str) {
     w.end_object()
 }
 
-priv fn write_gemini_turn(mut w: std.json.Writer, t: Turn) fails { ProtocolError } {
+priv fn write_gemini_turn(mut w: std.json.Writer, t: Turn, mut calls: Map<str, str>) fails { ProtocolError } {
     w.begin_object()
     w.field_str("role", if t.speaker is .User { "user" } else { "model" })
     w.key("parts")
@@ -1353,7 +1344,8 @@ priv fn write_gemini_turn(mut w: std.json.Writer, t: Turn) fails { ProtocolError
                 w.end_object()
             }
             .ImageUrl(_) => fail ProtocolError.Unsupported("image_url")
-            .ToolCall { name, arguments, .. } => {
+            .ToolCall { id, name, arguments } => {
+                if calls.get_view(id).is_none() { calls.insert(id.clone(), name.clone()) }
                 w.key("functionCall")
                 w.begin_object()
                 w.field_str("name", name)
@@ -1361,8 +1353,8 @@ priv fn write_gemini_turn(mut w: std.json.Writer, t: Turn) fails { ProtocolError
                 w.end_object()
                 w.field_str("thoughtSignature", FOREIGN_SIGNATURE)
             }
-            .ToolResult { name, content, is_error, .. } => {
-                // 名前で対応させるので、呼び出しのない結果は送れない。
+            .ToolResult { id, content, is_error } => {
+                let .Some(name) = calls.get_view(id) else { fail ProtocolError.Malformed("tool_call_id") }
                 if name.is_empty() { fail ProtocolError.Malformed("tool_call_id") }
                 w.key("functionResponse")
                 w.begin_object()

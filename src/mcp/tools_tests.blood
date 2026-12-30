@@ -225,3 +225,20 @@ test "settings changed by another process are noticed" {
         }
     }
 }
+
+test "the models endpoint follows snapshot changes and includes paused primaries" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        with_site([]) { s =>
+            let request = "GET /v1/models HTTP/1.1\r\nhost: 127.0.0.1\r\nauthorization: Bearer $CLIENT\r\n\r\n"
+            assert field(vamp.proxy.call(s.port, request), ["first_id"]) == "openai/gpt-6.2-sol"
+            let _ = use_tool(s, "remove_connection", r#"{"id":"b"}"#)
+            let _ = use_tool(s, "set_connection_state", r#"{"id":"a","action":"pause"}"#)
+            assert field(vamp.proxy.call(s.port, request), ["last_id"]) == "openai/gpt-6.2-sol"
+            let _ = use_tool(s, "set_connection_state", r#"{"id":"a","action":"deactivate"}"#)
+            assert field(vamp.proxy.call(s.port, request), ["data"]) == "[]"
+            let _ = use_tool(s, "update_connection", r#"{"id":"a","routing_rule":"model == 'anthropic/claude-opus-5-6'"}"#)
+            let _ = use_tool(s, "set_connection_state", r#"{"id":"a","action":"activate"}"#)
+            assert field(vamp.proxy.call(s.port, request), ["first_id"]) == "anthropic/claude-opus-5-6"
+        }?
+    }
+}

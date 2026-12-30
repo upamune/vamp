@@ -285,6 +285,7 @@ test "the graph evaluates CEL on catalog models with default inputs" {
     let t = table_of([mapped(conn(0, .Subscription), "!stream && model.startsWith('anthropic/claude-opus-')")?, mapped(conn(1, .Paid), "provider == 'openai'")?])?
     let graph = t.build_routing_graph()
     let models = [e.model.clone() for e in graph]
+    assert t.catalog_models() == models
     assert models.contains(MODEL) && models.contains("openai/gpt-6.2-sol")
     assert !models.contains("google/gemini-helium")
     for e in graph { assert e.primary.is_some() && e.routes.len() == 1 }
@@ -412,7 +413,7 @@ priv fn runtime_of(w: RouteWorld, ignore_cooldown: bool) -> Vec<AccountRuntime> 
 
 /// 使えない接続を無効化した表から主経路を決める、誤った実装。
 priv fn begin_from_available(t: RoutingTable, w: RouteWorld) -> RouteSession {
-    let filtered = RoutingTable { connections: t.connections.clone() }
+    let filtered = t.clone()
     for i in 0..w.cooldowns.len() { if !is_up(w, i) || bit(w.tried, i) { filtered.connections[i].state = .Disabled } }
     filtered.begin(RouteRequest { model: MODEL, max_output_tokens: 1 })
 }
@@ -487,7 +488,8 @@ priv fn RouteModel.fail_in_flight(m: RouteModel, mut w: RouteWorld, f: Failure) 
     if m.fault is .ForgetAttempts { s.tried_len = 0 }
     if m.fault is .PolicyPerRetry {
         let again = begin_from_available(sc.table, w)
-        s = RouteSession { primary: again.primary, flat_primary: again.flat_primary, policy: again.policy, ..s }
+        // 誤って再評価した結果には、定額保護で評価を省いた従量課金先も含まれる。
+        s = RouteSession { targets: move again.targets, primary: again.primary, flat_primary: again.flat_primary, policy: again.policy, ..s }
     }
     w.session = .Some(s)
 }
@@ -672,6 +674,15 @@ priv fn routes_are_sound(mut t: std.Tape) -> bool {
     let req = RouteRequest { model: MODEL, max_output_tokens: t.uint_span(0, 5) }
     let e = table.explain_route(runtime, req, NOW, Selection { mode, sticky })
 
+    // 除外理由のために全件を評価した経路説明と、送信時の選択は再試行まで一致する。
+    let session = table.begin(req)
+    if session.policy != e.policy { return false }
+    for route in e.routes {
+        let .Ok(d) = try table.next_dispatch(runtime, mut session, Selection { mode, sticky }, NOW) else { return false }
+        if table.index_of(route.connection) != .Some(d.connection) || d.reason != route.reason { return false }
+    }
+    if (try table.next_dispatch(runtime, mut session, Selection { mode, sticky }, NOW)).is_ok() { return false }
+
     // 主経路は、設定だけから決まる。
     let head: Option<u64> = .None
     for i in 0..table.len() {
@@ -779,4 +790,19 @@ test "user prices override the catalog but not the connection" {
     // 単価を足しただけでは、接頭辞のない名前をそのモデルとは解釈しない。
     assert (try resolve_model("tiny")).err() == .Some(.Unknown)
     assert price(table_of([conn(0, .Paid)])?, 0, MODEL) == catalog_pricing("", MODEL)
+}
+
+test "only dispatch skips paid targets after a protected first match" {
+    let t = table_of([
+        mapped(conn(0, .Paid), "false")?, in_state(conn(1, .Credits), .Paused),
+        conn(2, .Paid), mapped(conn(3, .Paid), "false")?, conn(4, .Free), conn(5, .Subscription),
+    ])?
+    let req = RouteRequest { model: MODEL }
+    let s = t.begin(req)
+    assert s.primary == .Some(1) && s.policy == .Denied && s.target(2).is_none()
+    assert t.begin_only(2, req).target(2).is_some()
+    assert why(t, healthy(6), ask(.Order), "c2") == .Some(.PaidFallbackDenied)
+    assert why(t, healthy(6), ask(.Order), "c3") == .Some(.RuleDenied)
+    assert t.next_dispatch(healthy(6), mut s, ask(.Order), NOW)?.connection == 4
+    assert t.next_dispatch(healthy(6), mut s, ask(.Order), NOW)?.connection == 5
 }

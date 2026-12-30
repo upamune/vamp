@@ -82,15 +82,15 @@ priv fn Probe.send(mut p: Probe, hub: vamp.store.Hub, move ticket: vamp.store.Ti
     let target = ticket.target.clone()
     let backend = vamp.core.backend_of(target.protocol, target.base_url)
     let t = move ticket
-    let built = try upstream_probe(p, backend, target)
-    let .Ok(body) = move built else {
-        hub.cancel(move t, vamp.store.now_ms())
-        out.error = .Some(.BadRequest)
-        return
-    }
     let version: u64 = 0
     loop {
-        let failure: vamp.core.Failure = match move (try open_with_auth(target, backend, body, backend is .Codex, [], timeouts, mut version)) {
+        let built = try upstream_probe(p, backend, target)
+        let .Ok(body) = move built else {
+            hub.cancel(move t, vamp.store.now_ms())
+            out.error = .Some(.BadRequest)
+            return
+        }
+        let failure: vamp.core.Failure = match move (try open_with_auth(target, backend, move body, backend is .Codex, [], timeouts, mut version)) {
             .Ok(stream) => {
                 let now = vamp.store.now_ms()
                 let limits = limits_of(stream, now)

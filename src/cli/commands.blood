@@ -91,8 +91,11 @@ priv fn status(a: StatusArgs)
     let limits = read_result<vamp.mcp.LimitsReport>(replies[1])?.connections
     if all.is_empty() { say("No accounts. Register one with `vamp login` or `vamp import`.") }
     let now = vamp.store.now_ms()
+    let by_id: Map<str, u64> = Map.new()
+    for i in 0..limits.len() { by_id.insert(limits[i].connection_id.clone(), i) }
     for c in all {
-        for l in limits { if l.connection_id == c.id { for line in status_lines(c, l, now) { say(line) } } }
+        let .Some(i) = by_id.lookup(c.id) else { continue }
+        for line in status_lines(c, limits[i], now) { say(line) }
     }
     if !a.live && !all.is_empty() { say("Cooldowns and requests in flight are known only to the running gateway. Use `--live` to see them.") }
 }

@@ -72,9 +72,9 @@ pub fn Relay.end(mut r: Relay) {
         r.take_event(0, end)
         r.pending.consume(end)
     }
-    if !r.is_over() && r.has_whole_tail() {
+    if !r.is_over() && !r.pending.is_empty() {
         r.pending.push_str("\n\n")
-        r.take_event(0, r.pending.len())
+        if r.has_whole_tail() { r.take_event(0, r.pending.len()) }
     }
     r.converter.end_of_input(mut r.events)
     r.write_events()
@@ -197,11 +197,8 @@ priv fn Relay.write_events(mut r: Relay) {
 
 /// 空行で終わっていない残りが、途中で切れていないイベントか。
 priv fn Relay.has_whole_tail(r: Relay) -> bool {
-    if r.pending.is_empty() { return false }
     let probe = http.SseParser.new()
-    let tail = r.pending.clone()
-    tail.push_str("\n\n")
     let at: u64 = 0
-    let step = try probe.step(tail.view_of(), mut at)
+    let step = try probe.step(r.pending.view_of(), mut at)
     if step is .Ok(.Some(e)) { e.data.trim_view() == "[DONE]" || (try std.json.Value.parse(e.data)).is_ok() } else { false }
 }

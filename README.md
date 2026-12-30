@@ -348,24 +348,24 @@ These gateway measurements predate CEL routing. Each figure is the median across
 <details>
 <summary><strong>Pure-core and translation microbenchmarks with CEL (<code>blood --json bench --samples 31</code>)</strong></summary>
 
-One run on Linux AMD64 with Blood v0.0.26. Each routing iteration binds one request, evaluates one compiled expression on each of 12 connections and dispatches once. Two accounts are cooling down. The separate policy benchmark starts with the CEL results already available and a flat-rate primary that denies paid fallback. The CEL evaluation benchmark reuses the request bindings.
+One run on Linux AMD64 with Blood v0.0.26 and 31 samples per benchmark. Each routing iteration binds one request and dispatches once. Of 12 connections, the first four are subscriptions and the other eight are paid. Two subscriptions are cooling down. The first matching subscription forbids paid fallback, so dispatch evaluates four CEL expressions. Route explanations still evaluate all 12 to distinguish rule rejection from paid fallback protection. The separate policy benchmark starts with the CEL results already available and a flat-rate primary that denies paid fallback. The CEL evaluation benchmark reuses the request bindings.
 
 | Component | Median | p95 | Heap allocs | Buffer copies | Peak RSS |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| CEL environment and compilation | 330.57 µs | 449.78 µs | 2,004 | 866 | 3.42 MiB |
-| One CEL evaluation | 1.545 µs | 1.884 µs | 3 | 0 | 3.70 MiB |
-| Routing, `order` | 35.01 µs | 60.56 µs | 42 | 0 | 6.02 MiB |
-| Routing, `smart` | 28.63 µs | 39.24 µs | 42 | 0 | 6.07 MiB |
-| Routing, `least-used` | 39.41 µs | 87.96 µs | 42 | 0 | 6.02 MiB |
-| Paid fallback policy after CEL | 4.95 ns | 7.54 ns | 0 | 0 | 6.07 MiB |
-| Budget reserve and settle | 96.59 ns | 111.69 ns | 0 | 0 | 2.79 MiB |
-| Cooldown cycle | 24.49 ns | 41.39 ns | 0 | 0 | 2.66 MiB |
-| Request passthrough (102 KiB) | 364 µs | 1,277 µs | 2 | 0 | 2.96 MiB |
-| Request translation, Messages → Chat (102 KiB) | 457 µs | 663 µs | 1,028 | 140 | 3.63 MiB |
-| Request translation, Messages → Gemini (102 KiB) | 652 µs | 5,287 µs | 988 | 140 | 3.64 MiB |
-| SSE passthrough (1,000 events, 124 KiB) | 0.77 ms | 1.09 ms | 1,016 | 0 | 2.95 MiB |
-| SSE translation, Messages → Chat (1,000 events) | 2.41 ms | 3.36 ms | 8,042 | 0 | 3.29 MiB |
-| SSE translation, Messages → Responses (1,000 events) | 3.03 ms | 8.01 ms | 8,134 | 0 | 3.46 MiB |
+| CEL environment and compilation | 383.94 µs | 444.18 µs | 2,004 | 866 | 3.51 MiB |
+| One CEL evaluation | 1.73 µs | 2.31 µs | 3 | 0 | 3.66 MiB |
+| Routing, `order` | 9.39 µs | 11.66 µs | 18 | 0 | 5.98 MiB |
+| Routing, `smart` | 9.66 µs | 11.32 µs | 18 | 0 | 6.07 MiB |
+| Routing, `least-used` | 9.91 µs | 12.36 µs | 18 | 0 | 6.05 MiB |
+| Paid fallback policy after CEL | 3.45 ns | 4.95 ns | 0 | 0 | 5.89 MiB |
+| Budget reserve and settle | 96.00 ns | 105.51 ns | 0 | 0 | 2.70 MiB |
+| Cooldown cycle | 21.73 ns | 25.67 ns | 0 | 0 | 2.73 MiB |
+| Request passthrough (102 KiB) | 300.21 µs | 341.20 µs | 2 | 0 | 3.05 MiB |
+| Request translation, Messages → Chat (102 KiB) | 467.59 µs | 591.43 µs | 1,028 | 140 | 3.59 MiB |
+| Request translation, Messages → Gemini (102 KiB) | 421.88 µs | 484.61 µs | 988 | 140 | 3.59 MiB |
+| SSE passthrough (1,000 events, 124 KiB) | 733.79 µs | 1.10 ms | 1,016 | 0 | 3.03 MiB |
+| SSE translation, Messages → Chat (1,000 events) | 2.14 ms | 2.89 ms | 8,042 | 0 | 3.25 MiB |
+| SSE translation, Messages → Responses (1,000 events) | 2.22 ms | 3.19 ms | 8,134 | 0 | 3.52 MiB |
 
 Allocation and copy counts are per iteration. Peak RSS is for the benchmark process, including setup.
 

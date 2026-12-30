@@ -67,6 +67,7 @@ pub enum RoutingConfigError { EmptyId, DuplicateId { id: str }, InvalidProvider 
 /// 優先度順に並べた接続の一覧。添字の順が優先順位になる。
 pub struct RoutingTable {
     priv connections: Vec<Connection>
+    priv indices: Map<str, u16>
     /// 組み込みカタログより優先する単価。
     priv catalog: Vec<CatalogEntry> = []
 }
@@ -191,18 +192,17 @@ pub enum ModelError { Invalid, Unknown }
 /// `catalog` は、ユーザーが追加・上書きしたモデルの単価。モデル名の正規化には使わない。
 pub fn RoutingTable.with_catalog(move connections: Vec<Connection>, move catalog: Vec<CatalogEntry>) -> RoutingTable fails { RoutingConfigError } {
     if connections.len() > MAX_CONNECTIONS { fail .TooManyConnections }
-    for i in 0..connections.len() {
-        if connections[i].id.is_empty() { fail .EmptyId }
-        if !is_model_id(connections[i].provider) || connections[i].provider.contains("/") {
-            fail .InvalidProvider(connections[i].id.clone())
-        }
-        for j in 0..i {
-            if connections[i].id == connections[j].id { fail .DuplicateId(connections[i].id.clone()) }
-        }
-    }
     // 同じ優先度でも順序が入力に依存しないよう、ID で決着をつける。
     connections.sort_by { a, b => match a.priority.cmp(b.priority) { .Equal => a.id.cmp(b.id), order => order } }
-    RoutingTable { connections, catalog }
+    let indices: Map<str, u16> = Map.new()
+    for i in 0..connections.len() {
+        let c = connections[i]
+        if c.id.is_empty() { fail .EmptyId }
+        if !is_model_id(c.provider) || c.provider.contains("/") { fail .InvalidProvider(c.id.clone()) }
+        if indices.lookup(c.id).is_some() { fail .DuplicateId(c.id.clone()) }
+        indices.insert(c.id.clone(), i.to_u16())
+    }
+    RoutingTable { connections, indices, catalog }
 }
 
 pub fn RoutingTable.len(t: RoutingTable) -> u64 { t.connections.len() }
@@ -212,37 +212,50 @@ pub fn RoutingTable.connection(t: RoutingTable, index: u16) -> Option<view Conne
 }
 
 pub fn RoutingTable.index_of(t: RoutingTable, id: str) -> Option<u16> {
-    for i in 0..t.connections.len() { if t.connections[i].id == id { return .Some(i.to_u16()) } }
-    .None
+    t.indices.lookup(id)
 }
 
 /// CEL 式からモデル名を列挙することはできない。カタログ外では完全な ID が必要。
 pub fn resolve_model(name: str) -> str fails { ModelError } {
     if !is_model_id(name) { fail .Invalid }
-    if catalog_canonical(name) is .Some(id) { return id.clone() }
+    if move catalog_canonical(name) is .Some(id) { return move id }
     if !name.contains("/") { fail .Unknown }
     name.clone()
 }
 
 /// 課金許可と送信先を、稼働状態や Sticky に触れる前に一度だけ確定する。
 pub fn RoutingTable.begin(t: RoutingTable, req: RouteRequest) -> RouteSession {
-    t.prepare(req, .None)
+    t.prepare(req, .None, false)
 }
 
 /// 管理者による疎通確認だけが、指定接続への課金を明示的に許可できる。
 pub fn RoutingTable.begin_only(t: RoutingTable, index: u16, req: RouteRequest) -> RouteSession {
-    t.prepare(req, .Some(index))
+    t.prepare(req, .Some(index), false)
 }
 
-priv fn RoutingTable.prepare(t: RoutingTable, req: RouteRequest, only: Option<u16>) -> RouteSession {
+/// 除外理由を表示するときだけ、定額保護で選べない従量課金先も評価する。
+pub fn RoutingTable.begin_explanation(t: RoutingTable, req: RouteRequest) -> RouteSession {
+    t.prepare(req, .None, true)
+}
+
+priv fn blocks_paid(c: Connection) -> bool { !(c.billing is .Paid) && !c.allow_paid_fallback }
+
+priv fn RoutingTable.prepare(t: RoutingTable, req: RouteRequest, only: Option<u16>, explain: bool) -> RouteSession {
     let targets = Vec.with_capacity<Option<RouteTarget>>(t.len())
     let input = activation(req)
+    let matched = false
+    let skip_paid = false
     for i in 0..t.len() {
         let c = t.connections[i]
-        if c.state is .Disabled || only is .Some(k) && k.to_u64() != i {
+        if c.state is .Disabled || only is .Some(k) && k.to_u64() != i || skip_paid && c.billing is .Paid {
             targets.push(.None)
         } else if input is .Some(a) {
-            targets.push(t.evaluate_target(c, req.model, a))
+            let target = t.evaluate_target(c, req.model, a)
+            if !matched && target.is_some() {
+                matched = true
+                skip_paid = !explain && blocks_paid(c)
+            }
+            targets.push(move target)
         } else { targets.push(.None) }
     }
     let (primary, flat_primary, policy) = paid_policy(t, targets)
@@ -259,7 +272,7 @@ priv fn paid_policy(t: RoutingTable, targets: [Option<RouteTarget>]) -> (Option<
         if primary.is_none() {
             primary = .Some(i.to_u16())
             flat = !(c.billing is .Paid)
-            if flat && !c.allow_paid_fallback { return (primary, true, .Denied) }
+            if blocks_paid(c) { return (primary, true, .Denied) }
         }
         if c.billing is .Paid {
             let baseline = PaidBaseline { connection: i.to_u16(), pricing: target.pricing, max_multiplier_permille: c.max_cost_multiplier_permille }
@@ -322,6 +335,7 @@ priv fn RoutingTable.select(t: RoutingTable, runtime: [AccountRuntime], s: Route
     for n in 0..t.connections.len() {
         let i = n.to_u16()
         let .Eligible(load) = t.assess(runtime, s, i, now_ms) else { continue }
+        if selection.mode is .Order { return .Some(Pick { connection: i, sticky: false, load }) }
         let rank = rank_of(t.connections[n], runtime[n], s, selection.mode, now_ms)
         // 同順位なら先に見つけた方、つまり優先度の高い方を残す。
         if best.is_none() || rank < best_rank {
@@ -478,10 +492,10 @@ pub struct RouteExplanation {
 
 /// 送信せずに経路を調べる。どの接続も失敗すると仮定し、`next_dispatch` を繰り返して順序を求める。
 pub fn RoutingTable.explain_route(t: RoutingTable, runtime: [AccountRuntime], req: RouteRequest, now_ms: u64, selection: Selection = .{}) -> RouteExplanation {
-    t.explain_session(runtime, t.begin(req), req.model, selection, now_ms)
+    t.explain_session(runtime, t.begin_explanation(req), req.model, selection, now_ms)
 }
 
-/// `start` は `begin` か `begin_only` で始めたばかりのもの。
+/// `start` は `begin_explanation` か `begin_only` で始めたばかりのもの。
 pub fn RoutingTable.explain_session(t: RoutingTable, runtime: [AccountRuntime], start: RouteSession, model: str, selection: Selection, now_ms: u64) -> RouteExplanation {
     let s = start.clone()
     let routes: Vec<RouteStep> = []
@@ -514,6 +528,23 @@ pub fn RoutingTable.explain_session(t: RoutingTable, runtime: [AccountRuntime], 
 priv fn RouteSession.has_tried(s: RouteSession, index: u16) -> bool {
     for k in 0..s.tried_len.to_u64() { if s.tried[k] == index { return true } }
     false
+}
+
+/// 一覧に必要なのは主経路の有無だけ。停止中の主経路も含め、最初の一致で打ち切る。
+pub fn RoutingTable.catalog_models(t: RoutingTable) -> Vec<str> {
+    let ids: Vec<str> = []
+    if t.connections.is_empty() { return ids }
+    for entry in CATALOG {
+        let req = RouteRequest { model: "${entry.provider}/${entry.model}" }
+        let .Some(a) = activation(req) else { continue }
+        for c in t.connections {
+            if !(c.state is .Disabled) && t.evaluate_target(c, req.model, a).is_some() {
+                ids.push(req.model.clone())
+                break
+            }
+        }
+    }
+    ids
 }
 
 /// カタログ全体、または指定された 1 モデルを既定のリクエストと正常な稼働状態で調べる。

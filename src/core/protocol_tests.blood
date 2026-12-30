@@ -313,3 +313,17 @@ priv fn inspection_is_total(mut t: std.Tape) -> bool {
 }
 
 test "inspecting arbitrary bytes never traps" (seed: u64, mut t: std.Tape) { assert inspection_is_total(mut t) }
+
+test "Gemini results resolve the first preceding call with that ID" {
+    let history = r#"{"model":"a/b","input":[
+        {"type":"function_call","call_id":"a","name":"first","arguments":"{}"},
+        {"type":"function_call","call_id":"b","name":"second","arguments":"{}"},
+        {"type":"function_call","call_id":"a","name":"duplicate","arguments":"{}"},
+        {"type":"function_call_output","call_id":"b","output":"ok"},
+        {"type":"function_call_output","call_id":"a","output":"ok"}]}"#
+    let out = upstream_json(.OpenAiResponses, .GoogleGenAi, history, "m")?
+    assert json_at(out, "contents.1.parts.0.functionResponse.name") == "\"second\""
+    assert json_at(out, "contents.1.parts.1.functionResponse.name") == "\"first\""
+    let missing = r#"{"model":"a/b","input":[{"type":"function_call_output","call_id":"a","output":"ok"},{"type":"function_call","call_id":"a","name":"late","arguments":"{}"}]}"#
+    assert (try upstream_text(.OpenAiResponses, .GoogleGenAi, missing, "m")).err() == .Some(.Malformed("tool_call_id"))
+}

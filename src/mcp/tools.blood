@@ -112,10 +112,11 @@ priv fn settle_usage(state: ToolState, hub: vamp.store.Hub, now_ms: u64) needs {
 /// 保存した設定をデータプレーンに反映する。
 priv fn applied(hub: vamp.store.Hub, id: Option<str>, now_ms: u64) -> ChangeOut needs { sql.Db } fails { sql.Error, vamp.store.RepoError } {
     let config_version = hub.reload(now_ms)?
-    let all = connections_view(hub, now_ms)?
-    let connection: Option<ConnectionOut> = .None
-    if id is .Some(want) { for c in all { if c.id == want { connection = .Some(c.clone()) } } }
-    ChangeOut { config_version, order: [c.id.clone() for c in all], connection }
+    let snap = hub.snapshot()
+    let order = snap.with { s => [m.id.clone() for m in s.meta] }
+    std.sync.Shared.release(move snap)
+    let connection: Option<ConnectionOut> = if id is .Some(want) { connection_view(hub, want, now_ms)? } else { .None }
+    ChangeOut { config_version, order, connection }
 }
 
 // ---- 接続 ----
@@ -298,7 +299,7 @@ priv fn vendor_name(v: vamp.auth.Vendor) -> str {
 
 /// OAuth の認証情報を使う接続。なければ、認証情報と同じ ID で提供元の全モデルを扱うものを作る。
 pub fn ensure_connection(auth: vamp.auth.AuthManager, plan: vamp.auth.Plan, ref_id: str, by: vamp.store.Stamp) -> str needs { sql.Db } fails { sql.Error, vamp.store.RepoError } {
-    for c in vamp.store.list_connections()? { if c.spec.credential_ref == .Some(ref_id.clone()) { return c.spec.id.clone() } }
+    if vamp.store.connection_for_credential(ref_id)? is .Some(id) { return id.clone() }
     let vendor: Option<vamp.auth.Vendor> = match plan {
         .Codex => .Some(.Codex)
         .ClaudeOAuth => .Some(.Claude)
@@ -483,12 +484,12 @@ priv fn default_model(hub: vamp.store.Hub, id: str) -> str fails { Refusal } {
     let best: Option<str> = s.with { snap =>
         let found: Option<str> = .None
         let lowest: u64 = 0
-        for r in snap.table.build_routing_graph() {
-            let session = snap.table.begin_only(i, vamp.core.RouteRequest { model: r.model.clone() })
+        for model in snap.models {
+            let session = snap.table.begin_only(i, vamp.core.RouteRequest { model: model.clone() })
             let .Some(target) = session.target(i) else { continue }
             let price = if target.pricing is .Some(p) { p.base.output } else { std.u64.MAX }
             if found.is_none() || price < lowest {
-                found = .Some(r.model.clone())
+                found = .Some(model.clone())
                 lowest = price
             }
         }

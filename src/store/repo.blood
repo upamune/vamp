@@ -3,7 +3,7 @@
 /// SQL はすべて `sql"..."` の束縛変数で組み立てる。書き込む前に、読み込み時と同じ規則で値を検証する。
 namespace vamp.store
 
-/// 登録できる接続の数。並べ替えと重複検査は件数の 2 乗の時間がかかる。
+/// 登録できる接続の数。
 pub const MAX_CONNECTIONS: u64 = 256
 
 /// SQLite の整数で表せる最大値。
@@ -178,7 +178,7 @@ priv struct CatalogRow { priv provider: str, priv model: str, priv pricing_json:
 pub fn add_connection(spec: ConnectionSpec, position: Option<u32>, by: Stamp) needs { sql.Db } fails { sql.Error, RepoError } {
     let _ = validate_spec(spec)?
     sql.tx_write { mut tx =>
-        let ids = ordered_ids(tx)?
+        let (ids, priorities) = ordered_ids(tx)?
         if ids.contains(spec.id) { fail RepoError.AlreadyExists }
         if ids.len() >= MAX_CONNECTIONS { fail RepoError.OutOfRange("connections") }
         check_credential(tx, spec)?
@@ -195,7 +195,7 @@ pub fn add_connection(spec: ConnectionSpec, position: Option<u32>, by: Stamp) ne
                 ${spec.id}, ${spec.provider}, $protocol, $auth, $billing, 'active', NULL, $at, ${spec.routing_rule}, ${spec.base_url},
                 ${spec.allow_private_host}, ${spec.keep_provider_prefix}, ${spec.allow_paid_fallback}, ${spec.max_cost_multiplier_permille},
                 ${spec.credential_ref}, $pricing, ${by.now_ms}, ${by.now_ms})")?
-        renumber(tx, move_to(ids, spec.id, at.to_u64()))?
+        renumber(tx, move_to(ids, spec.id, at.to_u64()), priorities)?
         write_audit(tx, by, .ConnectionAdded, spec.id, .Priority(at))?
     }?
 }
@@ -225,7 +225,8 @@ pub fn update_connection(spec: ConnectionSpec, by: Stamp) needs { sql.Db } fails
 pub fn remove_connection(id: str, by: Stamp) needs { sql.Db } fails { sql.Error, RepoError } {
     sql.tx_write { mut tx =>
         if tx.exec(sql"DELETE FROM connections WHERE id = $id")? == 0 { fail RepoError.NotFound }
-        renumber(tx, ordered_ids(tx)?)?
+        let (ids, priorities) = ordered_ids(tx)?
+        renumber(tx, ids, priorities)?
         write_audit(tx, by, .ConnectionRemoved, id, .Empty)?
     }?
 }
@@ -251,10 +252,10 @@ pub fn set_connection_state(id: str, change: StateChange, by: Stamp) needs { sql
 /// `position` の位置（0 が最優先）へ移し、他の接続をずらす。優先度は常に 0 からの連番になる。
 pub fn set_priority(id: str, position: u32, by: Stamp) needs { sql.Db } fails { sql.Error, RepoError } {
     sql.tx_write { mut tx =>
-        let ids = ordered_ids(tx)?
+        let (ids, priorities) = ordered_ids(tx)?
         if !ids.contains(id) { fail RepoError.NotFound }
         let at = std.num.min(position.to_u64(), ids.len() - 1)
-        renumber(tx, move_to(ids, id, at))?
+        renumber(tx, move_to(ids, id, at), priorities)?
         write_audit(tx, by, .PriorityChanged, id, .Priority(at.to_u32()))?
     }?
 }
@@ -279,10 +280,21 @@ priv fn select_connections(filter: sql.Query) -> sql.Query {
         FROM connections $filter ORDER BY priority, id"
 }
 
-priv fn ordered_ids(tx: sql.Tx) -> Vec<str> needs { sql.Db } fails { sql.Error } {
-    let out: Vec<str> = []
-    for r in tx.query_as<IdRow>(sql"SELECT id FROM connections ORDER BY priority, id")? { out.push(r.id.clone()) }
-    out
+pub fn connection_for_credential(ref_id: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id FROM connections WHERE credential_ref = $ref_id ORDER BY priority, id LIMIT 1".scalar_opt<str>()?
+}
+
+@derive(sql.Row)
+priv struct PriorityRow { priv id: str, priv priority: u64 }
+
+priv fn ordered_ids(tx: sql.Tx) -> (Vec<str>, Map<str, u64>) needs { sql.Db } fails { sql.Error } {
+    let ids: Vec<str> = []
+    let priorities: Map<str, u64> = Map.new()
+    for r in tx.query_as<PriorityRow>(sql"SELECT id, priority FROM connections ORDER BY priority, id")? {
+        ids.push(r.id.clone())
+        priorities.insert(r.id.clone(), r.priority)
+    }
+    (ids, priorities)
 }
 
 @derive(sql.Row)
@@ -300,10 +312,14 @@ priv fn move_to(ids: [str], id: str, at: u64) -> Vec<str> {
     out
 }
 
-priv fn renumber(tx: sql.Tx, ids: [str]) needs { sql.Db } fails { sql.Error } {
+/// 新規の行は挿入時に正しい順位を持つ。既存の行も移動したものだけ書く。
+priv fn renumber(tx: sql.Tx, ids: [str], priorities: Map<str, u64>) needs { sql.Db } fails { sql.Error } {
+    let batch = sql.Batch.with_capacity(ids.len())
     for i in 0..ids.len() {
-        let _ = tx.exec(sql"UPDATE connections SET priority = $i WHERE id = ${ids[i]} AND priority <> $i")?
+        if (priorities.lookup(ids[i]) ?? i) == i { continue }
+        let _ = batch.exec(sql"UPDATE connections SET priority = $i WHERE id = ${ids[i]}")
     }
+    let _ = batch.run_in(tx)?
 }
 
 /// 検証と同時に解析したCEL 式を返す。
@@ -514,12 +530,14 @@ priv fn decode_catalog(rows: [CatalogRow]) -> Vec<vamp.core.CatalogEntry> fails 
 
 /// 消した接続の分は書かない。削除と行き違いになった保存で、バッチ全体を失敗させないため。
 priv fn save_runtime(tx: sql.Tx, states: [StoredRuntime], now_ms: u64) needs { sql.Db } fails { sql.Error } {
+    if states.len() == 0 { return }
+    let batch = sql.Batch.with_capacity(states.len())
     for s in states {
         let short_used: Option<u16> = if s.short_quota is .Some(w) { .Some(w.used_permille) } else { .None }
         let short_reset: Option<u64> = if s.short_quota is .Some(w) { .Some(to_int(w.resets_at_ms)) } else { .None }
         let weekly_used: Option<u16> = if s.weekly_quota is .Some(w) { .Some(w.used_permille) } else { .None }
         let weekly_reset: Option<u64> = if s.weekly_quota is .Some(w) { .Some(to_int(w.resets_at_ms)) } else { .None }
-        let _ = tx.exec(sql"INSERT INTO account_runtime_state(
+        let _ = batch.exec(sql"INSERT INTO account_runtime_state(
                 connection_id, daily_period, daily_spent_micros, monthly_period, monthly_spent_micros,
                 short_quota_used_permille, short_quota_resets_at_ms, weekly_quota_used_permille, weekly_quota_resets_at_ms,
                 auth_error, updated_at_ms)
@@ -531,8 +549,9 @@ priv fn save_runtime(tx: sql.Tx, states: [StoredRuntime], now_ms: u64) needs { s
                 monthly_period = excluded.monthly_period, monthly_spent_micros = excluded.monthly_spent_micros,
                 short_quota_used_permille = excluded.short_quota_used_permille, short_quota_resets_at_ms = excluded.short_quota_resets_at_ms,
                 weekly_quota_used_permille = excluded.weekly_quota_used_permille, weekly_quota_resets_at_ms = excluded.weekly_quota_resets_at_ms,
-                auth_error = excluded.auth_error, updated_at_ms = excluded.updated_at_ms")?
+                auth_error = excluded.auth_error, updated_at_ms = excluded.updated_at_ms")
     }
+    let _ = batch.run_in(tx)?
 }
 
 priv fn select_runtime() -> sql.Query {

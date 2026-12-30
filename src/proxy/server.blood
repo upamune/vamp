@@ -261,8 +261,11 @@ priv fn wants_sse(req: http.Request) -> bool {
 /// 経路のあるモデルの一覧。OpenAI と Anthropic のどちらの SDK でも読める。
 priv fn models_body(hub: vamp.store.Hub) -> str {
     let s = hub.snapshot()
-    let ids: Vec<str> = s.with { snap => [r.model.clone() for r in snap.table.build_routing_graph()] }
-    std.sync.Shared.release(move s)
+    defer std.sync.Shared.release(move s)
+    s.with { snap => encode_models(snap.models) }
+}
+
+priv fn encode_models(ids: [str]) -> str {
     let w = std.json.Writer.new()
     w.object { mut w =>
         w.field_str("object", "list")
@@ -281,7 +284,7 @@ priv fn models_body(hub: vamp.store.Hub) -> str {
             }
         }
         w.field_bool("has_more", false)
-        if ids.is_empty() {
+        if ids.len() == 0 {
             w.field_null("first_id")
             w.field_null("last_id")
         } else {

@@ -20,15 +20,20 @@ priv fn overview(state: ToolState, hub: vamp.store.Hub) -> str
     let snap = hub.snapshot()
     let policy = snap.with { s => policy_view(s.settings, s.version) }
     std.sync.Shared.release(move snap)
-    let credentials: Vec<CredentialOut> = []
-    for c in vamp.store.list_credentials()? {
-        credentials.push(CredentialOut { ref_id: c.ref_id.clone(), kind: c.kind.clone(), preview: c.masked_preview.clone(), updated_at_ms: c.updated_at_ms })
-    }
-    let summary = usage_summary(now)?
+    let credentials = credentials_view()?
+    let accounts = hub.accounts(now)
+    let limits = limits_rows(accounts, now)
+    let usage = monthly_usage(now)?
+    let connections = connection_rows(credentials, usage, move accounts, now)?
+    let recent = recent_view(30)?
+    // 時計が戻った場合、接続別の表示には残る未来の記録を期間集計からは除く。
+    let month = if !recent.requests.is_empty() && recent.requests[0].ts_ms > now {
+        usage_report(UsageArgs {}, now)?.total.clone()
+    } else { usage_view(vamp.store.sum_usage(usage)?) }
+    let today = usage_report(UsageArgs { period: .Today }, now)?
     std.json.encode(Overview {
-        at_ms: now, policy, credentials, connections: connections_view(hub, now)?
-        today: move summary.today, month: move summary.month
-        requests: recent_view(30)?.requests.clone(), limits: limits_report(hub, .None, now)?.connections.clone()
+        at_ms: now, policy, credentials, connections, limits, month
+        today: move today.total, requests: move recent.requests
     })
 }
 

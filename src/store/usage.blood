@@ -40,21 +40,46 @@ pub struct UsageFilter {
 /// `bucket` は `UsageGroup` に応じて、`total`・UTC の日付・接続 ID・モデル ID のどれか。
 @derive(sql.Row, Eq, Show)
 pub struct UsageTotals {
-    pub bucket: str
-    pub requests: u64
-    pub errors: u64
+    pub bucket: str = "total"
+    pub requests: u64 = 0
+    pub errors: u64 = 0
     /// 429 と 402。
-    pub rate_limited: u64
-    pub fallbacks: u64
-    pub input_tokens: u64
-    pub output_tokens: u64
-    pub cache_read_tokens: u64
-    pub cache_write_tokens: u64
-    pub cache_write_long_tokens: u64
+    pub rate_limited: u64 = 0
+    pub fallbacks: u64 = 0
+    pub input_tokens: u64 = 0
+    pub output_tokens: u64 = 0
+    pub cache_read_tokens: u64 = 0
+    pub cache_write_tokens: u64 = 0
+    pub cache_write_long_tokens: u64 = 0
     /// 単価が分かるリクエストだけの合計。
-    pub cost_micros: u64
+    pub cost_micros: u64 = 0
     /// 単価が不明なリクエストの数。
-    pub unpriced: u64
+    pub unpriced: u64 = 0
+}
+
+/// SQL の各行は必ず 1 区分に属する。空の識別子や削除済みの接続も合計に含める。
+pub fn sum_usage(groups: [UsageTotals]) -> UsageTotals fails { sql.Error } {
+    let total = UsageTotals {}
+    for g in groups {
+        total.requests = add_metric(total.requests, g.requests)?
+        total.errors = add_metric(total.errors, g.errors)?
+        total.rate_limited = add_metric(total.rate_limited, g.rate_limited)?
+        total.fallbacks = add_metric(total.fallbacks, g.fallbacks)?
+        total.input_tokens = add_metric(total.input_tokens, g.input_tokens)?
+        total.output_tokens = add_metric(total.output_tokens, g.output_tokens)?
+        total.cache_read_tokens = add_metric(total.cache_read_tokens, g.cache_read_tokens)?
+        total.cache_write_tokens = add_metric(total.cache_write_tokens, g.cache_write_tokens)?
+        total.cache_write_long_tokens = add_metric(total.cache_write_long_tokens, g.cache_write_long_tokens)?
+        total.cost_micros = add_metric(total.cost_micros, g.cost_micros)?
+        total.unpriced = add_metric(total.unpriced, g.unpriced)?
+    }
+    total
+}
+
+/// SQLite の整数 SUM と同じく、符号付き 64 ビットに収まらない結果は返さない。
+priv fn add_metric(a: u64, b: u64) -> u64 fails { sql.Error } {
+    if b > MAX_INT - a { fail .Constraint }
+    a + b
 }
 
 @derive(sql.Row)

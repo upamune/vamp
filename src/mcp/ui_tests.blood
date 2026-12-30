@@ -68,3 +68,34 @@ test "UI rejects non-local and ambiguous sources, simple writes and secret field
         }?
     }
 }
+
+test "overview and single connection views agree with the full list across clock changes" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(vamp.store.memory_options()), std.sys.Random.Live } {
+        let vault = vamp.store.Vault.from_text(VAULT_KEY)?
+        defer vamp.store.Vault.close(move vault)
+        seed_site(vault, 8788)?
+        vamp.store.add_connection(vamp.store.ConnectionSpec {
+            id: "shared", provider: "openai", protocol: .OpenAiChat, billing: .Paid, routing_rule: "false",
+            base_url: "https://api.example.test", credential_ref: .Some("key-1")
+        }, .None, BY)?
+        let now = vamp.store.now_ms()
+        let hub = vamp.store.Hub.open(now)?
+        defer hub.release()
+        let state = ToolState.new(ToolOptions { home: "" })?
+        defer state.close()
+        for id in ["a", "", "removed"] {
+            assert hub.record_usage(vamp.store.UsageEvent { ts_ms: now, connection_id: id.clone(), model: "test/m1", protocol: .OpenAiChat, status_code: 200 })
+        }
+        let data = overview(state, hub)?
+        assert json_field(data, ["month", "requests"]) == "3"
+        assert json_field(data, ["connections", "0", "month", "requests"]) == "1"
+        for c in connections_view(hub, now)? {
+            assert std.json.encode(connection_view(hub, c.id, now)?) == std.json.encode(c)
+        }
+        assert connection_view(hub, "missing", now)?.is_none()
+        assert hub.record_usage(vamp.store.UsageEvent { ts_ms: now + 1000, connection_id: "a", model: "test/m1", protocol: .OpenAiChat, status_code: 200 })
+        let shifted = overview(state, hub)?
+        assert json_field(shifted, ["month", "requests"]) == "3"
+        assert json_field(shifted, ["connections", "0", "month", "requests"]) == "2"
+    }
+}

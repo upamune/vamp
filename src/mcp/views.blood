@@ -42,54 +42,75 @@ pub fn month_start(now_ms: u64) -> u64 {
 // ---- 接続 ----
 
 pub fn connections_view(hub: vamp.store.Hub, now_ms: u64) -> Vec<ConnectionOut> needs { sql.Db } fails { sql.Error, vamp.store.RepoError } {
-    let saved = vamp.store.list_connections()?
-    let credentials = vamp.store.list_credentials()?
-    let usage = vamp.store.usage_totals(.Connection, vamp.store.UsageFilter { from_ms: month_start(now_ms), to_ms: std.u64.MAX })?
-    let accounts = hub.accounts(now_ms)
+    connection_rows(credentials_view()?, monthly_usage(now_ms)?, hub.accounts(now_ms), now_ms)?
+}
+
+priv fn credential_view(c: vamp.store.CredentialInfo) -> CredentialOut {
+    CredentialOut { ref_id: c.ref_id.clone(), kind: c.kind.clone(), preview: c.masked_preview.clone(), updated_at_ms: c.updated_at_ms }
+}
+
+priv fn credentials_view() -> Vec<CredentialOut> needs { sql.Db } fails { sql.Error } {
+    [credential_view(c) for c in vamp.store.list_credentials()?]
+}
+
+priv fn monthly_usage(now_ms: u64) -> Vec<vamp.store.UsageTotals> needs { sql.Db } fails { sql.Error } {
+    vamp.store.usage_totals(.Connection, vamp.store.UsageFilter { from_ms: month_start(now_ms), to_ms: std.u64.MAX })?
+}
+
+priv fn connection_rows(credentials: [CredentialOut], usage: [vamp.store.UsageTotals], move accounts: Vec<vamp.store.AccountView>, now_ms: u64)
+    -> Vec<ConnectionOut> needs { sql.Db } fails { sql.Error, vamp.store.RepoError } {
+    let refs: Map<str, u64> = Map.new()
+    for i in 0..credentials.len() { refs.insert(credentials[i].ref_id.clone(), i) }
+    let months: Map<str, u64> = Map.new()
+    for i in 0..usage.len() { months.insert(usage[i].bucket.clone(), i) }
+    let states: Map<str, vamp.store.AccountView> = Map.new()
+    for a in move accounts { states.insert(a.connection_id.clone(), move a) }
     let out: Vec<ConnectionOut> = []
-    for c in saved {
-        let month = vamp.store.UsageTotals { ..no_usage() }
-        for u in usage { if u.bucket == c.spec.id { month = u.clone() } }
+    for c in vamp.store.list_connections()? {
         let credential: Option<CredentialOut> = .None
-        for i in credentials {
-            if c.spec.credential_ref != .Some(i.ref_id.clone()) { continue }
-            credential = .Some(CredentialOut { ref_id: i.ref_id.clone(), kind: i.kind.clone(), preview: i.masked_preview.clone(), updated_at_ms: i.updated_at_ms })
-        }
-        let limits = vamp.core.AccountLimits {}
-        let auth_error = false
-        let cooldowns: Vec<CooldownOut> = []
-        for a in accounts {
-            if a.connection_id != c.spec.id { continue }
-            limits = a.limits
-            auth_error = a.auth_error
-            cooldowns = cooldowns_of(a.cooldowns)
-        }
-        // 期限の過ぎた一時停止は解けている。
-        let resumed = if c.pause_until_ms is .Some(at) { at <= now_ms } else { false }
-        out.push(ConnectionOut {
-            id: c.spec.id.clone()
-            provider: c.spec.provider.clone()
-            protocol: vamp.store.protocol_name(c.spec.protocol)
-            auth: vamp.store.auth_name(c.spec.auth)
-            billing: vamp.store.billing_name(c.spec.billing)
-            state: vamp.store.state_name(if resumed { .Active } else { c.state })
-            pause_until_ms: if resumed { .None } else { c.pause_until_ms }
-            priority: c.priority
-            base_url: c.spec.base_url.clone()
-            routing_rule: c.spec.routing_rule.clone()
-            allow_private_host: c.spec.allow_private_host
-            keep_provider_prefix: c.spec.keep_provider_prefix
-            allow_paid_fallback: c.spec.allow_paid_fallback
-            max_cost_multiplier: ratio(c.spec.max_cost_multiplier_permille.to_u64())
-            credential, limits: limits_view(limits), auth_error, cooldowns, month: usage_view(month)
-        })
+        if c.spec.credential_ref is .Some(id) && refs.lookup(id) is .Some(i) { credential = .Some(credentials[i].clone()) }
+        let month = if months.lookup(c.spec.id) is .Some(i) { usage_view(usage[i]) } else { usage_view(vamp.store.UsageTotals {}) }
+        out.push(connection_out(c, credential, month, states.remove(c.spec.id), now_ms))
     }
     out
 }
 
-priv fn connection_view(hub: vamp.store.Hub, id: str, now_ms: u64) -> ConnectionOut needs { sql.Db } fails { sql.Error, vamp.store.RepoError, Refusal } {
-    for c in connections_view(hub, now_ms)? { if c.id == id { return c.clone() } }
-    fail refuse("There is no connection with this ID.")
+priv fn connection_view(hub: vamp.store.Hub, id: str, now_ms: u64) -> Option<ConnectionOut> needs { sql.Db } fails { sql.Error, vamp.store.RepoError } {
+    let c = vamp.store.get_connection(id) catch { vamp.store.RepoError.NotFound => return .None, _ => ? }
+    let credential: Option<CredentialOut> = .None
+    if c.spec.credential_ref is .Some(key) && vamp.store.credential_info(key)? is .Some(info) { credential = .Some(credential_view(info)) }
+    let usage = vamp.store.usage_totals(.Total, vamp.store.UsageFilter { from_ms: month_start(now_ms), to_ms: std.u64.MAX, connection_id: .Some(id.clone()) })?
+    .Some(connection_out(c, credential, usage_view(vamp.store.sum_usage(usage)?), hub.account(id, now_ms), now_ms))
+}
+
+priv fn connection_out(c: vamp.store.StoredConnection, move credential: Option<CredentialOut>, move month: UsageOut, account: Option<vamp.store.AccountView>, now_ms: u64) -> ConnectionOut {
+    let limits = vamp.core.AccountLimits {}
+    let auth_error = false
+    let cooldowns: Vec<CooldownOut> = []
+    if account is .Some(a) {
+        limits = a.limits
+        auth_error = a.auth_error
+        cooldowns = cooldowns_of(a.cooldowns)
+    }
+    // 期限の過ぎた一時停止は解けている。
+    let resumed = if c.pause_until_ms is .Some(at) { at <= now_ms } else { false }
+    ConnectionOut {
+        id: c.spec.id.clone()
+        provider: c.spec.provider.clone()
+        protocol: vamp.store.protocol_name(c.spec.protocol)
+        auth: vamp.store.auth_name(c.spec.auth)
+        billing: vamp.store.billing_name(c.spec.billing)
+        state: vamp.store.state_name(if resumed { .Active } else { c.state })
+        pause_until_ms: if resumed { .None } else { c.pause_until_ms }
+        priority: c.priority
+        base_url: c.spec.base_url.clone()
+        routing_rule: c.spec.routing_rule.clone()
+        allow_private_host: c.spec.allow_private_host
+        keep_provider_prefix: c.spec.keep_provider_prefix
+        allow_paid_fallback: c.spec.allow_paid_fallback
+        max_cost_multiplier: ratio(c.spec.max_cost_multiplier_permille.to_u64())
+        credential, limits: limits_view(limits), auth_error, cooldowns, month
+    }
 }
 
 priv fn limits_view(l: vamp.core.AccountLimits) -> LimitsOut {
@@ -114,13 +135,6 @@ priv fn cooldowns_of(all: [vamp.store.ModelCooldown]) -> Vec<CooldownOut> {
 }
 
 // ---- 使用量 ----
-
-priv fn no_usage() -> vamp.store.UsageTotals {
-    vamp.store.UsageTotals {
-        bucket: "", requests: 0, errors: 0, rate_limited: 0, fallbacks: 0, input_tokens: 0, output_tokens: 0
-        cache_read_tokens: 0, cache_write_tokens: 0, cache_write_long_tokens: 0, cost_micros: 0, unpriced: 0
-    }
-}
 
 priv fn usage_view(u: vamp.store.UsageTotals) -> UsageOut {
     let writes = u.cache_write_tokens.saturating_add(u.cache_write_long_tokens)
@@ -155,22 +169,23 @@ pub fn period_range(a: UsageArgs, now_ms: u64) -> (u64, u64) fails { Refusal } {
 pub fn usage_report(a: UsageArgs, now_ms: u64) -> UsageReport needs { sql.Db } fails { sql.Error, Refusal } {
     let (from_ms, to_ms) = period_range(a, now_ms)?
     let filter = vamp.store.UsageFilter { from_ms, to_ms, connection_id: a.connection_id.clone(), model: a.model.clone() }
-    let total = vamp.store.usage_totals(.Total, filter)?
-    let group: Option<vamp.store.UsageGroup> = match a.group_by {
-        .Total => .None
-        .Day => .Some(.Day)
-        .Connection => .Some(.Connection)
-        .Model => .Some(.Model)
+    let group: vamp.store.UsageGroup = match a.group_by {
+        .Total => .Total
+        .Day => .Day
+        .Connection => .Connection
+        .Model => .Model
     }
-    let groups: Vec<UsageGroupOut> = if group is .Some(g) { groups_of(vamp.store.usage_totals(g, filter)?) } else { [] }
-    UsageReport { from_ms, to_ms, total: usage_view(if total.is_empty() { no_usage() } else { total[0].clone() }), groups }
+    let rows = vamp.store.usage_totals(group, filter)?
+    let total = usage_view(vamp.store.sum_usage(rows)?)
+    let groups: Vec<UsageGroupOut> = if group is .Total { [] } else { groups_of(rows) }
+    UsageReport { from_ms, to_ms, total, groups }
 }
 
 priv fn groups_of(all: [vamp.store.UsageTotals]) -> Vec<UsageGroupOut> { [UsageGroupOut { key: u.bucket.clone(), usage: usage_view(u) } for u in all] }
 
 pub fn usage_summary(now_ms: u64) -> SummaryOut needs { sql.Db } fails { sql.Error, Refusal } {
     let month = usage_report(UsageArgs { group_by: .Connection }, now_ms)?
-    SummaryOut { today: usage_report(UsageArgs { period: .Today }, now_ms)?.total.clone(), month: month.total.clone(), month_by_connection: month.groups.clone() }
+    SummaryOut { today: usage_report(UsageArgs { period: .Today }, now_ms)?.total.clone(), month: move month.total, month_by_connection: move month.groups }
 }
 
 pub fn recent_view(limit: u32) -> RequestsOut needs { sql.Db } fails { sql.Error, vamp.store.RepoError, Refusal } {
@@ -192,9 +207,16 @@ pub fn recent_view(limit: u32) -> RequestsOut needs { sql.Db } fails { sql.Error
 // ---- 上限 ----
 
 pub fn limits_report(hub: vamp.store.Hub, only: Option<str>, now_ms: u64) -> LimitsReport fails { Refusal } {
+    if only is .Some(id) {
+        let .Some(a) = hub.account(id, now_ms) else { fail refuse("There is no connection with this ID.") }
+        return LimitsReport { connections: limits_rows([a], now_ms) }
+    }
+    LimitsReport { connections: limits_rows(hub.accounts(now_ms), now_ms) }
+}
+
+priv fn limits_rows(accounts: [vamp.store.AccountView], now_ms: u64) -> Vec<LimitStatusOut> {
     let out: Vec<LimitStatusOut> = []
-    for a in hub.accounts(now_ms) {
-        if only is .Some(id) && a.connection_id != id { continue }
+    for a in accounts {
         // 終わった期間の消費額は数えない。
         let spent = vamp.core.AccountUsage.resume(a.spent, now_ms).spent()
         out.push(LimitStatusOut {
@@ -205,8 +227,7 @@ pub fn limits_report(hub: vamp.store.Hub, only: Option<str>, now_ms: u64) -> Lim
             auth_error: a.auth_error, cooldowns: cooldowns_of(a.cooldowns)
         })
     }
-    if only.is_some() && out.is_empty() { fail refuse("There is no connection with this ID.") }
-    LimitsReport { connections: out }
+    out
 }
 
 priv fn remaining(limit: Option<u64>, spent: u64) -> Option<f64> { if limit is .Some(l) { .Some(usd(l.saturating_sub(spent))) } else { .None } }

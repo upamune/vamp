@@ -87,3 +87,24 @@ test "free text and extreme numbers never reach the table" {
         assert sql"SELECT sum(input_tokens) FROM usage_events".scalar<u64>()? == 3 * MAX_METRIC
     }
 }
+
+test "summing groups matches SQL totals including empty keys, unpriced usage and filters" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(memory_options()) } {
+        write_events(1, [
+            event(0, "", ""),
+            UsageEvent { cost_micros: .None, error: .Some(.RateLimited), fallback_count: 3, ..event(1, "removed", "x/y") },
+            event(DAY, "a", "x/y"), event(2 * DAY, "a", "x/z"),
+        ])?
+        for period in [
+            UsageFilter { to_ms: NOW }, UsageFilter { from_ms: NOW, to_ms: NOW + 2 * DAY },
+            UsageFilter { to_ms: NOW + 3 * DAY, model: .Some("x/y") }, UsageFilter { to_ms: NOW + 3 * DAY, connection_id: .Some("a") },
+        ] {
+            let rows = usage_totals(.Total, period)?
+            let total = if rows.is_empty() { UsageTotals {} } else { rows[0].clone() }
+            for group in [UsageGroup.Day, .Connection, .Model] {
+                assert sum_usage(usage_totals(group, period)?)? == total
+            }
+        }
+        assert (try sum_usage([UsageTotals { cost_micros: MAX_INT }, UsageTotals { cost_micros: 1 }])).is_err()
+    }
+}
