@@ -17,7 +17,7 @@ pub struct Site { pub port: u16, pub upstream: u16, pub dir: str }
 priv fn seed_site(vault: vamp.store.Vault, upstream: u16) needs { sql.Db, std.sys.Random } fails { sql.Error, vamp.store.RepoError, vamp.store.VaultError } {
     for id in ["a", "b"] {
         vamp.store.add_connection(vamp.store.ConnectionSpec {
-            id: id.clone(), provider: "test", protocol: .OpenAiChat, auth: .ApiKey, billing: .Free, mapping_text: "test/m1 -> up-$id"
+            id: id.clone(), provider: "test", protocol: .OpenAiChat, auth: .ApiKey, billing: .Free, routing_rule: "model in ['test/m1', 'openai/gpt-6.2-sol'] ? 'up-$id' : ''"
             base_url: "http://127.0.0.1:$upstream", allow_private_host: true
         }, .None, BY)?
     }

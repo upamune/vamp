@@ -18,7 +18,7 @@ priv fn local_spec(id: str) -> ConnectionSpec {
         provider: "local"
         protocol: .OpenAiChat
         billing: .Free
-        mapping_text: "*/*"
+        routing_rule: "true"
         base_url: "http://127.0.0.1:11434"
         allow_private_host: true
     }
@@ -30,7 +30,7 @@ priv fn keyed_spec(id: str, ref_id: str) -> ConnectionSpec {
         provider: "anthropic"
         protocol: .AnthropicMessages
         billing: .Paid
-        mapping_text: "anthropic/*"
+        routing_rule: "provider == 'anthropic'"
         base_url: "https://api.test/v1"
         credential_ref: .Some(ref_id.clone())
     }
@@ -59,7 +59,7 @@ priv fn check_order() -> str needs { sql.Db, std.test.Asserts } fails { sql.Erro
 priv fn is_refused(s: ConnectionSpec) -> bool needs { sql.Db } fails { sql.Error, RepoError } {
     try { add_connection(s, .None, stamp(0))?; false } catch {
         RepoError.InvalidId | RepoError.InvalidProvider | RepoError.InvalidUrl | RepoError.CredentialMismatch => true
-        RepoError.InvalidMapping(_) | RepoError.OutOfRange(_) => true
+        RepoError.InvalidRule(_) | RepoError.OutOfRange(_) => true
         _ => ?
     }
 }
@@ -100,7 +100,7 @@ test "connections round-trip with every field" {
         assert got == StoredConnection {
             spec: spec.clone(), state: .Active, pause_until_ms: .None, priority: 0, created_at_ms: NOW + 5, updated_at_ms: NOW + 5
         }
-        let changed = ConnectionSpec { mapping_text: "anthropic/claude-*", billing: .Subscription, ..keyed_spec("main", "key-1") }
+        let changed = ConnectionSpec { routing_rule: "model.startsWith('anthropic/claude-')", billing: .Subscription, ..keyed_spec("main", "key-1") }
         update_connection(changed, stamp(9))?
         let after = get_connection("main")?
         assert after.spec == changed
@@ -184,7 +184,7 @@ test "invalid connections are refused before anything is written" {
         assert is_refused(ConnectionSpec { id: HOSTILE, ..ok.clone() })?
         assert is_refused(ConnectionSpec { provider: "a/b", ..ok.clone() })?
         assert is_refused(ConnectionSpec { provider: HOSTILE, ..ok.clone() })?
-        assert is_refused(ConnectionSpec { mapping_text: "-", ..ok.clone() })?
+        assert is_refused(ConnectionSpec { routing_rule: "-", ..ok.clone() })?
         for url in ["", "ftp://api.test", "https://user@api.test", "https://api.test/?k=v", "file:///etc/passwd", "https://API.test"] {
             assert is_refused(ConnectionSpec { base_url: url.clone(), ..ok.clone() })?
         }
@@ -208,9 +208,9 @@ test "hostile strings are stored and matched as plain data" {
         let filter = UsageFilter { to_ms: MAX_INT, connection_id: .Some("a' OR 1=1 --"), model: .Some(HOSTILE) }
         assert usage_totals(.Total, filter)?.is_empty()
         // コメントには任意の文字を書ける。
-        let note = "# $HOSTILE\n*/*"
-        update_connection(ConnectionSpec { mapping_text: note.clone(), ..local_spec("a") }, stamp(1))?
-        assert get_connection("a")?.spec.mapping_text == note
+        let note = "// $HOSTILE\ntrue"
+        update_connection(ConnectionSpec { routing_rule: note.clone(), ..local_spec("a") }, stamp(1))?
+        assert get_connection("a")?.spec.routing_rule == note
         assert check_order()? == "a,b"
     }
 }
@@ -291,9 +291,9 @@ test "limits, settings and prices round-trip and reject out-of-range values" {
         let p = vamp.core.ModelPricing { base: vamp.core.Rates { input: 9, output: 9, cache_read: 9, cache_write: 9, cache_write_long: 9 } }
         set_model_pricing("local", "tiny", p, stamp(0))?
         let data = load_snapshot_data(NOW)?
-        assert data.table.pricing(0, "local/tiny") == .Some(p)
+        assert data.table.begin(vamp.core.RouteRequest { model: "local/tiny" }).target(0) is .Some(target) && target.pricing == .Some(p)
         delete_model_pricing("local", "tiny", stamp(0))?
-        assert load_snapshot_data(NOW)?.table.pricing(0, "local/tiny") == .None
+        assert load_snapshot_data(NOW)?.table.begin(vamp.core.RouteRequest { model: "local/tiny" }).target(0) is .Some(after) && after.pricing.is_none()
     }
 }
 
@@ -325,8 +325,8 @@ test "rows damaged outside the repository are refused, not skipped" {
         for damage in [
             sql"UPDATE connections SET protocol = 'smtp' WHERE id = 'b'",
             sql"UPDATE connections SET protocol = 'openai-chat', base_url = 'http://169.254.169.254', allow_private_host = 0 WHERE id = 'b'",
-            sql"UPDATE connections SET base_url = 'https://api.test', mapping_text = '-' WHERE id = 'b'",
-            sql"UPDATE connections SET mapping_text = '*/*', custom_pricing_json = '{' WHERE id = 'b'",
+            sql"UPDATE connections SET base_url = 'https://api.test', routing_rule = '-' WHERE id = 'b'",
+            sql"UPDATE connections SET routing_rule = 'true', custom_pricing_json = '{' WHERE id = 'b'",
         ] {
             let _ = damage.exec()?
             assert try { load_snapshot_data(NOW)?; false } catch { RepoError.Corrupt { table: "connections", id: "b" } => true, _ => ? }

@@ -80,8 +80,10 @@ pub struct AddConnectionArgs {
     pub base_url: str
     /// ID of a credential registered beforehand with `vamp login`. Omit only for a server on this machine (loopback address).
     pub credential_ref: Option<str> = .None
-    /// Model mapping, one rule per line: `openai/*`, `-openai/o1`, `openai/gpt-5.5 -> gpt-5.5-turbo`. The last matching line wins.
-    pub mapping: str
+    /// One CEL expression over model, provider, model_name, protocol, input_tokens, max_output_tokens, stream and thread.
+    /// Return true to allow, false to deny, or a string or optional string to remap. Empty or invalid IDs deny.
+    /// Example: provider == "openai" && input_tokens <= 100000
+    pub routing_rule: str
     /// Position in the priority order. 0 is the highest. Appended to the end when omitted.
     pub priority: Option<u32> = .None
     /// Send the full `provider/model` ID upstream (needed by OpenRouter-style gateways).
@@ -99,8 +101,8 @@ pub struct AddConnectionArgs {
 @std.Json(deny_unknown_fields: true)
 pub struct UpdateConnectionArgs {
     pub id: str
-    /// Replaces the whole mapping text.
-    pub mapping: Option<str> = .None
+    /// Replace the CEL routing expression. Example: stream ? "fast-model" : ""
+    pub routing_rule: Option<str> = .None
     pub priority: Option<u32> = .None
     pub billing: Option<BillingArg> = .None
     /// The new origin must still match the credential.
@@ -187,9 +189,11 @@ pub struct GraphArgs {
 pub struct ExplainArgs {
     /// Model name as a client would send it.
     pub model: str
-    /// Client protocol. Shows whether each route needs translation.
+    /// Client protocol for CEL and translation checks. Defaults to openai-chat.
     pub protocol: Option<ProtocolArg> = .None
-    /// Conversation ID, to include its sticky connection.
+    /// Whether the client requests streaming. Defaults to false.
+    pub stream: Option<bool> = .None
+    /// Conversation ID for CEL and sticky selection.
     pub thread_id: Option<str> = .None
     pub input_tokens: Option<u64> = .None
     pub max_output_tokens: Option<u64> = .None
@@ -303,7 +307,7 @@ pub struct ConnectionOut {
     pub pause_until_ms: Option<u64>
     pub priority: u32
     pub base_url: str
-    pub mapping: str
+    pub routing_rule: str
     pub allow_private_host: bool
     pub keep_provider_prefix: bool
     pub allow_paid_fallback: bool
@@ -399,8 +403,6 @@ pub struct ExcludedOut {
     pub connection_id: str
     pub reason: str
     pub until_ms: Option<u64>
-    /// Line of the mapping rule that excluded the model.
-    pub mapping_line: Option<u64>
 }
 
 @derive(std.Json, std.JsonSchema)

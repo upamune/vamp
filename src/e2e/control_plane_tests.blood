@@ -55,7 +55,7 @@ test "a 2026-07-28 client configures, inspects and uses the gateway" {
 
             let shown = [read_resource(s, u) for u in URIS]
             assert text_at(shown[0], "connections.0.id") == "b" && text_at(shown[0], "connections.0.month.requests") == "2"
-            assert text_at(shown[1], "models.0.model") == "test/m1" && text_at(shown[1], "models.0.routes.0.connection_id") == "b"
+            assert text_at(shown[1], "models.0.model") == "openai/gpt-6.2-sol" && text_at(shown[1], "models.0.routes.0.connection_id") == "b"
             assert !text_at(shown[2], "month_by_connection.0").is_empty()
             assert text_at(shown[3], "connections.0.connection_id") == "b"
         }?
@@ -73,7 +73,7 @@ test "a 2025-11-25 client works within a session that ends for good" {
             let ready = vamp.mcp.raw_post(s.mcp, session, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
             assert vamp.proxy.status_of(ready) == "202" && vamp.proxy.body_of(ready).is_empty()
 
-            let add = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"add_connection\",\"arguments\":{\"id\":\"a\",\"provider\":\"test\",\"protocol\":\"openai-chat\",\"billing\":\"free\",\"base_url\":\"${origin_of(s.ports[0])}\",\"allow_private_host\":true,\"credential_ref\":\"key-0\",\"mapping\":\"test/m1 -> up-a\"}}}"
+            let add = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"add_connection\",\"arguments\":{\"id\":\"a\",\"provider\":\"test\",\"protocol\":\"openai-chat\",\"billing\":\"free\",\"base_url\":\"${origin_of(s.ports[0])}\",\"allow_private_host\":true,\"credential_ref\":\"key-0\",\"routing_rule\":\"model == 'test/m1' ? 'up-a' : ''\"}}}"
             let added = vamp.mcp.raw_post(s.mcp, session, add)
             assert vamp.proxy.status_of(added) == "200" && text_at(result_of(added), "structuredContent.connection.id") == "a"
             assert route_of(chat(s)) == "200 a test/m1 0"
@@ -141,7 +141,7 @@ test "no secret or conversation text reaches the database, the audit log or the 
             let refused = ask(s, "/v1/messages", MESSAGES_ASK)
             assert vamp.proxy.status_of(refused) != "200" && !refused.contains("sk-dummy")
             // 引数に鍵を入れても断るだけで、値を残さない。
-            let misplaced = tool(s, "add_connection", "{\"id\":\"c\",\"provider\":\"test\",\"protocol\":\"openai-chat\",\"billing\":\"free\",\"base_url\":\"https://api.example.test\",\"mapping\":\"test/*\",\"api_key\":\"${key_of(9)}\"}")
+            let misplaced = tool(s, "add_connection", "{\"id\":\"c\",\"provider\":\"test\",\"protocol\":\"openai-chat\",\"billing\":\"free\",\"base_url\":\"https://api.example.test\",\"routing_rule\":\"provider == 'test'\",\"api_key\":\"${key_of(9)}\"}")
             assert misplaced.starts_with("refused")
 
             let places: Vec<str> = [misplaced, history(s)]
@@ -165,6 +165,28 @@ test "no secret or conversation text reaches the database, the audit log or the 
                 assert !text.is_empty()
                 for hidden in [PROMPT, ANSWER, CLIENT, ADMIN, VAULT_KEY, OLD_ACCESS, OLD_REFRESH, NEW_ACCESS, NEW_REFRESH, "sk-dummy"] { assert if text.contains(hidden) { hidden } else { "" } == "" }
             }
+        }?
+    }
+}
+
+test "CEL evaluates client attributes before dispatch and remaps the actual upstream ID" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        with_gateway(Plan { upstreams: [[vamp.proxy.stream_reply("$CLAUDE_START$CLAUDE_END")], [vamp.proxy.reply(200, CHAT_ANSWER)]] }) { s, mocks, _ =>
+            assert connect(s, "a", 0, "anthropic-messages", "subscription", "")
+            assert connect(s, "b", 1, "openai-chat", "free", "")
+            let rule = "protocol == 'anthropic-messages' && stream && input_tokens > 0 && max_output_tokens == 50 && thread == 't1' ? 'live-' + model_name : ''"
+            let updated = tool(s, "update_connection", "{\"id\":\"a\",\"routing_rule\":\"$rule\"}")
+            assert text_at(updated, "connection.routing_rule") == rule
+            let dry = tool(s, "explain_route", "{\"model\":\"test/m1\",\"protocol\":\"anthropic-messages\",\"stream\":true,\"input_tokens\":10,\"max_output_tokens\":50,\"thread_id\":\"t1\"}")
+            assert text_at(dry, "primary") == "a" && text_at(dry, "routes.0.upstream_model") == "live-m1"
+            assert text_at(tool(s, "explain_route", "{\"model\":\"test/m1\"}"), "primary") == "b"
+            assert hits(mocks) == [0, 0]
+            let post = vamp.proxy.post("/v1/messages", MESSAGES_ASK_STREAM).replace("content-length:", "x-session-id: t1\r\ncontent-length:")
+            assert route_of(vamp.proxy.call(s.mcp.port, post)) == "200 a test/m1 0"
+            assert route_of(chat(s)) == "200 b test/m1 0"
+            assert hits(mocks) == [1, 1]
+            assert text_at(sent_to(mocks[0], 0), "model") == "live-m1"
+            assert text_at(sent_to(mocks[1], 0), "model") == "up-b"
         }?
     }
 }

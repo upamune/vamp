@@ -37,7 +37,7 @@ pub fn start_probe(hub: vamp.store.Hub, model: str, only: Option<str>) -> Probe 
     let body = std.bytes.Bytes.from_vec(std.bytes.of_str("{\"model\":\"$model\",\"max_tokens\":$PROBE_MAX_TOKENS,\"messages\":[{\"role\":\"user\",\"content\":\"Reply with: ok\"}]}"))
     let info = vamp.core.inspect_request(.OpenAiChat, body.view_of(), .None) catch { _ => fail vamp.core.ModelError.Invalid }
     let now = vamp.store.now_ms()
-    let route = hub.begin_route(vamp.store.RouteInput { model: model.clone(), input_tokens: info.input_tokens, max_output_tokens: info.max_output_tokens, only: only.clone() }, now)?
+    let route = hub.begin_route(vamp.store.RouteInput { protocol: .OpenAiChat, stream: info.stream, model: model.clone(), input_tokens: info.input_tokens, max_output_tokens: info.max_output_tokens, only: only.clone() }, now)?
     let event = vamp.store.UsageEvent { ts_ms: now, model: route.model(), protocol: .OpenAiChat, status_code: 503, error: .Some(.NoneEligible) }
     Probe { route: move route, body, info, event }
 }

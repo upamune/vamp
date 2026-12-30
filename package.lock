@@ -10,6 +10,14 @@ Lock {
       caps: [.Clock, .Fs, .Stdio]
     }
     LockedDep {
+      name: "cel"
+      url: "https://github.com/upamune/cel-blood.git"
+      version: "0.1.0"
+      commit: "57be04e7a724234417bb0a12b63dce83fa66bc3d"
+      hash: "blake3:910d14e3da8367cd8349d67bdde27ed05055f3a2cebfc25e84bf174cad7bbc82"
+      deps: ["regex"]
+    }
+    LockedDep {
       name: "html"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
@@ -65,6 +73,15 @@ Lock {
       commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
       hash: "blake3:ae0fdf7f5fab0cb421a4cd6b2d77927ac693fe5537f883c328c778bf04c022db"
       path: "pkg/motion"
+    }
+    LockedDep {
+      name: "regex"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.26"
+      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
+      hash: "blake3:dafa68882863000d06eb17bad561261bfc732f9e62593191d47f14a988cad823"
+      path: "pkg/regex"
     }
     LockedDep {
       name: "schedule"

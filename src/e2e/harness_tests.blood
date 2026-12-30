@@ -119,7 +119,7 @@ priv fn tool(s: Site, name: str, args: str) -> str needs { std.sys.Net, std.sys.
 
 /// 上流 `i` への接続を `add_connection` で加え、`test/m1` を `up-<id>` に対応させる。`extra` は `,` で始まる項目。
 priv fn connect(s: Site, id: str, i: u64, protocol: str, billing: str, extra: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let added = tool(s, "add_connection", "{\"id\":\"$id\",\"provider\":\"test\",\"protocol\":\"$protocol\",\"billing\":\"$billing\",\"base_url\":\"${origin_of(s.ports[i])}\",\"allow_private_host\":true,\"credential_ref\":\"key-$i\",\"mapping\":\"test/m1 -> up-$id\"$extra}")
+    let added = tool(s, "add_connection", "{\"id\":\"$id\",\"provider\":\"test\",\"protocol\":\"$protocol\",\"billing\":\"$billing\",\"base_url\":\"${origin_of(s.ports[i])}\",\"allow_private_host\":true,\"credential_ref\":\"key-$i\",\"routing_rule\":\"model in ['test/m1', 'openai/gpt-6.2-sol'] ? 'up-$id' : ''\"$extra}")
     text_at(added, "connection.id") == id
 }
 

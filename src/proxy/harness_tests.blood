@@ -162,7 +162,7 @@ priv fn seed(peers: [Peer], port: u16, vault: vamp.store.Vault, now: u64) needs 
             else { vamp.store.register_credential(vault, spec, p.key, by)? }
         }
         vamp.store.add_connection(vamp.store.ConnectionSpec {
-            id: p.id.clone(), provider: "test", protocol: p.protocol, auth: if p.oauth { .OAuth } else { .ApiKey }, billing: p.billing, mapping_text: "test/m1 -> up-${p.id}"
+            id: p.id.clone(), provider: "test", protocol: p.protocol, auth: if p.oauth { .OAuth } else { .ApiKey }, billing: p.billing, routing_rule: "model in ['test/m1', 'openai/gpt-6.2-sol'] ? 'up-${p.id}' : ''"
             base_url: base, allow_private_host: base.starts_with("http://")
             credential_ref: if p.key.is_empty() { .None } else { .Some("key-${p.id}") }
             pricing: if p.billing is .Paid { .Some(vamp.core.ModelPricing { base: vamp.core.Rates { input: 1_000_000, output: 2_000_000, cache_read: 0, cache_write: 0, cache_write_long: 0 } }) } else { .None }

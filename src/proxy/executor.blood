@@ -73,7 +73,7 @@ priv fn thread_of(req: http.Request) -> str {
 priv fn Run.route_and_send(mut run: Run, hub: vamp.store.Hub, mut socket: http.Socket, req: http.Request, timeouts: Timeouts)
     needs { AuthProvider, http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let input = vamp.store.RouteInput {
-        model: run.info.model.clone(), thread: thread_of(req)
+        model: run.info.model.clone(), thread: thread_of(req), protocol: run.protocol, stream: run.info.stream
         input_tokens: run.info.input_tokens, max_output_tokens: run.info.max_output_tokens
     }
     let begun = try hub.begin_route(input, run.event.ts_ms)
@@ -83,7 +83,6 @@ priv fn Run.route_and_send(mut run: Run, hub: vamp.store.Hub, mut socket: http.S
             let (status, message) = match e {
                 .Invalid => (400u16, "The model name is invalid.")
                 .Unknown => (404u16, "No connection serves this model.")
-                .Ambiguous => (400u16, "The model name matches several providers. Use `provider/model`.")
             }
             run.finish(status, .Some(if status == 404 { .NoRoute } else { .BadRequest }))
             let _ = send_error_reply(mut socket, run.protocol, status, message, run.headers)

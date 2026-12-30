@@ -9,6 +9,7 @@ Package {
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
     deps: [
         Dep { name: "dashboard" }
+        Dep { name: "cel", source: .Git { url: "https://github.com/upamune/cel-blood.git", rev: "57be04e7a724234417bb0a12b63dce83fa66bc3d" }, caps: [] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http.tls", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }

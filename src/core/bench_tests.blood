@@ -1,12 +1,16 @@
 /// 純粋コアのベンチマーク。`pub fn bench_*` が計測対象になる。
 ///
-/// 1 反復は、12 接続・各 6 行のマッピングを持つ構成への 1 回の呼び出し。
+/// 1 反復は、12 接続・各 1 件の CEL 式を持つ構成への 1 回の呼び出し。
 namespace vamp.core
 
-priv fn bench_mapping() -> ModelMapping {
-    ModelMapping.parse("*/*\n-openai/*\n-google/*\nopenai/gpt-6.2-sol\n*-mini\nmoonshotai/kimi-k3 -> kimi-k3-turbo") catch {
-        MappingError { .. } => ModelMapping { rules: [] },
-    }
+priv const BENCH_RULE: str = "model == 'moonshotai/kimi-k3' ? 'kimi-k3-turbo' : (provider == 'anthropic' && input_tokens <= 100000 ? model_name : '')"
+
+priv fn bench_rule() -> RoutingRule {
+    RoutingRule.compile(BENCH_RULE) catch { RuleError { .. } => RoutingRule { program: .Constant(false) } }
+}
+
+test "the benchmark CEL expression compiles" {
+    assert RoutingRule.compile(BENCH_RULE)?.program is .Checked(_, _)
 }
 
 priv fn bench_table() -> RoutingTable {
@@ -17,7 +21,7 @@ priv fn bench_table() -> RoutingTable {
             rate: RateLimits { requests: .Some(1_000_000), input_tokens: .Some(1_000_000_000), output_tokens: .Some(1_000_000_000) }
         }
         list.push(Connection {
-            id: "account-$i", provider: "anthropic", protocol: .AnthropicMessages, priority: i, mapping: bench_mapping(), limits
+            id: "account-$i", provider: "anthropic", protocol: .AnthropicMessages, priority: i, routing_rule: bench_rule(), limits
             billing: if i < 4 { .Subscription } else { .Paid }
         })
     }
@@ -35,11 +39,11 @@ priv fn bench_runtime() -> Vec<AccountRuntime> {
 priv fn bench_route(mut b: std.perf.Bencher, mode: SelectionMode) -> u64 {
     let table = bench_table()
     let runtime = bench_runtime()
-    let req = RouteRequest { model: "anthropic/claude-opus-5-6", mode, sticky: .Some(0), input_tokens: 20_000, max_output_tokens: 4000 }
+    let req = RouteRequest { model: "anthropic/claude-opus-5-6", input_tokens: 20_000, max_output_tokens: 4000 }
     let acc: u64 = 0
     while b.step() {
-        let s = table.begin(req.model)
-        if (try table.next_dispatch(runtime, mut s, req, 1_000_000)) is .Ok(d) { acc = acc.wrapping_add(d.connection.to_u64() + 1) }
+        let s = table.begin(req)
+        if (try table.next_dispatch(runtime, mut s, Selection { mode, sticky: .Some(0) }, 1_000_000)) is .Ok(d) { acc = acc.wrapping_add(d.connection.to_u64() + 1) }
     }
     acc.black_box()
 }
@@ -50,27 +54,33 @@ pub fn bench_route_smart(mut b: std.perf.Bencher) -> u64 { bench_route(mut b, .S
 
 pub fn bench_route_least_used(mut b: std.perf.Bencher) -> u64 { bench_route(mut b, .LeastUsed) }
 
-/// 課金許可の確定だけ。
+/// CEL の評価を済ませた後の課金許可の確定だけ。
 pub fn bench_paid_policy(mut b: std.perf.Bencher) -> u64 {
     let table = bench_table()
-    let acc: u64 = 0
-    while b.step() { if table.begin("anthropic/claude-opus-5-6").policy is .Denied { acc = acc.wrapping_add(1) } }
-    acc.black_box()
-}
-
-pub fn bench_mapping_evaluate(mut b: std.perf.Bencher) -> u64 {
-    let m = bench_mapping()
-    let model = "anthropic/claude-opus-5-6"
+    let s = table.begin(RouteRequest { model: "anthropic/claude-opus-5-6" })
     let acc: u64 = 0
     while b.step() {
-        if m.evaluate(model) is .Allowed(rule) { acc = acc.wrapping_add(rule + 1) }
+        let (_, _, policy) = paid_policy(table, s.targets)
+        if policy is .Denied { acc = acc.wrapping_add(1) }
     }
     acc.black_box()
 }
 
-pub fn bench_mapping_parse(mut b: std.perf.Bencher) -> u64 {
+pub fn bench_cel_evaluate(mut b: std.perf.Bencher) -> u64 {
+    let rule = bench_rule()
+    let .Some(input) = activation(RouteRequest { model: "anthropic/claude-opus-5-6", input_tokens: 20_000 }) else { return 0 }
     let acc: u64 = 0
-    while b.step() { acc = acc.wrapping_add(bench_mapping().rules.len()) }
+    while b.step() {
+        if evaluate_rule(rule, input) is .Remap(id) { acc = acc.wrapping_add(id.len()) }
+    }
+    acc.black_box()
+}
+
+pub fn bench_cel_compile(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    while b.step() {
+        if bench_rule().program is .Checked(_, _) { acc = acc.wrapping_add(1) }
+    }
     acc.black_box()
 }
 

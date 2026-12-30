@@ -132,13 +132,13 @@ priv fn encode_form(form: web.Form) -> Option<str> {
     let w = std.json.Writer.new()
     let valid = true
     w.object { mut w =>
-        for name in ["id", "connection_id", "provider", "protocol", "billing", "auth", "base_url", "credential_ref", "mapping", "model", "thread_id", "action", "mode", "vendor", "method", "session_id", "callback_url"] {
+        for name in ["id", "connection_id", "provider", "protocol", "billing", "auth", "base_url", "credential_ref", "routing_rule", "model", "thread_id", "action", "mode", "vendor", "method", "session_id", "callback_url"] {
             if form.get(name) is .Some(value) && !value.is_empty() { w.field_str(name, value) }
         }
-        for name in ["allow_paid_fallback", "sticky_enabled"] {
+        for name in ["allow_paid_fallback", "sticky_enabled", "stream"] {
             if form.get(name) is .Some(value) { w.field_bool(name, value == "true") }
         }
-        for name in ["priority", "allowed_fails", "cooldown_sec", "minutes", "rpm", "itpm", "otpm", "daily_budget_usd", "monthly_budget_usd", "max_cost_multiplier"] {
+        for name in ["input_tokens", "max_output_tokens", "priority", "allowed_fails", "cooldown_sec", "minutes", "rpm", "itpm", "otpm", "daily_budget_usd", "monthly_budget_usd", "max_cost_multiplier"] {
             let .Some(raw) = form.get(name) else { continue }
             if raw.is_empty() {
                 if name != "minutes" && name != "priority" { w.field_null(name) }

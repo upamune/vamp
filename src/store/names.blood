@@ -52,14 +52,7 @@ pub fn error_kind_of(f: vamp.core.Failure) -> ErrorKind {
     }
 }
 
-pub fn protocol_name(p: vamp.core.WireProtocol) -> str {
-    match p {
-        .OpenAiChat => "openai-chat"
-        .OpenAiResponses => "openai-responses"
-        .AnthropicMessages => "anthropic-messages"
-        .GoogleGenAi => "google-genai"
-    }
-}
+pub fn protocol_name(p: vamp.core.WireProtocol) -> str { vamp.core.protocol_name(p) }
 
 pub fn protocol_from(name: str) -> Option<vamp.core.WireProtocol> {
     let all: [vamp.core.WireProtocol; 4] = [.OpenAiChat, .OpenAiResponses, .AnthropicMessages, .GoogleGenAi]

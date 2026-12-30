@@ -39,6 +39,8 @@ pub struct RouteInput {
     pub model: str
     /// 会話 ID。なければ空。
     pub thread: str = ""
+    pub protocol: vamp.core.WireProtocol = .OpenAiChat
+    pub stream: bool = false
     pub input_tokens: u64
     pub max_output_tokens: u64
     /// この ID の接続だけを使う。管理者の疎通確認でだけ指定し、クライアントの値は入れない。
@@ -52,7 +54,7 @@ pub struct RouteInput {
 pub linear struct ActiveRoute {
     priv snapshot: std.sync.Shared<Snapshot>
     priv request: vamp.core.RouteRequest
-    priv thread: str
+    priv selection: vamp.core.Selection
     priv session: vamp.core.RouteSession
 }
 
@@ -121,34 +123,34 @@ pub struct ModelCooldown { pub model: str, pub availability: vamp.core.Availabil
 pub fn Hub.begin_route(h: Hub, move input: RouteInput, now_ms: u64) -> ActiveRoute fails { vamp.core.ModelError } {
     let snapshot = h.snapshot()
     errdefer std.sync.Shared.release(move snapshot)
-    let resolved = snapshot.with { s => try s.table.resolve_model(input.model) }
-    let model = match resolved {
-        .Ok(id) => id
-        .Err(e) => fail e
-    }
-    let bound: Option<str> = .None
-    if !input.thread.is_empty() {
-        bound = h.runtime.with { mut r =>
-            if r.sticky.lookup(input.thread, model, now_ms) is .Some(id) { .Some(id.to_owned()) } else { .None }
-        }
+    let request = vamp.core.RouteRequest {
+        model: vamp.core.resolve_model(input.model)?
+        thread: input.thread.clone()
+        protocol: input.protocol
+        stream: input.stream
+        input_tokens: input.input_tokens
+        max_output_tokens: input.max_output_tokens
     }
     let session = match input.only {
         .Some(id) => {
-            let pinned = snapshot.with { s => if s.table.index_of(id) is .Some(i) { Option<vamp.core.RouteSession>.Some(s.table.begin_only(i, model)) } else { Option<vamp.core.RouteSession>.None } }
-            pinned ?? fail vamp.core.ModelError.Unknown
+            let i = snapshot.with { s => s.table.index_of(id) } ?? fail vamp.core.ModelError.Unknown
+            snapshot.with { s => s.table.begin_only(i, request) }
         }
-        .None => snapshot.with { s => s.table.begin(model) }
+        .None => snapshot.with { s => s.table.begin(request) }
     }
-    let request = snapshot.with { s =>
-        vamp.core.RouteRequest {
-            model: model.clone()
+    let bound: Option<str> = .None
+    if !request.thread.is_empty() {
+        bound = h.runtime.with { mut r =>
+            if r.sticky.lookup(request.thread, request.model, now_ms) is .Some(id) { .Some(id.to_owned()) } else { .None }
+        }
+    }
+    let selection = snapshot.with { s =>
+        vamp.core.Selection {
             mode: s.settings.mode
             sticky: if bound is .Some(id) { s.table.index_of(id) } else { .None }
-            input_tokens: input.input_tokens
-            max_output_tokens: input.max_output_tokens
         }
     }
-    ActiveRoute { snapshot: move snapshot, request: move request, thread: input.thread, session }
+    ActiveRoute { snapshot: move snapshot, request: move request, selection, session: move session }
 }
 
 pub fn ActiveRoute.release(move route: ActiveRoute) {
@@ -182,23 +184,24 @@ priv fn Ticket.load_of(t: Ticket, tokens: Option<vamp.core.TokenUsage>) -> vamp.
 
 /// 次の接続を選び、上限の確認と予約を不可分に行う。
 pub fn Hub.dispatch(h: Hub, mut route: ActiveRoute, now_ms: u64) -> Ticket fails { vamp.core.RouteStop } {
-    let session = route.session
-    let picked = route.snapshot.with { s =>
-        h.runtime.with { mut r => try next_ticket(mut r, s, route.request, mut session, now_ms) }
+    let snapshot = route.snapshot.share()
+    defer std.sync.Shared.release(move snapshot)
+    let picked = snapshot.with { s =>
+        h.runtime.with { mut r => try next_ticket(mut r, s, route.request.model, route.selection, mut route.session, now_ms) }
     }
-    route.session = session
     match move picked {
         .Ok(ticket) => ticket
         .Err(stop) => fail stop
     }
 }
 
-priv fn next_ticket(mut r: Runtime, s: Snapshot, req: vamp.core.RouteRequest, mut session: vamp.core.RouteSession, now_ms: u64) -> Ticket fails { vamp.core.RouteStop } {
-    let states = r.states_for(s.table, req.model)
+priv fn next_ticket(mut r: Runtime, s: Snapshot, model: str, selection: vamp.core.Selection, mut session: vamp.core.RouteSession, now_ms: u64) -> Ticket fails { vamp.core.RouteStop } {
+    let states = r.states_for(s.table, model)
     loop {
-        let d = s.table.next_dispatch(states, mut session, req, now_ms)?
+        let d = s.table.next_dispatch(states, mut session, selection, now_ms)?
         // 新しい設定で上限が下がったか接続が消えていれば予約できないので、次の候補へ進む。
-        if r.reserve(s, d, req.model, now_ms) is .Some(ticket) { break ticket }
+        let .Some(target) = session.target(d.connection) else { continue }
+        if r.reserve(s, d, target, now_ms) is .Some(ticket) { break ticket }
     }
 }
 
@@ -216,7 +219,7 @@ pub fn Hub.succeed(h: Hub, route: ActiveRoute, move t: Ticket, tokens: Option<va
         let .Some(i) = r.find(connection_id, generation) else { return }
         r.accounts[i].clear_auth_error()
         r.accounts[i].record_success(model, now_ms)
-        if r.sticky_enabled { r.sticky.bind(route.thread, model, connection_id, now_ms) }
+        if r.sticky_enabled { r.sticky.bind(route.request.thread, model, connection_id, now_ms) }
     }
 }
 
@@ -225,18 +228,16 @@ pub fn Hub.succeed(h: Hub, route: ActiveRoute, move t: Ticket, tokens: Option<va
 /// `tokens` は課金された分。応答が始まる前の失敗なら `.Some(TokenUsage {})`、使用量が不明なら `.None` を渡す。
 pub fn Hub.record_failure(h: Hub, mut route: ActiveRoute, move t: Ticket, failure: vamp.core.Failure, tokens: Option<vamp.core.TokenUsage>, now_ms: u64) -> AfterFailure {
     let policy = route.snapshot.with { s => s.settings.cooldown }
-    let session = route.session
     let step = h.runtime.with { mut r =>
         let slot = r.find(t.connection_id, t.generation)
         let state = if slot is .Some(i) { r.accounts[i].cooldown_of(route.request.model) } else { vamp.core.CooldownState.new() }
-        let next = session.record_failure(t.target.auth, mut state, policy, failure, now_ms)
+        let next = route.session.record_failure(t.target.auth, mut state, policy, failure, now_ms)
         if slot is .Some(i) && !(next is .RefreshAuth) {
             store_cooldown(mut r.accounts[i], route.request.model, state, now_ms)
             if failure is .Unauthorized { r.accounts[i].auth_error = true }
         }
         next
     }
-    route.session = session
     if step is .RefreshAuth { return .RefreshAuth(move t) }
     let actual = t.load_of(tokens)
     let _ = h.settle(move t, actual, now_ms)
@@ -311,7 +312,7 @@ pub fn Hub.reset_credential(h: Hub, ref_id: str) {
 pub fn Hub.explain_route(h: Hub, input: RouteInput, now_ms: u64) -> vamp.core.RouteExplanation fails { vamp.core.ModelError } {
     let route = h.begin_route(input.clone(), now_ms)?
     let states = route.snapshot.with { s => h.runtime.with { mut r => r.states_for(s.table, route.request.model) } }
-    let out = route.snapshot.with { s => s.table.explain_session(states, route.session, route.request, now_ms) }
+    let out = route.snapshot.with { s => s.table.explain_session(states, route.session, route.request.model, route.selection, now_ms) }
     route.release()
     out
 }
@@ -417,7 +418,7 @@ priv fn Runtime.states_for(r: Runtime, table: vamp.core.RoutingTable, model: str
     out
 }
 
-priv fn Runtime.reserve(mut r: Runtime, s: Snapshot, d: vamp.core.Dispatch, model: str, now_ms: u64) -> Option<Ticket> {
+priv fn Runtime.reserve(mut r: Runtime, s: Snapshot, d: vamp.core.Dispatch, target: vamp.core.RouteTarget, now_ms: u64) -> Option<Ticket> {
     let .Some(c) = s.table.connection(d.connection) else { return .None }
     let .Some(i) = r.slot_of(c.id) else { return .None }
     let limits = r.accounts[i].limits
@@ -425,11 +426,11 @@ priv fn Runtime.reserve(mut r: Runtime, s: Snapshot, d: vamp.core.Dispatch, mode
     match move reserved {
         .Ok(reservation) => .Some(Ticket {
             connection_id: c.id.clone()
-            target: target_of(s, d.connection, c, model)
+            target: target_of(s, d.connection, c, target.upstream_model)
             reason: d.reason
             fallback_count: d.fallback_count
             billing: c.billing
-            pricing: s.table.pricing(d.connection, model)
+            pricing: target.pricing
             generation: r.accounts[i].generation
             reservation
         })
@@ -437,12 +438,11 @@ priv fn Runtime.reserve(mut r: Runtime, s: Snapshot, d: vamp.core.Dispatch, mode
     }
 }
 
-priv fn target_of(s: Snapshot, index: u16, c: vamp.core.Connection, model: str) -> Target {
-    let upstream = s.table.upstream_model(index, model) ?? ""
+priv fn target_of(s: Snapshot, index: u16, c: vamp.core.Connection, upstream: str) -> Target {
     let m = s.meta[index.to_u64()]
     Target {
         base_url: m.base_url.clone()
-        upstream_model: upstream.to_owned()
+        upstream_model: upstream.clone()
         protocol: c.protocol
         auth: c.auth
         credential_ref: m.credential_ref.clone()

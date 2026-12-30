@@ -221,7 +221,7 @@ test "health, models and unknown paths" {
             ]
         })?
         assert body_of(o.answers[0]) == "{\"status\":\"ok\"}"
-        assert body_of(o.answers[1]).contains("\"id\":\"test/m1\"") && count_of(body_of(o.answers[1]), "\"object\":\"model\"") == 1
+        assert body_of(o.answers[1]).contains("\"id\":\"openai/gpt-6.2-sol\"") && count_of(body_of(o.answers[1]), "\"object\":\"model\"") == 1
         let codes: Vec<str> = []
         for a in o.answers { codes.push(status_of(a)) }
         assert std.text.join(codes, " ") == "200 200 405 404 404 400 400"

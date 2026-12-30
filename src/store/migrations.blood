@@ -54,7 +54,7 @@ CREATE TABLE connections(
     state TEXT NOT NULL CHECK (state IN ('active', 'paused', 'disabled')),
     pause_until_ms INTEGER CHECK (pause_until_ms IS NULL OR state = 'paused'),
     priority INTEGER NOT NULL CHECK (priority >= 0),
-    mapping_text TEXT NOT NULL,
+    routing_rule TEXT NOT NULL,
     base_url TEXT NOT NULL,
     allow_private_host INTEGER NOT NULL CHECK (allow_private_host IN (0, 1)),
     keep_provider_prefix INTEGER NOT NULL CHECK (keep_provider_prefix IN (0, 1)),

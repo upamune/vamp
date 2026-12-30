@@ -42,7 +42,7 @@ test "credentials of all three clis are imported and stored encrypted" {
                     .Codex => .Codex
                     .Claude => .ClaudeOAuth
                     .Gemini => .GeminiOAuth
-                }, provider_name(f.vendor), info.ref_id, "test/*"), .None, BY)?
+                }, provider_name(f.vendor), info.ref_id), .None, BY)?
             }
             assert stored_text(m, "ref-openai", CODEX_URL)? == "$access dummy-r1 acct-9"
             assert stored_text(m, "ref-anthropic", CLAUDE_ORIGIN)? == "dummy-a2 dummy-r2 "
@@ -123,7 +123,7 @@ test "setup tokens, gemini keys and cli accounts are checked before they are sto
         assert (try m.register_setup_token("setup2", secret_copy("sk-ant-api03-dummy"), BY)) == .Err(.InvalidRequest)
         m.register_gemini_key("gem", secret_copy("AIzadummydummydummydummy"), BY)?
         assert (try m.register_gemini_key("gem2", secret_copy("sk-dummydummydummydummy"), BY)) == .Err(.InvalidRequest)
-        vamp.store.add_connection(plan_connection(.GeminiCredits, "credits", "gem", "google/*"), .None, BY)?
+        vamp.store.add_connection(plan_connection(.GeminiCredits, "credits", "gem"), .None, BY)?
 
         let dir = std.r#test.TempDir.with_prefix("vamp-cli")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -134,7 +134,7 @@ test "setup tokens, gemini keys and cli accounts are checked before they are sto
         put_file("${dir.path()}/plain", "", 0o600)?
         std.sys.Fs.symlink(home, "${dir.path()}/link")?
         m.register_claude_cli("cli", CliAccount { config_dir: home.clone(), binary: bin.clone() }, BY)?
-        vamp.store.add_connection(plan_connection(.ClaudeCli, "cli", "cli", "anthropic/*"), .None, BY)?
+        vamp.store.add_connection(plan_connection(.ClaudeCli, "cli", "cli"), .None, BY)?
         let root = dir.path().clone()
         // 設定ディレクトリの指定が悪いものと、実行ファイルの指定が悪いもの。
         let bad_dirs: Vec<(str, CliAccountError)> = [

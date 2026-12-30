@@ -38,7 +38,7 @@
 
 - **Four wire protocols, one gateway** — Accepts OpenAI Chat Completions (`/v1/chat/completions`), OpenAI Responses (`/v1/responses`), Anthropic Messages (`/v1/messages`), and Google GenAI (`/v1beta/models/...`). Same-protocol requests pass through with zero loss; cross-protocol requests translate cleanly in pure code, including tool use, reasoning effort, and SSE streaming.
 - **API keys and subscriptions side by side** — Mix multiple API keys (OpenAI, Anthropic, Google, OpenRouter, custom/local endpoints) with ChatGPT (`codex`), Claude (`setup-token` / isolated `claude` CLI bridge), and Gemini (AI Pro/Ultra credit keys / Code Assist OAuth) accounts under one routing table.
-- **Proven routing & failover primitives** — Amp-style model mapping DSL, LiteLLM-style cooldowns (`429`/`402` instant cooldown, `5xx` sliding window, `401` single-flight OAuth refresh), Magpie selection modes (`order`, `smart`, `least-used`), and sticky sessions for prompt cache locality.
+- **Proven routing & failover primitives** — per-connection [CEL routing](#cel-routing), LiteLLM-style cooldowns (`429`/`402` instant cooldown, `5xx` sliding window, `401` single-flight OAuth refresh), Magpie selection modes (`order`, `smart`, `least-used`), and sticky sessions for prompt cache locality.
 - **Hard flat-rate protection** — Paid fallback policy is locked from the configured primary route *before* checking cooldowns, budgets, or stickiness (enforced at the type level and exhaustively model-checked). A cooled-down or exhausted subscription will never silently spill over to a pay-as-you-go API key unless you explicitly opt in.
 - **Built-in Streamable HTTP MCP server (`POST /mcp`)** — Dual-era support for MCP `2026-07-28` (stateless) and `2025-11-25` / `2025-06-18` (session handshake), exposing 17 tools and 4 resources so AI agents can manage routes, inspect cooldowns, run live health checks, and query usage.
 - **Zero native FFI, zero-content, tiny footprint** — Embedded pure-Blood SQLite (WAL + reader pool), Fail-Closed AES-256-GCM vault with origin-bound AAD, strict `NO_CONTENT` storage (prompts and responses are never logged or written to disk), **0.74 ms** median TTFT overhead, and **14–28 MiB** RSS.
@@ -153,7 +153,7 @@ Then attach it to a connection via the MCP `add_connection` tool (secrets are ne
   "billing": "paid",
   "base_url": "https://api.openai.com",
   "credential_ref": "openai-main",
-  "mapping": "openai/*"
+  "routing_rule": "provider == 'openai'"
 }
 ```
 
@@ -176,7 +176,7 @@ Supported `protocol` values: `openai-chat`, `openai-responses`, `anthropic-messa
 
 ## Connecting Clients
 
-Use `$VAMP_CLIENT_TOKEN` for all inference clients. Models use canonical `provider/model` IDs (e.g., `anthropic/claude-opus-5-6`); unprefixed names resolve automatically when present in the built-in catalog or an exact mapping rule.
+Use `$VAMP_CLIENT_TOKEN` for all inference clients. Models use canonical `provider/model` IDs (e.g., `anthropic/claude-opus-5-6`); unprefixed names resolve automatically when present in the built-in catalog.
 
 ### Claude Code
 
@@ -227,15 +227,36 @@ client = genai.Client(api_key="<VAMP_CLIENT_TOKEN>", http_options={"base_url": "
 
 ## Routing & Failover
 
-### Model Mapping DSL
+### CEL routing
 
-Each connection carries a line-oriented rule list. **Last match wins**; models matching no rule are rejected.
+Set one `routing_rule` per connection in the dashboard or via `add_connection` / `update_connection`. vamp uses [upamune/cel-blood](https://github.com/upamune/cel-blood/tree/57be04e7a724234417bb0a12b63dce83fa66bc3d) with no host functions, capabilities or native FFI. Configuration writes validate the expression. Each snapshot compiles it once and reuses it for every request. Login and import default to a provider check such as `provider == "openai"`.
 
-```text
-*/*                                  # allow all models
--google/*                            # exclude Google models
-claude-*                             # patterns without '/' match the model name segment
-moonshotai/kimi-k3 -> kimi-k3-turbo  # remap upstream model ID (exact allow lines only)
+| CEL variable | Type | Value |
+| --- | --- | --- |
+| `model` | string | Canonical `provider/model` ID |
+| `provider`, `model_name` | string | Parts before and after the first slash |
+| `protocol` | string | Client protocol, one of `openai-chat`, `openai-responses`, `anthropic-messages`, `google-genai` |
+| `input_tokens`, `max_output_tokens` | int | Estimated input and requested output limit |
+| `stream` | bool | Whether the client requests streaming |
+| `thread` | string | Session ID or an empty string |
+
+Each row below is a complete expression.
+
+| Rule | Result |
+| --- | --- |
+| `true` | Allow any model |
+| `model.startsWith("anthropic/") && !model.endsWith("-haiku")` | Filter by prefix and suffix |
+| `model == "anthropic/claude-opus-5-6" && input_tokens <= 100000` | Limit the input estimate for one model |
+| `model == "moonshotai/kimi-k3" ? "kimi-k3-turbo" : ""` | Remap one model and deny the rest |
+| `stream ? optional.of("fast") : optional.none()` | Serve only streams and send them to `fast` |
+
+A boolean `true` keeps the normal upstream ID (the name alone unless `keep_provider_prefix` is set). A string or optional string supplies the exact upstream ID. False, empty, absent or unsafe values deny the connection. The checker also permits `dyn`, with the same runtime checks. Other result types, parse errors and type errors reject the configuration. Rules are limited to 4,096 UTF-8 bytes, 2,000 cost units, depth 32 and 64 comprehension iterations. Errors, unknown results and exhausted limits deny the connection. The chosen IDs, prices and paid fallback policy stay fixed across retries.
+
+`vamp graph` and `/v1/models` evaluate the built-in catalog with healthy accounts, OpenAI Chat, zero tokens, no streaming and no thread. Use `--model provider/model` to evaluate a specific ID, including a custom one. For a dry run with request attributes, use the dashboard, `explain_route` or the command below. The output limit defaults to 16,384 for a dry run. Add `--live` for the running gateway's current state.
+
+```sh
+vamp graph --explain --model anthropic/claude-opus-5-6 --protocol anthropic-messages \
+  --input-tokens 80000 --max-output-tokens 4096 --stream --thread-id example
 ```
 
 ### Selection Modes & Sticky Sessions
@@ -301,14 +322,16 @@ make bench              # microbenchmarks via `blood bench`
 ```
 
 - **Exhaustive model checking (`pkg/verify`)** — Finite-state models invoke the production pure-core functions directly and verify flat-rate protection & retry caps (94,993 + 235,376 states), cooldown state transitions (4,204 states), and shared multi-model budget reservations (967 states) to `Proved`, with 23/23 dropped-guard mutations caught.
-- **Property-based fuzzing (`std.Tape`)** — 31 fuzz targets covering DSL parsing, protocol translation, arbitrary SSE chunk splitting, header/URL parsing, egress classification, and MCP header sentinels.
+- **Property-based fuzzing (`std.Tape`)** — 31 fuzz targets covering CEL compilation, evaluation and safe remapping, protocol translation, arbitrary SSE chunk splitting, header/URL parsing, egress classification, and MCP header sentinels.
 - **Full-stack E2E suite (`src/e2e/`)** — Runs the real loopback server, SQLite WAL database, encrypted Vault, and mock upstreams to test failover, cross-protocol tool use (non-stream & SSE), dual-era MCP, token separation, and raw SQLite/WAL byte scans verifying that zero secrets or conversation text hit disk.
 
 ## Benchmarks
 
-Measured on **2026-12-30** on Ubuntu 26.04 LTS (Linux 7.0.0-38, KVM, 4 vCPU Intel Broadwell, 5.7 GiB RAM, Blood v0.0.26 release `x86-64-v3`). Each figure is the median across 3 runs against local mock upstreams (cleartext loopback; upstream TLS and model generation time excluded).
+Measured on **2026-12-30** on Ubuntu 26.04 LTS (Linux 7.0.0-38, KVM, 4 vCPU Intel Broadwell, 5.7 GiB RAM, Blood v0.0.26 release `x86-64-v3`).
 
 ### End-to-End Gateway (`vamp serve`, 32 workers)
+
+These gateway measurements predate CEL routing. Each figure is the median across three runs against local mock upstreams over cleartext loopback, excluding upstream TLS and model generation time.
 
 | Metric | Direct (median / p95) | via vamp (median / p95) | Overhead / Throughput |
 | --- | ---: | ---: | ---: |
@@ -323,23 +346,28 @@ Measured on **2026-12-30** on Ubuntu 26.04 LTS (Linux 7.0.0-38, KVM, 4 vCPU Inte
 **Memory & durability:** `14 MiB` RSS at startup, `28 MiB` peak RSS (`VmHWM`) after full load runs, and `14,970 / 14,970` usage events persisted with zero drops.
 
 <details>
-<summary><strong>Pure-core &amp; translation microbenchmarks (<code>blood bench --samples 31</code>)</strong></summary>
+<summary><strong>Pure-core and translation microbenchmarks with CEL (<code>blood --json bench --samples 31</code>)</strong></summary>
 
-| Component | Median | p95 | Heap Allocs | Buffer Copies |
-| --- | ---: | ---: | ---: | ---: |
-| Paid fallback policy check (12 conns × 6 rules) | 1.39 µs | 1.90 µs | **0** | **0** |
-| Budget reserve + settle | 88 ns | 105 ns | **0** | **0** |
-| Cooldown state transition | 23 ns | 28 ns | **0** | **0** |
-| Model mapping evaluation | 226 ns | 311 ns | **0** | **0** |
-| Route selection (`order` / `smart` / `least-used`) | 6.44 / 6.66 / 7.11 µs | 8.35 / 9.12 / 9.02 µs | **0** | **0** |
-| Request passthrough (102 KiB) | 296 µs | 346 µs | 2 | 0 |
-| Request translation, Messages → Chat (102 KiB) | 435 µs | 576 µs | 1,028 | 140 |
-| Request translation, Messages → Gemini (102 KiB) | 430 µs | 537 µs | 988 | 140 |
-| SSE passthrough (1,000 events, 124 KiB) | 0.80 ms | 1.06 ms | 1,016 | 0 |
-| SSE translation, Messages → Chat (1,000 events) | 2.66 ms | 3.67 ms | 8,042 | 0 |
-| SSE translation, Messages → Responses (1,000 events) | 2.51 ms | 3.20 ms | 8,134 | 0 |
+One run on Linux AMD64 with Blood v0.0.26. Each routing iteration binds one request, evaluates one compiled expression on each of 12 connections and dispatches once. Two accounts are cooling down. The separate policy benchmark starts with the CEL results already available and a flat-rate primary that denies paid fallback. The CEL evaluation benchmark reuses the request bindings.
 
-Benchmark process peak RSS: `≤ 3.2 MiB`.
+| Component | Median | p95 | Heap allocs | Buffer copies | Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| CEL environment and compilation | 330.57 µs | 449.78 µs | 2,004 | 866 | 3.42 MiB |
+| One CEL evaluation | 1.545 µs | 1.884 µs | 3 | 0 | 3.70 MiB |
+| Routing, `order` | 35.01 µs | 60.56 µs | 42 | 0 | 6.02 MiB |
+| Routing, `smart` | 28.63 µs | 39.24 µs | 42 | 0 | 6.07 MiB |
+| Routing, `least-used` | 39.41 µs | 87.96 µs | 42 | 0 | 6.02 MiB |
+| Paid fallback policy after CEL | 4.95 ns | 7.54 ns | 0 | 0 | 6.07 MiB |
+| Budget reserve and settle | 96.59 ns | 111.69 ns | 0 | 0 | 2.79 MiB |
+| Cooldown cycle | 24.49 ns | 41.39 ns | 0 | 0 | 2.66 MiB |
+| Request passthrough (102 KiB) | 364 µs | 1,277 µs | 2 | 0 | 2.96 MiB |
+| Request translation, Messages → Chat (102 KiB) | 457 µs | 663 µs | 1,028 | 140 | 3.63 MiB |
+| Request translation, Messages → Gemini (102 KiB) | 652 µs | 5,287 µs | 988 | 140 | 3.64 MiB |
+| SSE passthrough (1,000 events, 124 KiB) | 0.77 ms | 1.09 ms | 1,016 | 0 | 2.95 MiB |
+| SSE translation, Messages → Chat (1,000 events) | 2.41 ms | 3.36 ms | 8,042 | 0 | 3.29 MiB |
+| SSE translation, Messages → Responses (1,000 events) | 3.03 ms | 8.01 ms | 8,134 | 0 | 3.46 MiB |
+
+Allocation and copy counts are per iteration. Peak RSS is for the benchmark process, including setup.
 
 </details>
 

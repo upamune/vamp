@@ -9,8 +9,6 @@ pub const MAX_CONNECTIONS: u64 = 256
 /// SQLite の整数で表せる最大値。
 priv const MAX_INT: u64 = 9_223_372_036_854_775_807
 
-priv const MAX_MAPPING_LEN: u64 = 65_536
-
 priv const MAX_STICKY_CAPACITY: u64 = 65_536
 
 @derive(Eq, Show)
@@ -21,7 +19,7 @@ pub enum RepoError {
     InvalidProvider
     /// 正規の形でない URL、または `allow_private_host` なしの平文 HTTP。
     InvalidUrl
-    InvalidMapping { error: vamp.core.MappingError }
+    InvalidRule { error: vamp.core.RuleError }
     OutOfRange { field: str }
     /// 認証情報の種類・プロバイダー・送信先が接続と合わない。
     CredentialMismatch
@@ -41,7 +39,7 @@ pub struct ConnectionSpec {
     pub protocol: vamp.core.WireProtocol
     pub auth: vamp.core.AuthKind = .ApiKey
     pub billing: vamp.core.BillingKind
-    pub mapping_text: str
+    pub routing_rule: str
     pub base_url: str
     /// 事前に登録した認証情報の参照 ID。認証の要らないローカルのサーバーなら `.None`。
     pub credential_ref: Option<str> = .None
@@ -121,7 +119,7 @@ priv struct ConnectionRow {
     priv state: str
     priv pause_until_ms: Option<u64>
     priv priority: u32
-    priv mapping_text: str
+    priv routing_rule: str
     priv base_url: str
     priv allow_private_host: bool
     priv keep_provider_prefix: bool
@@ -190,11 +188,11 @@ pub fn add_connection(spec: ConnectionSpec, position: Option<u32>, by: Stamp) ne
         let billing = billing_name(spec.billing)
         let pricing = encode_pricing(spec.pricing)
         let _ = tx.exec(sql"INSERT INTO connections(
-                id, provider, protocol, auth_kind, billing_kind, state, pause_until_ms, priority, mapping_text, base_url,
+                id, provider, protocol, auth_kind, billing_kind, state, pause_until_ms, priority, routing_rule, base_url,
                 allow_private_host, keep_provider_prefix, allow_paid_fallback, max_cost_multiplier_permille,
                 credential_ref, custom_pricing_json, created_at_ms, updated_at_ms)
             VALUES(
-                ${spec.id}, ${spec.provider}, $protocol, $auth, $billing, 'active', NULL, $at, ${spec.mapping_text}, ${spec.base_url},
+                ${spec.id}, ${spec.provider}, $protocol, $auth, $billing, 'active', NULL, $at, ${spec.routing_rule}, ${spec.base_url},
                 ${spec.allow_private_host}, ${spec.keep_provider_prefix}, ${spec.allow_paid_fallback}, ${spec.max_cost_multiplier_permille},
                 ${spec.credential_ref}, $pricing, ${by.now_ms}, ${by.now_ms})")?
         renumber(tx, move_to(ids, spec.id, at.to_u64()))?
@@ -213,7 +211,7 @@ pub fn update_connection(spec: ConnectionSpec, by: Stamp) needs { sql.Db } fails
         let pricing = encode_pricing(spec.pricing)
         let changed = tx.exec(sql"UPDATE connections SET
                 provider = ${spec.provider}, protocol = $protocol, auth_kind = $auth, billing_kind = $billing,
-                mapping_text = ${spec.mapping_text}, base_url = ${spec.base_url},
+                routing_rule = ${spec.routing_rule}, base_url = ${spec.base_url},
                 allow_private_host = ${spec.allow_private_host}, keep_provider_prefix = ${spec.keep_provider_prefix},
                 allow_paid_fallback = ${spec.allow_paid_fallback}, max_cost_multiplier_permille = ${spec.max_cost_multiplier_permille},
                 credential_ref = ${spec.credential_ref}, custom_pricing_json = $pricing, updated_at_ms = ${by.now_ms}
@@ -275,7 +273,7 @@ pub fn get_connection(id: str) -> StoredConnection needs { sql.Db } fails { sql.
 }
 
 priv fn select_connections(filter: sql.Query) -> sql.Query {
-    sql"SELECT id, provider, protocol, auth_kind, billing_kind, state, pause_until_ms, priority, mapping_text, base_url,
+    sql"SELECT id, provider, protocol, auth_kind, billing_kind, state, pause_until_ms, priority, routing_rule, base_url,
             allow_private_host, keep_provider_prefix, allow_paid_fallback, max_cost_multiplier_permille,
             credential_ref, custom_pricing_json, created_at_ms, updated_at_ms
         FROM connections $filter ORDER BY priority, id"
@@ -308,13 +306,12 @@ priv fn renumber(tx: sql.Tx, ids: [str]) needs { sql.Db } fails { sql.Error } {
     }
 }
 
-/// 検証と同時に解析したマッピングを返す。
-priv fn validate_spec(s: ConnectionSpec) -> vamp.core.ModelMapping fails { RepoError } {
+/// 検証と同時に解析したCEL 式を返す。
+priv fn validate_spec(s: ConnectionSpec) -> vamp.core.RoutingRule fails { RepoError } {
     if !is_ref_id(s.id) { fail .InvalidId }
     if !is_provider(s.provider) { fail .InvalidProvider }
     if url_origin(s.base_url) is .None || (s.base_url.starts_with("http://") && !s.allow_private_host) { fail .InvalidUrl }
-    if s.mapping_text.len() > MAX_MAPPING_LEN { fail .OutOfRange("mapping_text") }
-    try { vamp.core.ModelMapping.parse(s.mapping_text)? } catch { error => fail .InvalidMapping(error) }
+    try { vamp.core.RoutingRule.compile(s.routing_rule)? } catch { error => fail .InvalidRule(error) }
 }
 
 pub fn is_provider(name: str) -> bool { vamp.core.is_model_id(name) && !name.contains("/") }
@@ -350,7 +347,7 @@ priv fn decode_connection(r: ConnectionRow) -> StoredConnection fails { RepoErro
         protocol
         auth
         billing
-        mapping_text: r.mapping_text.clone()
+        routing_rule: r.routing_rule.clone()
         base_url: r.base_url.clone()
         credential_ref: r.credential_ref.clone()
         allow_private_host: r.allow_private_host
@@ -610,7 +607,7 @@ pub fn load_snapshot_data(now_ms: u64) -> SnapshotData needs { sql.Db } fails { 
             allow_private_host: c.spec.allow_private_host
         })
         // DB を直接書き換えた行も、登録時と同じ検証を通らなければ使わない。
-        let mapping = try { validate_spec(c.spec)? } catch { _ => fail corrupt_connection(id) }
+        let routing_rule = try { validate_spec(c.spec)? } catch { _ => fail corrupt_connection(id) }
         connections.push(vamp.core.Connection {
             limits: limits.lookup(id) ?? vamp.core.AccountLimits {}
             id: move id
@@ -620,7 +617,7 @@ pub fn load_snapshot_data(now_ms: u64) -> SnapshotData needs { sql.Db } fails { 
             billing: c.spec.billing
             state
             priority: c.priority
-            mapping: move mapping
+            routing_rule: move routing_rule
             allow_paid_fallback: c.spec.allow_paid_fallback
             max_cost_multiplier_permille: c.spec.max_cost_multiplier_permille
             keep_provider_prefix: c.spec.keep_provider_prefix

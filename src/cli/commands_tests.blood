@@ -113,7 +113,8 @@ test "imported accounts appear in status and graph" {
             assert vamp_with(["status"], "")?.out.contains("0. claude-import")
             let json = vamp_with(["status", "--json"], "")?.out
             assert std.json.Cursor.new(json).field("accounts")?.field("connections")?.index(0)?.str_or("id", "")? == "claude-import"
-            let why = vamp_with(["graph", "--model", "anthropic/claude-x", "--explain"], "")?
+            assert std.json.Cursor.new(json).field("accounts")?.field("connections")?.index(0)?.str_or("routing_rule", "")? == "provider == \"anthropic\""
+            let why = vamp_with(["graph", "--model", "anthropic/claude-x", "--explain", "--protocol", "anthropic-messages", "--stream", "--input-tokens", "101", "--max-output-tokens", "12", "--thread-id", "t"], "")?
             assert why.code == 0 && why.out.contains("1. claude-import -> claude-x  subscription")
             assert vamp_with(["graph"], "")?.out.starts_with("Selection mode: order\n")
             let usage = vamp_with(["usage", "--period", "today"], "")?
@@ -127,7 +128,7 @@ test "imported accounts appear in status and graph" {
 priv fn add_mock_connection(home: str, id: str, port: u16) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, vamp.store.RepoError } {
     provide { sql.sqlite.Open("$home/.config/vamp/vamp.db", vamp.store.open_options()) } {
         vamp.store.add_connection(vamp.store.ConnectionSpec {
-            id: id.clone(), provider: "test", protocol: .OpenAiChat, auth: .ApiKey, billing: .Free, mapping_text: "test/m1 -> up-$id", base_url: "http://127.0.0.1:$port", allow_private_host: true
+            id: id.clone(), provider: "test", protocol: .OpenAiChat, auth: .ApiKey, billing: .Free, routing_rule: "model in ['test/m1', 'openai/gpt-6.2-sol'] ? 'up-$id' : ''", base_url: "http://127.0.0.1:$port", allow_private_host: true
         }, .None, vamp.store.Stamp { actor: .Cli, now_ms: 1_000 })?
     }
 }

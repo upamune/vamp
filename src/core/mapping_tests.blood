@@ -1,91 +1,4 @@
-/// マッピング DSL のテスト。
 namespace vamp.core
-
-priv fn map_of(text: str) -> ModelMapping fails { MappingError } { ModelMapping.parse(text)? }
-
-priv fn parse_error(text: str) -> Option<MappingError> { (try ModelMapping.parse(text)).err() }
-
-/// 許可なら上流 ID（リマップなしなら `model` のまま）、それ以外は空文字列。
-priv fn target_of(m: ModelMapping, model: str) -> str {
-    let .Allowed(rule) = m.evaluate(model) else { return "" }
-    if m.remap_target(rule) is .Some(t) { t.to_owned() } else { model.clone() }
-}
-
-test "the documented example applies in order and the last match wins" {
-    let m = map_of("""
-*/*                                  # everything
--anthropic/*                         # but Anthropic
-anthropic/claude-sonnet-4-6          # except this one
-moonshotai/kimi-k3 -> kimi-k3-turbo  # remapped
-""")?
-    assert target_of(m, "openai/gpt-5.4") == "openai/gpt-5.4"
-    assert target_of(m, "anthropic/claude-opus-4-6") == ""
-    assert target_of(m, "anthropic/claude-sonnet-4-6") == "anthropic/claude-sonnet-4-6"
-    assert target_of(m, "moonshotai/kimi-k3") == "kimi-k3-turbo"
-}
-
-test "a later exclusion overrides an earlier remap" {
-    let m = map_of("a/b -> c\n-a/*")?
-    assert m.evaluate("a/b") == .Excluded(1)
-    assert m.rule_line(1) == 2
-}
-
-test "an empty mapping allows nothing" {
-    for text in ["", "\n\n", "# only a comment", "   \t"] {
-        assert map_of(text)?.evaluate("openai/gpt-5.4") == .Unmatched
-    }
-}
-
-test "wildcards match inside names and across slashes" {
-    let m = map_of("*-mini")?
-    assert m.evaluate("openai/gpt-5.4-mini") is .Allowed(_)
-    assert m.evaluate("openai/gpt-5.4") == .Unmatched
-    assert map_of("openai/*")?.evaluate("openai/a/b") is .Allowed(_)
-    assert map_of("openai/*")?.evaluate("xopenai/a") == .Unmatched
-    // `/` のないパターンはモデル名だけを見る。
-    assert map_of("gpt-*")?.evaluate("openai/gpt-5.4") is .Allowed(_)
-    assert map_of("openai*")?.evaluate("openai/gpt-5.4") == .Unmatched
-}
-
-test "remaps are rejected on wildcard and exclusion rows" {
-    assert parse_error("*/*\nopenai/* -> x") == .Some(MappingError { line: 2, kind: .RemapOnWildcard })
-    assert parse_error("-openai/gpt -> x") == .Some(MappingError { line: 1, kind: .RemapOnExclusion })
-}
-
-test "malformed rows are rejected with their line number" {
-    let cases: Vec<(str, MappingErrorKind)> = [
-        ("-", .EmptyPattern), ("-> x", .EmptyPattern), ("a/b ->", .InvalidUpstream), ("a/b -> x*", .InvalidUpstream),
-        ("a/b -> ../x", .InvalidUpstream), ("a/b -> x -> y", .InvalidUpstream), ("a/b -> x?y", .InvalidUpstream),
-        ("a b", .InvalidPattern), ("a/b#c", .InvalidPattern), ("--a", .InvalidPattern), ("a//b", .InvalidPattern),
-        ("/a", .InvalidPattern), ("a/", .InvalidPattern), ("a/..", .InvalidPattern), ("モデル", .InvalidPattern),
-    ]
-    for c in cases {
-        let (text, kind) = c
-        assert parse_error("# header\n$text") == .Some(MappingError { line: 2, kind })
-    }
-}
-
-test "the rule count is bounded" {
-    let text = ""
-    for _ in 0..MAX_MAPPING_RULES { text.push("a/b\n") }
-    assert parse_error(text) is .None
-    text.push("a/b\n")
-    assert parse_error(text) == .Some(MappingError { line: MAX_MAPPING_RULES + 1, kind: .TooManyRules })
-}
-
-test "exact rows accept catalog aliases and bare names" {
-    let m = map_of("*/*\n-claude-haiku-4-5-20251001\nanthropic/claude-opus-4-5-20251101 -> pinned")?
-    assert m.evaluate("anthropic/claude-haiku-4-5") is .Excluded(_)
-    assert target_of(m, "anthropic/claude-opus-4-5") == "pinned"
-}
-
-test "bare names are qualified from exact allow rows only" {
-    let m = map_of("moonshotai/kimi-k3 -> turbo\nlocal-llama\n-x/hidden\nwild/*")?
-    assert m.qualify("kimi-k3", "p") == .Some("moonshotai/kimi-k3")
-    assert m.qualify("local-llama", "ollama") == .Some("ollama/local-llama")
-    assert m.qualify("hidden", "p") == .None
-    assert m.qualify("anything", "p") == .None
-}
 
 test "model ids that could escape a URL path are refused" {
     for id in ["", "a/../b", "..", ".", "a/./b", "a//b", "/a", "a/", "a?b", "a%2fb", "a b", "a\nb", "-a", "a*"] {
@@ -96,83 +9,74 @@ test "model ids that could escape a URL path are refused" {
     assert !is_model_id("a".repeat(MAX_MODEL_ID_LEN + 1))
 }
 
-/// 照合の素朴な定義。
-priv fn ref_glob(p: [u8], s: [u8]) -> bool {
-    if p.len() == 0 { return s.len() == 0 }
-    if p[0] == '*' { return ref_glob(p[1..], s) || s.len() > 0 && ref_glob(p, s[1..]) }
-    s.len() > 0 && p[0] == s[0] && ref_glob(p[1..], s[1..])
+priv fn decide(source: str, req: RouteRequest) -> Verdict fails { RuleError } {
+    let rule = RoutingRule.compile(source)?
+    let .Some(input) = activation(req) else { return .Deny }
+    evaluate_rule(rule, input)
 }
 
-/// 衝突しやすいように、2 文字のアルファベットから短い語を作る。
-priv fn draw_word(mut t: std.Tape, wildcard: bool) -> str {
-    let out = ""
-    for _ in 0..t.uint_span(1, 4) {
-        out.push(match t.pick(if wildcard { 3 } else { 2 }) { 0 => "a", 1 => "b", _ => "*" })
+test "CEL validates names, operands and result types at configuration time" {
+    for source in ["", "model ==", "unknown_name", "provider + 1", "input_tokens", "[model]", "{1: true}", "optional.of(42)", "optional.of(stream)", "null", " ".repeat(4097)] {
+        assert (try RoutingRule.compile(source)) is .Err(_)
     }
-    out
 }
 
-priv fn glob_agrees(mut t: std.Tape) -> bool {
-    let p = "${draw_word(mut t, true)}${draw_word(mut t, true)}"
-    let s = "${draw_word(mut t, false)}${draw_word(mut t, false)}"
-    glob_match(p, s) == ref_glob(p, s)
+test "CEL binds the canonical ID and all static request attributes" {
+    let req = RouteRequest { model: "anthropic/claude-opus-5-6", protocol: .AnthropicMessages, input_tokens: 100000, max_output_tokens: 50, stream: true, thread: "t" }
+    assert decide("model.startsWith('anthropic/') && !model.endsWith('-haiku')", req)? == .Allow
+    assert decide("provider == 'anthropic' && model_name == 'claude-opus-5-6' && model == provider + '/' + model_name && input_tokens <= 100000 && max_output_tokens == 50 && stream && thread == 't' && protocol == 'anthropic-messages'", req)? == .Allow
+    assert decide("provider == 'openai'", req)? == .Deny
+    assert decide("model == 'moonshotai/kimi-k3' ? 'kimi-k3-turbo' : ''", RouteRequest { model: "moonshotai/kimi-k3" })? == .Remap("kimi-k3-turbo")
+    assert decide("model_name", RouteRequest { model: "a/b/c" })? == .Remap("b/c")
+    assert decide("true", RouteRequest { model: "a/../b" })? == .Deny
+    assert decide("true", RouteRequest { model: "a/b", input_tokens: std.u64.MAX })? == .Deny
 }
 
-test "glob matching agrees with its definition (fuzz)" (seed: u64, mut t: std.Tape) { assert glob_agrees(mut t) }
-
-test "glob matching agrees with its definition (200 trials)" {
-    verify.property(seed: 11, trials: 200) { mut t => glob_agrees(mut t) }
-}
-
-/// 上から順に適用し、一致するたびに結果を上書きする定義と比べる。
-priv fn last_match_wins(mut t: std.Tape) -> bool {
-    let model = "${draw_word(mut t, false)}/${draw_word(mut t, false)}"
-    let text = ""
-    let want = ""
-    for i in 0..t.uint_span(0, 6) {
-        let kind = t.pick(3)
-        // リマップは完全一致に限るので、半分は `model` そのものを使って必ず一致させる。
-        let pattern = if kind == 2 && t.bool() { "$model" } else { "${draw_word(mut t, kind < 2)}/${draw_word(mut t, kind < 2)}" }
-        let hit = ref_glob(pattern, model)
-        match kind {
-            0 => { text.push("$pattern\n")
-                if hit { want = model.clone() } }
-            1 => { text.push("-$pattern  # no\n")
-                if hit { want = "" } }
-            _ => { text.push("$pattern -> up$i\n")
-                if hit { want = "up$i" } }
-        }
+test "CEL fails closed on bad IDs, errors, unknowns and exhausted budgets" {
+    let req = RouteRequest { model: "a/b" }
+    for source in ["false", "''", "'../secret'", "optional.of('')", "optional.of('a/../b')", "optional.none()", "dyn(12)", "dyn([1])", "dyn(optional.of(false))", "1 / input_tokens > 0", "dyn('bad?query')", "['x'][2]"] {
+        assert decide(source, req)? == .Deny
     }
-    let .Ok(m) = try ModelMapping.parse(text) else { return false }
-    target_of(m, model) == want
+    assert verdict(.Unknown(.{})) == .Deny
+    let items = "1,".repeat(65)
+    assert decide("[$items 1].all(i, i > 0)", req)? == .Deny
+    let deep = "true && ".repeat(40)
+    assert decide("${deep}true", req)? == .Deny
+    assert decide("lists.range(10000).size() > 0", req)? == .Deny
+    assert decide("dyn(true)", req)? == .Allow
+    for source in ["'up'", "optional.of('up')", "dyn('up')", "dyn(optional.of('up'))", "stream ? optional.none() : optional.of('up')"] {
+        assert decide(source, req)? == .Remap("up")
+    }
 }
 
-test "the last matching row wins (fuzz)" (seed: u64, mut t: std.Tape) { assert last_match_wins(mut t) }
-
-test "the last matching row wins (200 trials)" {
-    verify.property(seed: 12, trials: 200) { mut t => last_match_wins(mut t) }
-}
-
-/// 任意の入力でトラップせず、受理したパターンは必ず安全な形をしている。
-priv fn parse_is_total(mut t: std.Tape) -> bool {
-    let text = if t.bool() { t.utf8(64) } else {
-        let s = ""
-        for _ in 0..t.uint_span(0, 12) {
-            s.push(match t.pick(10) { 0 => "a", 1 => "/", 2 => "*", 3 => "-", 4 => ">", 5 => "->", 6 => " ", 7 => "#", 8 => "\n", _ => "." })
-        }
-        s
-    }
-    let .Ok(m) = try ModelMapping.parse(text) else { return true }
-    let _ = m.evaluate(text)
-    for r in m.rules {
-        if !is_id_shaped(r.pattern, true) { return false }
-        if r.action is .Remap(up) && (r.pattern.contains("*") || !is_model_id(up)) { return false }
-    }
+priv fn cel_is_total(mut t: std.Tape) -> bool {
+    let source = t.utf8(100)
+    let .Ok(rule) = try RoutingRule.compile(source) else { return true }
+    let .Some(input) = activation(RouteRequest { model: "p/m", thread: t.utf8(64) }) else { return false }
+    if evaluate_rule(rule, input) is .Remap(id) { return is_model_id(id) }
     true
 }
 
-test "parsing is total (fuzz)" (seed: u64, mut t: std.Tape) { assert parse_is_total(mut t) }
+priv fn cel_remap_safe(mut t: std.Tape) -> bool {
+    let source = ["thread", "dyn(thread)", "optional.of(thread)"][t.pick(3)].clone()
+    let id = if t.bool() { t.utf8(128) } else { "up-${t.pick(100)}" }
+    let .Ok(v) = try decide(source, RouteRequest { model: "p/m", thread: id.clone() }) else { return false }
+    if is_model_id(id) { v == .Remap(id) } else { v == .Deny }
+}
 
-test "parsing is total (200 trials)" {
-    verify.property(seed: 13, trials: 200) { mut t => parse_is_total(mut t) }
+priv fn cel_matches_request(mut t: std.Tape) -> bool {
+    let n = t.pick(200)
+    let req = RouteRequest { model: "p/m", input_tokens: n, stream: t.bool() }
+    let .Ok(v) = try decide("stream && input_tokens < 100 ? model_name + '-fast' : ''", req) else { return false }
+    if req.stream && n < 100 { v == .Remap("m-fast") } else { v == .Deny }
+}
+
+test "CEL source is total (fuzz)" (seed: u64, mut t: std.Tape) { assert cel_is_total(mut t) }
+test "CEL remaps are safe (fuzz)" (seed: u64, mut t: std.Tape) { assert cel_remap_safe(mut t) }
+test "CEL selects by request (fuzz)" (seed: u64, mut t: std.Tape) { assert cel_matches_request(mut t) }
+
+test "CEL request and remap properties" {
+    verify.property(seed: 11, trials: 200) { mut t => cel_is_total(mut t) }
+    verify.property(seed: 12, trials: 200) { mut t => cel_remap_safe(mut t) }
+    verify.property(seed: 13, trials: 200) { mut t => cel_matches_request(mut t) }
 }

@@ -7,6 +7,7 @@ priv fn input(mut v: web.View<Msg>, name: str, label: str, value: str = "", kind
             v.attr("name", name)
             v.attr("autocomplete", "off")
             if kind != "textarea" { v.attr("type", kind) }
+            else { v.attr("placeholder", "provider == 'openai' && input_tokens <= 100000") }
             if required { v.attr("required", "") }
             if kind == "number" { v.attr("min", "0"); v.attr("step", "any") }
             v.value(value)
@@ -138,10 +139,11 @@ priv fn editor(mut v: web.View<Msg>, s: State, data: std.json.Value, c: std.json
                 } else { hidden(mut v, "id", s.id) }
                 choose(mut v, "billing", "Billing", ["subscription", "credits", "free", "paid"], text_of(c, "billing"))
                 input(mut v, "priority", "Priority · 0 first", text_of(c, "priority"), "number", !add)
-                input(mut v, "mapping", "Model mapping · one rule per line", text_of(c, "mapping"), "textarea")
+                input(mut v, "routing_rule", "CEL routing rule", text_of(c, "routing_rule"), "textarea")
                 fallback(mut v, c)
             }
-            line(mut v, "p", "Use provider/* to match, -provider/model to exclude, or provider/model -> upstream to remap. Last match wins.", "quiet")
+            line(mut v, "p", "Return true to allow, false to deny, or a model ID to remap. Empty strings and absent optionals deny. Example: stream ? 'fast-model' : ''", "quiet")
+            line(mut v, "p", "CEL variables · model, provider, model_name, protocol, input_tokens, max_output_tokens, stream, thread", "quiet")
         }
     }
 }

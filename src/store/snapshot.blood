@@ -10,6 +10,7 @@ namespace vamp.store
 pub struct Snapshot {
     /// 差し替えるたびに 1 増える。
     pub version: u64
+    /// 検証済みの CEL 式もこの版に属する。
     pub table: vamp.core.RoutingTable
     /// 添字は `table` と同じ。
     pub meta: Vec<ConnectionMeta>

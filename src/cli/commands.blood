@@ -116,7 +116,26 @@ priv fn usage(a: UsageArgs)
 priv fn graph(a: GraphArgs)
     needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Unix, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { Problem } {
     if a.explain && a.model.is_none() { fail problem("`--explain` needs `--model`.") }
-    let call = if a.explain { tool_call("explain_route", vamp.mcp.ExplainArgs { model: a.model.clone() ?? "" }) } else { tool_call("get_routing_graph", vamp.mcp.GraphArgs { model: a.model.clone() }) }
+    let call = if a.explain {
+        let protocol: Option<vamp.mcp.ProtocolArg> = if a.protocol is .Some(p) {
+            .Some(match p {
+                "openai-chat" => .OpenaiChat
+                "openai-responses" => .OpenaiResponses
+                "anthropic-messages" => .AnthropicMessages
+                "google-genai" => .GoogleGenai
+                _ => fail problem("Unknown client protocol.")
+            })
+        } else { .None }
+        tool_call("explain_route", vamp.mcp.ExplainArgs {
+            model: a.model.clone() ?? "", protocol, stream: .Some(a.stream), thread_id: a.thread_id.clone()
+            input_tokens: a.input_tokens, max_output_tokens: a.max_output_tokens
+        })
+    } else {
+        if a.protocol.is_some() || a.input_tokens.is_some() || a.max_output_tokens.is_some() || a.thread_id.is_some() || a.stream {
+            fail problem("Request attributes require --explain.")
+        }
+        tool_call("get_routing_graph", vamp.mcp.GraphArgs { model: a.model.clone() })
+    }
     let replies = if a.live { run_live(a.port, [call])? } else { run_direct(paths_of(a.db, a.key_file)?, "", [call])? }
     if a.json {
         say(replies[0])
@@ -129,7 +148,7 @@ priv fn graph(a: GraphArgs)
     }
     let g = read_result<vamp.mcp.GraphOut>(replies[0])?
     say("Selection mode: ${g.mode}")
-    if g.models.is_empty() { say("No model is named in a mapping or in the catalog of an account.") }
+    if g.models.is_empty() { say("No catalog model matches with default CEL inputs. Try --explain --model provider/model.") }
     for r in g.models { for line in route_lines(r, now) { say(line) } }
 }
 

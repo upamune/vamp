@@ -23,17 +23,17 @@ test "changes made with tools route the next request" {
             let _ = use_tool(s, "set_connection_state", "{\"id\":\"b\",\"action\":\"deactivate\"}")
             assert who_answers(s) == "a"
             let _ = use_tool(s, "set_connection_state", "{\"id\":\"b\",\"action\":\"activate\"}")
-            // マッピング。
-            let _ = use_tool(s, "update_connection", "{\"id\":\"b\",\"mapping\":\"test/other\"}")
+            // CEL 式。
+            let _ = use_tool(s, "update_connection", "{\"id\":\"b\",\"routing_rule\":\"model == 'test/other'\"}")
             assert who_answers(s) == "a"
             // 追加と削除。
-            let added = use_tool(s, "add_connection", "{\"id\":\"c\",\"provider\":\"test\",\"protocol\":\"openai-chat\",\"billing\":\"free\",\"base_url\":\"http://127.0.0.1:${s.upstream}\",\"mapping\":\"test/m1 -> up-c\",\"priority\":0}")
+            let added = use_tool(s, "add_connection", "{\"id\":\"c\",\"provider\":\"test\",\"protocol\":\"openai-chat\",\"billing\":\"free\",\"base_url\":\"http://127.0.0.1:${s.upstream}\",\"routing_rule\":\"model == 'test/m1' ? 'up-c' : ''\",\"priority\":0}")
             assert json_field(added, ["order"]) == "[\"c\",\"b\",\"a\"]"
             assert who_answers(s) == "c"
             assert json_field(use_tool(s, "remove_connection", "{\"id\":\"c\"}"), ["order"]) == "[\"b\",\"a\"]"
             assert who_answers(s) == "a"
             // 上限に達した接続には送らない。
-            let _ = use_tool(s, "update_connection", "{\"id\":\"b\",\"mapping\":\"test/m1 -> up-b\"}")
+            let _ = use_tool(s, "update_connection", "{\"id\":\"b\",\"routing_rule\":\"model == 'test/m1' ? 'up-b' : ''\"}")
             let limited = use_tool(s, "set_account_limits", "{\"connection_id\":\"b\",\"rpm\":0,\"daily_budget_usd\":2.5}")
             assert !limited.starts_with("refused")
             assert json_field(limited, ["connection", "limits", "rpm"]) == "0" && json_field(limited, ["connection", "limits", "daily_budget_usd"]) == "2.5"
@@ -86,7 +86,7 @@ test "read-only tools and resources describe the gateway" {
 test "destinations and credentials cannot be chosen freely" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         with_site([]) { s =>
-            let add = "{\"id\":\"x\",\"provider\":\"openai\",\"protocol\":\"openai-chat\",\"billing\":\"paid\",\"mapping\":\"openai/*\",\"base_url\":\"BASE\"CRED}"
+            let add = "{\"id\":\"x\",\"provider\":\"openai\",\"protocol\":\"openai-chat\",\"billing\":\"paid\",\"routing_rule\":\"provider == 'openai'\",\"base_url\":\"BASE\"CRED}"
             for (base, cred) in [
                 ("https://evil.test", ",\"credential_ref\":\"key-1\""), ("https://api.example.test.evil.test", ",\"credential_ref\":\"key-1\""), ("https://api.example.test", ",\"credential_ref\":\"nope\"")
                 ("https://api.example.test", ""), ("http://10.0.0.1", ""), ("http://127.0.0.1@evil.test", ""), ("https://api.example.test", ",\"credential_ref\":\"key-1\",\"auth\":\"oauth\"")
@@ -101,7 +101,7 @@ test "destinations and credentials cannot be chosen freely" {
             assert use_tool(s, "update_connection", "{\"id\":\"x\",\"base_url\":\"https://evil.test\"}").starts_with("refused")
             assert use_tool(s, "update_connection", "{\"id\":\"a\",\"base_url\":\"http://evil.test\"}").starts_with("refused")
             assert use_tool(s, "update_connection", "{\"id\":\"a\",\"credential_ref\":\"key-1\"}").starts_with("refused")
-            assert use_tool(s, "update_connection", "{\"id\":\"a\",\"mapping\":\"test/* -> one\"}").contains("line 1")
+            assert use_tool(s, "update_connection", "{\"id\":\"a\",\"routing_rule\":\"input_tokens + 1\"}").contains("Expected CEL bool")
             for (name, args) in [
                 ("add_connection", add.replace("\"x\"", "\"a\"").replace("BASE", "http://127.0.0.1:1").replace("CRED", "")), ("remove_connection", "{\"id\":\"nope\"}"), ("set_priority", "{\"id\":\"nope\",\"priority\":0}")
                 ("set_connection_state", "{\"id\":\"a\",\"action\":\"resume\"}"), ("set_connection_state", "{\"id\":\"a\",\"action\":\"pause\",\"pause_seconds\":0}"), ("set_connection_state", "{\"id\":\"a\",\"action\":\"activate\",\"pause_seconds\":5}")
@@ -115,9 +115,9 @@ test "destinations and credentials cannot be chosen freely" {
 test "a check of one connection never falls back" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         with_site([vamp.proxy.reply(200, PONG), vamp.proxy.reply(500, "{}")]) { s =>
-            // モデルを省くと、マッピングにあるものを使う。
+            // モデルを省くと、CEL 式に一致するカタログのモデルを使う。
             let good = use_tool(s, "check_access", "{\"connection_id\":\"b\"}")
-            assert json_field(good, ["ok"]) == "true" && json_field(good, ["connection_id"]) == "b" && json_field(good, ["model"]) == "test/m1"
+            assert json_field(good, ["ok"]) == "true" && json_field(good, ["connection_id"]) == "b" && json_field(good, ["model"]) == "openai/gpt-6.2-sol"
             assert json_field(good, ["attempts", "0", "upstream_model"]) == "up-b" && !good.contains("private-answer")
             let bad = use_tool(s, "check_access", "{\"connection_id\":\"a\",\"model\":\"test/m1\"}")
             assert json_field(bad, ["ok"]) == "false" && json_field(bad, ["attempts", "0", "error"]) == "upstream" && json_field(bad, ["attempts", "1"]).is_empty()
@@ -218,7 +218,7 @@ test "settings changed by another process are noticed" {
             let hub = vamp.store.Hub.open(2_000)?
             defer hub.release()
             assert !hub.reload_if_due(2_000)?
-            vamp.store.add_connection(vamp.store.ConnectionSpec { id: "n", provider: "test", protocol: .OpenAiChat, auth: .ApiKey, billing: .Free, mapping_text: "test/m1", base_url: "http://127.0.0.1:1", allow_private_host: true }, .None, BY)?
+            vamp.store.add_connection(vamp.store.ConnectionSpec { id: "n", provider: "test", protocol: .OpenAiChat, auth: .ApiKey, billing: .Free, routing_rule: "model == 'test/m1'", base_url: "http://127.0.0.1:1", allow_private_host: true }, .None, BY)?
             assert hub.accounts(2_000).is_empty()
             assert hub.reload_if_due(2_000)? && hub.accounts(2_000).len() == 1
             assert !hub.reload_if_due(2_000)?

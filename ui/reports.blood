@@ -12,12 +12,16 @@ priv fn routing(mut v: web.View<Msg>, s: State, data: std.json.Value) {
     line(mut v, "h2", "Explain route")
     form(mut v, "explain_route", "Run dry test") { mut v =>
         input(mut v, "model", "Model · provider/model")
+        choose(mut v, "protocol", "Client protocol", ["openai-chat", "openai-responses", "anthropic-messages", "google-genai"])
+        choose(mut v, "stream", "Streaming", ["false", "true"])
+        input(mut v, "input_tokens", "Estimated input tokens", "0", "number")
+        input(mut v, "max_output_tokens", "Maximum output tokens · optional", "", "number", false)
         input(mut v, "thread_id", "Thread ID · optional", "", "text", false)
     }
     if !s.result.is_empty() { graph(mut v, json(s.result)) }
     line(mut v, "h2", "Routing graph")
     let models = rows(json(s.graph), "models")
-    if models.is_empty() { line(mut v, "p", "No named routes. Use Explain route to test a wildcard mapping.", "quiet") }
+    if models.is_empty() { line(mut v, "p", "No catalog routes match the default inputs. Use Explain route to test other CEL inputs.", "quiet") }
     for model in models { graph(mut v, model) }
 }
 
@@ -46,7 +50,6 @@ priv fn graph(mut v: web.View<Msg>, model: std.json.Value) {
 priv fn excluded(mut v: web.View<Msg>, model: std.json.Value) {
     for e in rows(model, "excluded") {
         let detail = "Skipped ${text_of(e, "connection_id")} · ${text_of(e, "reason")}"
-        if count(e, "mapping_line") > 0 { detail.push(" · mapping line ${count(e, "mapping_line")}") }
         if count(e, "until_ms") > 0 { detail.push(" until ${stamp(count(e, "until_ms"))} UTC") }
         line(mut v, "p", detail, "quiet")
     }

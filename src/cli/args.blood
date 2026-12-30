@@ -22,7 +22,7 @@ pub enum Command {
     Status { args: StatusArgs }
     /// Summarize tokens and cost
     Usage { args: UsageArgs }
-    /// Show the routing graph, or explain one model
+    /// Show the CEL routing graph, or explain one request
     Graph { args: GraphArgs }
     /// Send a tiny request to an account or a model
     Check { args: CheckArgs }
@@ -214,6 +214,16 @@ pub struct GraphArgs {
     pub model: Option<str>
     /// Explain which accounts would serve `--model`, and why the others would not
     pub explain: bool
+    /// Client protocol for CEL evaluation with --explain
+    pub protocol: Option<str>
+    /// Estimated input tokens for --explain
+    pub input_tokens: Option<u64>
+    /// Maximum output tokens for --explain
+    pub max_output_tokens: Option<u64>
+    /// Request streaming with --explain
+    pub stream: bool
+    /// Conversation ID for CEL and sticky selection with --explain
+    pub thread_id: Option<str>
     /// Ask the running gateway, which also knows the cooldowns. Needs VAMP_ADMIN_TOKEN
     pub live: bool
     /// Port of the running gateway

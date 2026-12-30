@@ -164,7 +164,7 @@ pub fn AuthManager.register_claude_cli(m: AuthManager, ref_id: str, account: Cli
 pub enum Plan { Codex, ClaudeOAuth, ClaudeCli, GeminiCredits, GeminiOAuth }
 
 /// 登録した認証情報を使う接続の設定。必要なら呼び出し側で変えてから `add_connection` に渡す。
-pub fn plan_connection(plan: Plan, id: str, ref_id: str, mapping_text: str) -> vamp.store.ConnectionSpec {
+pub fn plan_connection(plan: Plan, id: str, ref_id: str) -> vamp.store.ConnectionSpec {
     let (provider, protocol, auth, billing, base_url): (str, vamp.core.WireProtocol, vamp.core.AuthKind, vamp.core.BillingKind, str) = match plan {
         .Codex => ("openai", .OpenAiResponses, .OAuth, .Subscription, CODEX_URL)
         .ClaudeOAuth => ("anthropic", .AnthropicMessages, .OAuth, .Subscription, CLAUDE_ORIGIN)
@@ -172,7 +172,7 @@ pub fn plan_connection(plan: Plan, id: str, ref_id: str, mapping_text: str) -> v
         .GeminiCredits => ("google", .GoogleGenAi, .ApiKey, .Credits, GEMINI_API_URL)
         .GeminiOAuth => ("google", .GoogleGenAi, .OAuth, .Subscription, CODE_ASSIST_URL)
     }
-    vamp.store.ConnectionSpec { id: id.clone(), provider, protocol, auth, billing, mapping_text: mapping_text.clone(), base_url, credential_ref: .Some(ref_id.clone()) }
+    vamp.store.ConnectionSpec { id: id.clone(), provider, protocol, auth, billing, routing_rule: "provider == \"$provider\"", base_url, credential_ref: .Some(ref_id.clone()) }
 }
 
 // ---- 更新 ----

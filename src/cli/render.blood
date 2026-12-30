@@ -78,7 +78,6 @@ priv fn excluded_lines(all: Vec<vamp.mcp.ExcludedOut>, now_ms: u64) -> Vec<str> 
     let out: Vec<str> = []
     for e in all {
         let line = "  -  ${e.connection_id}: ${e.reason}"
-        if e.mapping_line is .Some(n) { line.push(" (mapping line $n)") }
         if e.until_ms is .Some(at) { line.push(", available ${time_left(at, now_ms)}") }
         out.push(line)
     }

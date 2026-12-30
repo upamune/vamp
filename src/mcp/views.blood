@@ -7,17 +7,6 @@ pub struct Refusal { pub message: str }
 
 priv fn refuse(message: str) -> Refusal { Refusal { message: message.clone() } }
 
-priv fn mapping_problem(kind: vamp.core.MappingErrorKind) -> str {
-    match kind {
-        .TooManyRules => "too many rules"
-        .EmptyPattern => "empty pattern"
-        .InvalidPattern => "invalid pattern"
-        .RemapOnWildcard => "a wildcard cannot be remapped"
-        .RemapOnExclusion => "an exclusion cannot be remapped"
-        .InvalidUpstream => "invalid upstream model"
-    }
-}
-
 // ---- 単位 ----
 
 pub fn usd(micros: u64) -> f64 { micros.to_f64() / 1_000_000.0 }
@@ -87,7 +76,7 @@ pub fn connections_view(hub: vamp.store.Hub, now_ms: u64) -> Vec<ConnectionOut> 
             pause_until_ms: if resumed { .None } else { c.pause_until_ms }
             priority: c.priority
             base_url: c.spec.base_url.clone()
-            mapping: c.spec.mapping_text.clone()
+            routing_rule: c.spec.routing_rule.clone()
             allow_private_host: c.spec.allow_private_host
             keep_provider_prefix: c.spec.keep_provider_prefix
             allow_paid_fallback: c.spec.allow_paid_fallback
@@ -235,10 +224,10 @@ priv fn quota_view(q: Option<vamp.core.QuotaWindow>, now_ms: u64) -> Option<Quot
 pub fn graph_view(hub: vamp.store.Hub, model: Option<str>) -> GraphOut fails { Refusal } {
     let s = hub.snapshot()
     defer std.sync.Shared.release(move s)
-    let (mode, all) = s.with { snap => (snap.settings.mode, snap.table.build_routing_graph()) }
+    let (mode, all) = s.with { snap => (snap.settings.mode, snap.table.build_routing_graph(model)) }
     let models: Vec<RouteOut> = []
-    for r in all { if model is .None || model == .Some(r.model.clone()) { models.push(route_view(r, .None)) } }
-    if model.is_some() && models.is_empty() { fail refuse("No connection serves this model by name. Use `explain_route` for models matched by a wildcard.") }
+    for r in all { models.push(route_view(r, .None)) }
+    if model.is_some() && models.is_empty() { fail refuse("No CEL rule matches this model with default inputs. Try explain_route with request attributes.") }
     GraphOut { mode: vamp.store.mode_name(mode), models }
 }
 
@@ -247,7 +236,8 @@ pub fn explain_view(hub: vamp.store.Hub, a: ExplainArgs, now_ms: u64) -> RouteOu
     let thread = a.thread_id ?? ""
     if thread.len() > vamp.core.MAX_THREAD_ID_LEN { fail refuse("`thread_id` is too long.") }
     let input = vamp.store.RouteInput {
-        model: a.model.clone(), thread: thread.clone()
+        model: a.model.clone(), thread: thread.clone(), stream: a.stream ?? false
+        protocol: if a.protocol is .Some(p) { protocol_of(p) } else { .OpenAiChat }
         input_tokens: std.num.min(a.input_tokens ?? 0, MAX_TOKENS), max_output_tokens: std.num.min(a.max_output_tokens ?? vamp.core.DEFAULT_MAX_OUTPUT_TOKENS, MAX_TOKENS)
     }
     let e = hub.explain_route(input, now_ms) catch { why => fail model_refusal(why) }
@@ -260,7 +250,6 @@ priv fn model_refusal(e: vamp.core.ModelError) -> Refusal {
     refuse(match e {
         .Invalid => "The model name is invalid."
         .Unknown => "No connection serves this model."
-        .Ambiguous => "The model name matches several providers. Use `provider/model`."
     })
 }
 
@@ -283,24 +272,23 @@ priv fn route_view(e: vamp.core.RouteExplanation, client: Option<vamp.core.WireP
 priv fn excluded_view(all: [vamp.core.ExcludedRoute]) -> Vec<ExcludedOut> {
     let out: Vec<ExcludedOut> = []
     for e in all {
-        let (reason, until_ms, mapping_line): (str, Option<u64>, Option<u64>) = match e.reason {
-            .Disabled => ("disabled", .None, .None)
+        let (reason, until_ms): (str, Option<u64>) = match e.reason {
+            .Disabled => ("disabled", .None)
             .NotSelected => continue
-            .Paused => ("paused", .None, .None)
-            .NotMapped => ("not_mapped", .None, .None)
-            .ExcludedByRule(line) => ("excluded_by_rule", .None, .Some(line))
-            .PaidFallbackDenied => ("paid_fallback_denied", .None, .None)
-            .CostMultiplier => ("cost_multiplier", .None, .None)
-            .PriceUnknown => ("price_unknown", .None, .None)
-            .AlreadyTried => ("already_tried", .None, .None)
-            .AttemptLimit => ("attempt_limit", .None, .None)
-            .RuntimeMissing => ("runtime_missing", .None, .None)
-            .CoolingDown(at) => ("cooling_down", .Some(at), .None)
-            .AuthError(at) => ("auth_error", .Some(at), .None)
-            .QuotaExhausted(at) => ("quota_exhausted", .Some(at), .None)
-            .LimitReached(limit) => (limit_name(limit.kind), limit.retry_at_ms, .None)
+            .Paused => ("paused", .None)
+            .RuleDenied => ("rule_denied", .None)
+            .PaidFallbackDenied => ("paid_fallback_denied", .None)
+            .CostMultiplier => ("cost_multiplier", .None)
+            .PriceUnknown => ("price_unknown", .None)
+            .AlreadyTried => ("already_tried", .None)
+            .AttemptLimit => ("attempt_limit", .None)
+            .RuntimeMissing => ("runtime_missing", .None)
+            .CoolingDown(at) => ("cooling_down", .Some(at))
+            .AuthError(at) => ("auth_error", .Some(at))
+            .QuotaExhausted(at) => ("quota_exhausted", .Some(at))
+            .LimitReached(limit) => (limit_name(limit.kind), limit.retry_at_ms)
         }
-        out.push(ExcludedOut { connection_id: e.connection.clone(), reason, until_ms, mapping_line })
+        out.push(ExcludedOut { connection_id: e.connection.clone(), reason, until_ms })
     }
     out
 }

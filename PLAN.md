@@ -1,6 +1,6 @@
 # `vamp` 設計・実装計画書（実験プロジェクト）
 
-**100% Blood言語 × Blood組み込みSQLite (`bsqlite` / `sql.sqlite`) × Amp風ルーティング（APIキー＋主要サブスクリプション） × 最新MCP Streamable HTTP (`2026-07-28` / `2025-11-25`)** による、個人用・超軽量・高パフォーマンス LLM ゲートウェイ（Linux AMD64 専用）の設計・実装計画です。
+**100% Blood言語 × Blood組み込みSQLite (`bsqlite` / `sql.sqlite`) × CEL ルーティング（APIキー＋主要サブスクリプション） × 最新MCP Streamable HTTP (`2026-07-28` / `2025-11-25`)** による、個人用・超軽量・高パフォーマンス LLM ゲートウェイ（Linux AMD64 専用）の設計・実装計画です。
 
 ---
 
@@ -20,7 +20,7 @@
 2. **APIキー中心 ＋ ChatGPT / Claude / Gemini サブスクリプション対応**:
    - メイン軸は各社 **APIキー**（Anthropic / OpenAI / Gemini AI Studio / OpenRouter / Custom URL 等、同一プロバイダーの複数アカウント登録可）。
    - さらに **Amp / T3 Code / Magpie / CLIProxyAPI** の手法を取り入れ、**ChatGPT (Codex) / Claude / Gemini のサブスクリプションアカウント**も複数登録してAPIキーと統一的にルーティング・フェイルオーバー可能にする。
-3. **Amp風の直感的なルーティング**: 優先度リスト（上から順に `0, 1, 2...`）＋ 1行1ルールのモデルマッピング（`*/*`, `-exclude`, `-> remap`、最後のマッチが勝つ）＋ ルーティンググラフによる可視化。
+3. **CEL ルーティング**　接続ごとに 1 つの CEL 式でリクエストの許可と上流モデル ID を決める。優先度順の経路と除外理由を確認できる。
 4. **実績ある標準フォールバック＆アカウント選択ロジック**: **Amp（優先順位・Sticky・定額保護）＋ LiteLLM Router（`allowed_fails` / `cooldown_time` / 429即時クールダウン）＋ Magpie（`order` / `smart` / `least-used`）** の組み合わせを採用。
 5. **最新仕様準拠の組み込み Streamable HTTP MCP サーバー**: ゲートウェイ自身の `POST /mcp` が **MCP `2026-07-28`（Modern ステートレス）および `2025-11-25`（現行クライアント互換）の Streamable HTTP** を実装し、AIエージェント自身がアカウント登録・設定・疎通確認・Usage分析を完結可能。
 
@@ -64,8 +64,8 @@ flowchart LR
 
     subgraph DataPlane["Data Plane (Blood HTTP Reactor - ホットパス)"]
         IN["Ingress + Allowlist検証\n/v1/chat/completions\n/v1/responses\n/v1/messages\n/v1beta/models/..."]
-        SNAP["インメモリ設定スナップショット\n(Connections / Mappings / Cooldown状態)"]
-        CORE["Pure Core (I/Oなし)\nAmpルーティング / LiteLLMクールダウン\nMagpie選択モード / プロトコル変換"]
+        SNAP["インメモリ設定スナップショット\n(Connections / CEL rules / Cooldown状態)"]
+        CORE["Pure Core (I/Oなし)\nCEL ルーティング / LiteLLMクールダウン\nMagpie選択モード / プロトコル変換"]
         OUT["Upstream Adapter (tls TLS 1.3)\nAPI Key / OAuth Refresh / CLI Bridge"]
     end
 
@@ -133,18 +133,18 @@ flowchart LR
 
 ---
 
-## 4. Amp風ルーティング & 有名ゲートウェイ標準のフォールバックロジック
+## 4. CEL ルーティング & 有名ゲートウェイ標準のフォールバックロジック
 
-### 4.1 Amp互換 モデルマッピング文法（各 Connection に設定）
-```text
-*/*                                  # 全モデルを対象
--anthropic/*                         # Anthropic系を除外
-anthropic/claude-sonnet-4-6          # Sonnet 4.6だけ再許可
-moonshotai/kimi-k3 -> kimi-k3-turbo  # 一致時に上流モデルIDをリマップ
-```
-- `#` コメント、空行無視、`*` ワイルドカード（`openai/*`, `*-mini`, `*/*`）、先頭 `-` 除外、**最後のマッチが勝つ（Last-match-wins）**。
-- 完全一致許可行のみ `-> upstream_model_id` でリマップ可能。
-- プレフィックスなしモデル名（例: `claude-opus-4-6`）も組み込みカタログと登録マッピングから `anthropic/claude-opus-4-6` へ自動正規化。
+### 4.1 接続ごとの CEL 式
+
+SQLite と管理 API で `routing_rule` に式を 1 つ保存する。[upamune/cel-blood](https://github.com/upamune/cel-blood/tree/57be04e7a724234417bb0a12b63dce83fa66bc3d) と依存先の `regex` は純 Blood で、どちらも `caps: []`。保存時に型検査し、スナップショットの構築時にコンパイルした式を再利用する。
+
+- 文字列変数は正規化済みの `model`、最初のスラッシュで分けた `provider` と `model_name`、クライアント側の `protocol`、会話 ID の `thread`（未指定なら空）。入力見積もりの `input_tokens` と出力上限の `max_output_tokens` は整数、`stream` は真偽値。
+- 例として `provider == "anthropic" && input_tokens <= 100000` は入力が 10 万トークン以下の Anthropic モデルを許可する。`model == "moonshotai/kimi-k3" ? "kimi-k3-turbo" : ""` は一致したモデルの上流 ID を変える。
+- `true` は通常の上流 ID を使う。文字列と `optional(string)` は有効なモデル ID のときだけ変換を許す。`dyn` も評価時に同じ判定を行う。その他の静的な型は登録時に拒否する。
+- 式は 4,096 バイトまで。評価コストは 2,000、深さは 32、内包表記の反復は 64 回までとし、上限超過、エラー、未知値、空文字列、`optional.none()`、不正な ID はその接続を除外する。
+- 組み込みカタログのモデル名と別名を正規化する。カタログ外のモデルには `provider/model` が必要。グラフは既定でカタログを対象に、OpenAI Chat、トークン数 0、非ストリーム、会話 ID なしで評価する。モデル指定時はその ID を直接評価する。
+- リクエスト開始時に接続ごとの送信先と単価を確定する。優先度順で最初に許可された接続から課金許可を決めた後で、Sticky と稼働状態を参照する。再試行でも評価結果を使い回す。
 - **同一プロトコル時はゼロロス透過（Passthrough）**、**異種プロトコル時は純粋コアで相互変換**（OpenAI Chat ↔ OpenAI Responses ↔ Anthropic Messages ↔ Gemini、`reasoning effort` マッピング含む）。
 
 ### 4.2 フォールバック＆アカウント選択ロジック（Amp × LiteLLM Router × Magpie）
@@ -206,15 +206,15 @@ MCP トランスポートは **Streamable HTTP (`POST /mcp`)** に一本化し�
 | :--- | :--- | :--- |
 | アカウント管理 | `list_connections` | 全アカウント（APIキー＋サブスク）を優先度順・状態・クールダウン・マスク済みキー・当月Usage付きで一覧取得 |
 | アカウント管理 | `add_connection` | ローカルで事前登録した認証情報の参照IDと許可済みの送信先を組にして指定。MCPから任意の環境変数や秘密値を渡せないようにする。 |
-| アカウント管理 | `update_connection` | マッピング・優先度・課金種別・フォールバック方針の更新。認証情報と送信先の制約は登録時と同じ。認証ヘッダの上書きは禁止。 |
+| アカウント管理 | `update_connection` | CEL 式・優先度・課金種別・フォールバック方針の更新。認証情報と送信先の制約は登録時と同じ。認証ヘッダの上書きは禁止。 |
 | アカウント管理 | `remove_connection` | アカウント削除 |
 | サブスク連携 | `import_cli_subscriptions` | ローカルの `~/.codex/auth.json` / `~/.claude/.credentials.json` / `~/.gemini/oauth_creds.json` 等を検出して安全にインポート |
 | サブスク連携 | `start_subscription_login` / `complete_subscription_login` | ChatGPT / Claude / Gemini の OAuth / Device-Code ログインURL発行と完了登録 |
 | 優先度・状態 | `set_priority` | 優先度変更（`0` = 最優先、他を自動シフト） |
 | 優先度・状態 | `set_connection_state` | `activate` / `deactivate` / `pause`（期限指定可）/ `resume` |
 | ルーティング設定 | `set_routing_policy` | 選択モード（`order` / `smart` / `least-used`）、LiteLLMクールダウン設定（`allowed_fails` / `cooldown_sec`）、Sticky設定を変更 |
-| ルーティング検証 | `get_routing_graph` | 全モデルの「主経路 → フォールバック経路」の解決グラフを取得 |
-| ルーティング検証 | `explain_route` | 特定 `model`（＋任意で `protocol` / `thread_id`）の選択理由・リマップ後ID・フォールバック候補をドライラン表示 |
+| ルーティング検証 | `get_routing_graph` | カタログまたは指定モデルの「主経路 → フォールバック経路」の解決グラフを取得 |
+| ルーティング検証 | `explain_route` | 特定 `model`（＋任意で `protocol` / `input_tokens` / `max_output_tokens` / `stream` / `thread_id`）の選択理由・リマップ後ID・フォールバック候補をドライラン表示 |
 | 疎通テスト | `check_access` | 指定アカウントまたは `provider/model` にライブ疎通テストを実行し、実担当アカウント・応答モデル・レイテンシを返却（SSE進捗通知対応） |
 | Usage・上限 | `get_usage` | 期間別・アカウント別・モデル別のトークン数・推定コスト（USD）・キャッシュヒット率・429/フォールバック回数を集計 |
 | Usage・上限 | `get_limits_status` | 各アカウントの予算残・サブスク5時間/週次残枠・上流レート制限ヘッダ・クールダウン解除予定時刻を表示 |
@@ -251,7 +251,7 @@ upamune/vamp/
 └── src/
     ├── main.blood                # CLI (serve / login / import / status / usage / graph / check)
     ├── core/                     # 純粋コア（I/Oなし — property test & verify 対象）
-    │   ├── mapping.blood         # Amp風モデルマッピングパーサー＆評価器
+    │   ├── mapping.blood         # CEL 式の型検査・評価とモデル ID の検証
     │   ├── router.blood          # Amp優先度 + Magpie(order/smart/least-used) + Sticky + Graph
     │   ├── cooldown.blood        # LiteLLM方式 allowed_fails / cooldown_time / 429即時停止
     │   ├── ratelimit.blood       # RPM/ITPM/OTPM トークンバケット（事前予約＆usage精算）
@@ -351,8 +351,8 @@ upamune/vamp/
 
 1. **Phase 0: Blood 環境構築 & プロジェクト雛形**
    - Linux AMD64 環境へ Blood `v0.0.26` を導入し、`http`, `tls`, `sql`, `sql.sqlite`, `mcp`, `std.crypto` がすべてビルド＆テスト通過する雛形を作成・プッシュ。
-2. **Phase 1: Pure Core（Ampルーティング・LiteLLMクールダウン・Magpie選択モード）**
-   - Ampモデルマッピング DSL、優先度・Sticky・`order`/`smart`/`least-used` 選択、LiteLLM式 `allowed_fails` / `cooldown_time`、RPM/TPM トークンバケットを純粋コアとして実装。
+2. **Phase 1: Pure Core（CEL ルーティング・LiteLLMクールダウン・Magpie選択モード）**
+   - 接続ごとの CEL 式のコンパイルと評価、優先度・Sticky・`order`/`smart`/`least-used` 選択、LiteLLM式 `allowed_fails` / `cooldown_time`、RPM/TPM トークンバケットを純粋コアとして実装。
    - Property-Based Testing（`--fuzz`）と `verify` モデル検査で、定額保護・クールダウン遷移・優先度不変条件を検証。
 3. **Phase 2: `bsqlite` 永続化・Vault暗号化・ホットリロード基盤**
    - `sql.sqlite`（WAL + Reader Pool）スキーママイグレーション、AES-256-GCM 暗号化（APIキー＆OAuthトークン）、ロックフリー設定スナップショット＆非同期バッチ Usage ライターを実装。

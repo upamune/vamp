@@ -92,7 +92,7 @@ pub fn run_tool(state: ToolState, hub: vamp.store.Hub, auth: vamp.auth.AuthManag
         vamp.store.RepoError.InvalidId => fail refuse("An ID may contain only letters, digits, `-`, `_` and `.`, and must start with a letter or digit.")
         vamp.store.RepoError.InvalidProvider => fail refuse("The provider name is invalid.")
         vamp.store.RepoError.InvalidUrl => fail refuse("The base URL is invalid. Plain HTTP requires `allow_private_host`.")
-        vamp.store.RepoError.InvalidMapping(error) => fail refuse("The mapping is invalid at line ${error.line}: ${mapping_problem(error.kind)}.")
+        vamp.store.RepoError.InvalidRule(error) => fail refuse(error.message)
         vamp.store.RepoError.OutOfRange(field) => fail refuse("`$field` is out of range.")
         vamp.store.RepoError.CredentialMismatch => fail refuse("The credential is not registered for this provider, authentication kind and origin.")
         vamp.store.RepoError.CredentialInUse => fail refuse("A connection still uses this credential.")
@@ -124,7 +124,7 @@ priv fn add_tool(state: ToolState, hub: vamp.store.Hub, a: AddConnectionArgs, by
     let spec = vamp.store.ConnectionSpec {
         id: a.id.clone(), provider: a.provider.clone(), protocol: protocol_of(a.protocol)
         auth: if a.auth is .Oauth { .OAuth } else { .ApiKey }
-        billing: billing_of(a.billing), mapping_text: a.mapping.clone(), base_url: a.base_url.clone(), credential_ref: a.credential_ref.clone()
+        billing: billing_of(a.billing), routing_rule: a.routing_rule.clone(), base_url: a.base_url.clone(), credential_ref: a.credential_ref.clone()
         allow_private_host: a.allow_private_host, keep_provider_prefix: a.keep_provider_prefix, allow_paid_fallback: a.allow_paid_fallback
         max_cost_multiplier_permille: permille_of(a.max_cost_multiplier ?? 1.0)?
         pricing: if a.pricing is .Some(p) { .Some(pricing_of(p)?) } else { .None }
@@ -137,7 +137,7 @@ priv fn add_tool(state: ToolState, hub: vamp.store.Hub, a: AddConnectionArgs, by
 priv fn update_tool(state: ToolState, hub: vamp.store.Hub, a: UpdateConnectionArgs, by: vamp.store.Stamp) -> ChangeOut needs { sql.Db } fails { sql.Error, vamp.store.RepoError, Refusal } {
     state.gate.with { mut _ =>
         let spec = vamp.store.get_connection(a.id)?.spec.clone()
-        if a.mapping is .Some(text) { spec.mapping_text = text.clone() }
+        if a.routing_rule is .Some(text) { spec.routing_rule = text.clone() }
         if a.billing is .Some(b) { spec.billing = billing_of(b) }
         if a.base_url is .Some(url) { spec.base_url = url.clone() }
         if a.credential_ref is .Some(ref_id) { spec.credential_ref = .Some(ref_id.clone()) }
@@ -299,14 +299,13 @@ priv fn vendor_name(v: vamp.auth.Vendor) -> str {
 /// OAuth の認証情報を使う接続。なければ、認証情報と同じ ID で提供元の全モデルを扱うものを作る。
 pub fn ensure_connection(auth: vamp.auth.AuthManager, plan: vamp.auth.Plan, ref_id: str, by: vamp.store.Stamp) -> str needs { sql.Db } fails { sql.Error, vamp.store.RepoError } {
     for c in vamp.store.list_connections()? { if c.spec.credential_ref == .Some(ref_id.clone()) { return c.spec.id.clone() } }
-    let (vendor, mapping): (Option<vamp.auth.Vendor>, str) = match plan {
-        .Codex => (.Some(.Codex), "openai/*")
-        .ClaudeOAuth => (.Some(.Claude), "anthropic/*")
-        .ClaudeCli => (.None, "anthropic/*")
-        .GeminiOAuth => (.Some(.Gemini), "google/*")
-        .GeminiCredits => (.None, "google/*")
+    let vendor: Option<vamp.auth.Vendor> = match plan {
+        .Codex => .Some(.Codex)
+        .ClaudeOAuth => .Some(.Claude)
+        .GeminiOAuth => .Some(.Gemini)
+        .ClaudeCli | .GeminiCredits => .None
     }
-    let spec = vamp.auth.plan_connection(plan, ref_id, ref_id, mapping)
+    let spec = vamp.auth.plan_connection(plan, ref_id, ref_id)
     if vendor is .Some(v) {
         // 送信先は、認証情報を登録したときのオリジンに揃える。
         let config = auth.config()
@@ -485,8 +484,9 @@ priv fn default_model(hub: vamp.store.Hub, id: str) -> str fails { Refusal } {
         let found: Option<str> = .None
         let lowest: u64 = 0
         for r in snap.table.build_routing_graph() {
-            if snap.table.upstream_model(i, r.model) is .None { continue }
-            let price = if snap.table.pricing(i, r.model) is .Some(p) { p.base.output } else { std.u64.MAX }
+            let session = snap.table.begin_only(i, vamp.core.RouteRequest { model: r.model.clone() })
+            let .Some(target) = session.target(i) else { continue }
+            let price = if target.pricing is .Some(p) { p.base.output } else { std.u64.MAX }
             if found.is_none() || price < lowest {
                 found = .Some(r.model.clone())
                 lowest = price
@@ -494,5 +494,5 @@ priv fn default_model(hub: vamp.store.Hub, id: str) -> str fails { Refusal } {
         }
         found
     }
-    best ?? fail refuse("This connection names no model by itself. Give `model` as well.")
+    best ?? fail refuse("No catalog model matches this CEL rule. Give `model` as well.")
 }

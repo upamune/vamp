@@ -21,7 +21,7 @@ test "local management serves an SSR island without bearer auth and reloads infe
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         with_site([vamp.proxy.reply(200, PONG) for _ in 0..4]) { s =>
             assert who_answers(s) == "a"
-            let added = ui_action(s, "add_connection", "{\"id\":\"third\",\"provider\":\"openai\",\"protocol\":\"openai-chat\",\"billing\":\"paid\",\"base_url\":\"https://api.example.test\",\"mapping\":\"openai/test\",\"credential_ref\":\"key-1\"}")
+            let added = ui_action(s, "add_connection", "{\"id\":\"third\",\"provider\":\"openai\",\"protocol\":\"openai-chat\",\"billing\":\"paid\",\"base_url\":\"https://api.example.test\",\"routing_rule\":\"model == 'openai/test'\",\"credential_ref\":\"key-1\"}")
             assert json_field(added, ["connection", "credential", "ref_id"]) == "key-1"
             assert json_field(ui_action(s, "set_priority", "{\"id\":\"b\",\"priority\":0}"), ["order", "0"]) == "b"
             assert who_answers(s) == "b"
