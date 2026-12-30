@@ -91,6 +91,11 @@ priv fn read_to_end(mut s: http.Socket) -> str needs { std.sys.Net, std.sys.Poll
     rx.into_str_lossy()
 }
 
+priv const BEARER_ONLY: str = "BEARER_ONLY "
+
+/// `token` を付けたリクエストにだけ `answer` を返し、ほかには 401 を返す。同時に届くリクエストの順序に左右されない。
+pub fn bearer_only(token: str, answer: str) -> str { "$BEARER_ONLY$token\n$answer" }
+
 pub fn run_mock(m: Mock, replies: Vec<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     for reply in replies {
         let accepted = try std.sys.Net.accept(m.listener)
@@ -98,7 +103,15 @@ pub fn run_mock(m: Mock, replies: Vec<str>) needs { std.sys.Net, std.sys.Poll, s
         let opened = try http.Socket.from_fd(move fd)
         let .Ok(socket) = move opened else { return }
         let request = read_whole(mut socket)
-        m.received.with { mut r => r.push(request) }
+        m.received.with { mut r => r.push(request.clone()) }
+        if reply.starts_with(BEARER_ONLY) {
+            let rest = reply[BEARER_ONLY.len()..].clone()
+            let line = rest.find("\n") ?? 0
+            let known = header_of(request, "authorization") == "Bearer ${rest[..line]}"
+            let _ = write_out(mut socket, if known { rest[line + 1..].clone() } else { vamp.proxy.reply(401, "{}") })
+            socket.close()
+            continue
+        }
         let hangs = reply.ends_with("HANG")
         if reply != "DROP" {
             let text = if hangs { reply[..reply.len() - 4].clone() } else { reply.clone() }
@@ -258,7 +271,7 @@ pub fn close_mock(move m: Mock) needs { std.sys.Net } {
     let _ = std.sync.Mutex.into_inner(move received)
 }
 
-priv fn post(path: str, body: str) -> str { post_with(path, body, "") }
+pub fn post(path: str, body: str) -> str { post_with(path, body, "") }
 
 /// `extra` は CRLF で終わるヘッダ行。
 priv fn post_with(path: str, body: str, extra: str) -> str {
@@ -273,7 +286,7 @@ pub fn reply_with(status: u16, body: str, extra: str) -> str {
     "HTTP/1.1 $status X\r\ncontent-type: application/json\r\n${extra}content-length: ${body.len()}\r\n\r\n$body"
 }
 
-priv fn stream_reply(events: str) -> str { "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n$events" }
+pub fn stream_reply(events: str) -> str { "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n$events" }
 
 pub fn status_of(answer: str) -> str { if answer.len() >= 12 { answer[9..12].clone() } else { "" } }
 

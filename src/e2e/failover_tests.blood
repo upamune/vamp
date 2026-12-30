@@ -1,0 +1,162 @@
+/// 複数アカウントの切り替え。設定・推論・記録の確認を、すべて外側の入口から行う。
+namespace vamp.e2e
+
+/// 上流が受け取ったリクエストの数。
+priv fn hits(mocks: Vec<vamp.proxy.Mock>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..mocks.len() { out.push(mocks[i].requests().len()) }
+    out
+}
+
+test "a 429 moves to the second account and later requests skip the first one" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let ok = vamp.proxy.reply(200, CHAT_ANSWER)
+        with_gateway(Plan { upstreams: [[vamp.proxy.reply_with(429, "{}", "retry-after: 120\r\n")], [ok.clone(), ok.clone()]] }) { s, mocks, _ =>
+            assert connect(s, "a", 0, "openai-chat", "subscription", "") && connect(s, "b", 1, "openai-chat", "subscription", "")
+            let before = vamp.store.now_ms()
+            let first = chat(s)
+            assert route_of(first) == "200 b test/m1 1"
+            assert vamp.proxy.body_of(first) == CHAT_ANSWER
+            // どちらにも自分の鍵と自分のモデル名だけが届く。
+            for i in 0..2 {
+                let sent = mocks[i].requests()[0].clone()
+                assert vamp.proxy.header_of(sent, "authorization") == "Bearer ${key_of(i)}" && !sent.contains(CLIENT)
+                assert text_at(vamp.proxy.body_of(sent), "model") == if i == 0 { "up-a" } else { "up-b" }
+            }
+            assert route_of(chat(s)) == "200 b test/m1 0"
+            assert hits(mocks) == [1, 2]
+            assert why_not(s, "a") == "cooling_down" && why_not(s, "b") == ""
+            let until = std.num.parse_u64(text_at(tool(s, "get_limits_status", "{\"connection_id\":\"a\"}"), "connections.0.cooldowns.0.until_ms"))?
+            assert until >= before + 120_000 && until <= vamp.store.now_ms() + 120_000
+            assert history(s) == "b 200 1 -; b 200 0 -"
+        }?
+    }
+}
+
+test "server errors stop an account only after the allowed failures" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let ok = vamp.proxy.reply(200, CHAT_ANSWER)
+        with_gateway(Plan { upstreams: [[vamp.proxy.reply(529, "{}"), vamp.proxy.reply(500, "{}"), vamp.proxy.reply(503, "{}")], [ok.clone() for _ in 0..4]] }) { s, mocks, _ =>
+            assert connect(s, "a", 0, "openai-chat", "subscription", "") && connect(s, "b", 1, "openai-chat", "subscription", "")
+            assert text_at(tool(s, "set_routing_policy", "{\"allowed_fails\":3,\"cooldown_sec\":300}"), "allowed_fails") == "3"
+            for i in 0..3 {
+                assert why_not(s, "a") == ""
+                assert route_of(chat(s)) == "200 b test/m1 1"
+                assert mocks[0].requests().len() == i + 1
+            }
+            assert why_not(s, "a") == "cooling_down"
+            assert route_of(chat(s)) == "200 b test/m1 0"
+            assert hits(mocks) == [3, 4]
+        }?
+    }
+}
+
+test "a spent daily budget moves to another flat account and never to a paid one" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // 900 * $1 + 50 * $2 で、ちょうど 1 日の上限の $0.001 になる。
+        let costly = vamp.proxy.reply(200, CHAT_ANSWER.replace("\"prompt_tokens\":10,\"completion_tokens\":5", "\"prompt_tokens\":900,\"completion_tokens\":50"))
+        let ok = vamp.proxy.reply(200, CHAT_ANSWER)
+        with_gateway(Plan { upstreams: [[costly], [ok.clone()], [ok.clone()]] }) { s, mocks, _ =>
+            let price = ",\"pricing\":{\"input\":1,\"output\":2}"
+            assert connect(s, "a", 0, "openai-chat", "credits", price) && connect(s, "paid", 1, "openai-chat", "paid", price) && connect(s, "c", 2, "openai-chat", "free", "")
+            assert !tool(s, "set_account_limits", "{\"connection_id\":\"a\",\"daily_budget_usd\":0.001,\"allow_paid_fallback\":false}").starts_with("refused")
+            assert route_of(chat(s)) == "200 a test/m1 0"
+            assert why_not(s, "a") == "daily_budget" && why_not(s, "paid") == "paid_fallback_denied"
+            assert route_of(chat(s)) == "200 c test/m1 0"
+            // 定額の候補がなくなっても、従量課金には送らずに断る。
+            assert !tool(s, "set_connection_state", "{\"id\":\"c\",\"action\":\"deactivate\"}").starts_with("refused")
+            assert vamp.proxy.status_of(chat(s)) == "503"
+            assert hits(mocks) == [1, 0, 1]
+            // 許可すると、次のリクエストから使う。
+            assert !tool(s, "set_account_limits", "{\"connection_id\":\"a\",\"allow_paid_fallback\":true}").starts_with("refused")
+            assert route_of(chat(s)) == "200 paid test/m1 0"
+            assert hits(mocks) == [1, 1, 1]
+        }?
+    }
+}
+
+priv const OVERLOADED: str = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"busy\"}}\n\n"
+priv const CLAUDE_START: str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"up\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"private-answer\"}}\n\n"
+priv const CLAUDE_END: str = "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":5}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+priv const MESSAGES_ASK_STREAM: str = "{\"model\":\"test/m1\",\"max_tokens\":50,\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"private-prompt\"}]}"
+
+test "an overload right after the 200 still moves to the second account" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let busy = vamp.proxy.stream_reply(OVERLOADED)
+        let ok = vamp.proxy.stream_reply("$CLAUDE_START$CLAUDE_END")
+        with_gateway(Plan { upstreams: [[busy.clone(), busy.clone()], [ok.clone(), ok.clone()]] }) { s, mocks, _ =>
+            assert connect(s, "a", 0, "anthropic-messages", "subscription", "") && connect(s, "b", 1, "anthropic-messages", "subscription", "")
+            let same = ask(s, "/v1/messages", MESSAGES_ASK_STREAM)
+            assert route_of(same) == "200 b test/m1 1" && vamp.proxy.body_of(same) == "$CLAUDE_START$CLAUDE_END"
+            let converted = ask(s, CHAT, CHAT_ASK_STREAM)
+            assert route_of(converted) == "200 b test/m1 1"
+            assert converted.split(ANSWER).len() == 2 && converted.contains("data: [DONE]") && !converted.contains("overloaded")
+            assert hits(mocks) == [2, 2]
+        }?
+    }
+}
+
+test "nothing is sent again once a stream has started" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let busy = vamp.proxy.stream_reply("${CLAUDE_START}PAUSE$OVERLOADED")
+        let cut = vamp.proxy.stream_reply(CLAUDE_START)
+        with_gateway(Plan { upstreams: [[busy.clone(), cut.clone(), busy.clone(), cut.clone()], [vamp.proxy.stream_reply("$CLAUDE_START$CLAUDE_END")]] }) { s, mocks, _ =>
+            assert connect(s, "a", 0, "anthropic-messages", "subscription", "") && connect(s, "b", 1, "anthropic-messages", "subscription", "")
+            // 失敗が続いても `a` を候補に残す。
+            assert text_at(tool(s, "set_routing_policy", "{\"allowed_fails\":8}"), "allowed_fails") == "8"
+            for (path, body) in [("/v1/messages", MESSAGES_ASK_STREAM), (CHAT, CHAT_ASK_STREAM)] {
+                for _ in 0..2 {
+                    let answer = ask(s, path, body)
+                    assert route_of(answer) == "200 a test/m1 0"
+                    // 届いた分は 1 回だけで、正常に終わったようには見せない。
+                    assert answer.split(ANSWER).len() == 2 && answer.contains("error")
+                    assert !answer.contains("message_stop") && !answer.contains("[DONE]")
+                }
+            }
+            assert hits(mocks) == [4, 0]
+        }?
+    }
+}
+
+priv const RENEWED: str = "{\"access_token\":\"dummy-new-access-0123456789\",\"refresh_token\":\"dummy-new-refresh-0123456789\",\"expires_in\":3600,\"token_type\":\"Bearer\"}"
+priv const CLAUDE_ANSWER: str = "{\"id\":\"m1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"up\",\"content\":[{\"type\":\"text\",\"text\":\"private-answer\"}],\"stop_reason\":\"end_turn\",\"stop_sequence\":null,\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}"
+priv const MESSAGES_ASK: str = "{\"model\":\"test/m1\",\"max_tokens\":50,\"messages\":[{\"role\":\"user\",\"content\":\"private-prompt\"}]}"
+
+test "a 401 renews the token and finishes on the same reservation" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        with_gateway(Plan {
+            upstreams: [[vamp.proxy.bearer_only(NEW_ACCESS, vamp.proxy.reply(200, CLAUDE_ANSWER)) for _ in 0..2], [vamp.proxy.reply(200, CLAUDE_ANSWER)]]
+            claude_oauth: true, renewals: [vamp.proxy.reply(200, RENEWED)]
+        }) { s, mocks, issuer =>
+            assert connect(s, "a", 0, "anthropic-messages", "subscription", ",\"auth\":\"oauth\"") && connect(s, "b", 1, "anthropic-messages", "subscription", "")
+            // 1 分に 1 回だけ。更新後の再送が 2 回目と数えられれば、`b` に移ってしまう。
+            assert !tool(s, "set_account_limits", "{\"connection_id\":\"a\",\"rpm\":1}").starts_with("refused")
+            assert route_of(ask(s, "/v1/messages", MESSAGES_ASK)) == "200 a test/m1 0"
+            assert [vamp.proxy.header_of(r, "authorization") for r in mocks[0].requests()] == ["Bearer $OLD_ACCESS", "Bearer $NEW_ACCESS"]
+            assert issuer.requests().len() == 1 && issuer.requests()[0].contains(OLD_REFRESH)
+            assert history(s) == "a 200 0 -"
+            assert why_not(s, "a") == "rpm_limit"
+            assert route_of(ask(s, "/v1/messages", MESSAGES_ASK)) == "200 b test/m1 0"
+        }?
+    }
+}
+
+test "requests that meet a 401 together renew the token once" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        with_gateway(Plan {
+            upstreams: [[vamp.proxy.bearer_only(NEW_ACCESS, vamp.proxy.reply(200, CLAUDE_ANSWER)) for _ in 0..12]]
+            claude_oauth: true, renewals: [vamp.proxy.reply(200, RENEWED)]
+        }) { s, _, issuer =>
+            assert connect(s, "a", 0, "anthropic-messages", "subscription", ",\"auth\":\"oauth\"")
+            let answers: Vec<str> = []
+            scope {
+                let calls = Vec.new_linear<std.tasks.Task<str, std.tasks.NoError>>()
+                for _ in 0..6 { calls.push_linear(fork { ask(s, "/v1/messages", MESSAGES_ASK) }) }
+                Vec.drain_with<std.tasks.Task<str, std.tasks.NoError>>(move calls) { move c => answers.push(std.tasks.Task.join_ok(move c)) }
+            }
+            for a in answers { assert route_of(a) == "200 a test/m1 0" }
+            assert issuer.requests().len() == 1
+            assert history(s) == "a 200 0 -; a 200 0 -; a 200 0 -; a 200 0 -; a 200 0 -; a 200 0 -"
+        }?
+    }
+}

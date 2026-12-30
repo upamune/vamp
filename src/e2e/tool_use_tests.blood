@@ -1,0 +1,211 @@
+/// プロトコルをまたぐツール利用。2 回目のリクエストの履歴は、クライアントが実際に受け取った応答から組み立てる。
+namespace vamp.e2e
+
+/// クライアントが受け取ったツールの呼び出し。
+@derive(Eq, Show)
+priv struct Call { priv id: str, priv name: str, priv arguments: str }
+
+/// 配列 `events` の各要素の `path` をつなぐ。
+priv fn joined(events: str, path: str) -> str {
+    let out = ""
+    for i in 0..64 {
+        if text_at(events, "$i").is_empty() { break }
+        let part = text_at(events, "$i.$path")
+        if part != "null" { out.push(part) }
+    }
+    out
+}
+
+/// 上流が受け取った本文。
+priv fn sent_to(m: vamp.proxy.Mock, i: u64) -> str { vamp.proxy.body_of(m.requests()[i]) }
+
+priv const SCHEMA: str = "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}"
+priv const ARGUMENTS: str = "{\"city\":\"Kyoto\"}"
+priv const RESULT: str = "18 degrees"
+
+// ---- Chat Completions のクライアント ----
+
+priv fn chat_with_tools(stream: bool, history: str) -> str {
+    "{\"model\":\"test/m1\",\"max_tokens\":100,\"stream\":$stream,\"messages\":[{\"role\":\"user\",\"content\":\"private-prompt\"}$history],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"weather\",\"description\":\"d\",\"parameters\":$SCHEMA}}]}"
+}
+
+priv fn chat_call(answer: str, stream: bool) -> Call {
+    if !stream {
+        let body = vamp.proxy.body_of(answer)
+        let at = "choices.0.message.tool_calls.0"
+        return Call { id: text_at(body, "$at.id"), name: text_at(body, "$at.function.name"), arguments: text_at(body, "$at.function.arguments") }
+    }
+    let events = events_of(answer)
+    let at = "choices.0.delta.tool_calls.0"
+    Call { id: joined(events, "$at.id"), name: joined(events, "$at.function.name"), arguments: joined(events, "$at.function.arguments") }
+}
+
+priv fn chat_text(answer: str, stream: bool) -> str {
+    if stream { joined(events_of(answer), "choices.0.delta.content") } else { text_at(vamp.proxy.body_of(answer), "choices.0.message.content") }
+}
+
+priv fn chat_finish(answer: str, stream: bool) -> str {
+    if stream { joined(events_of(answer), "choices.0.finish_reason") } else { text_at(vamp.proxy.body_of(answer), "choices.0.finish_reason") }
+}
+
+/// 呼び出しと、その結果。
+priv fn chat_history(c: Call) -> str {
+    ",{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"${c.id}\",\"type\":\"function\",\"function\":{\"name\":\"${c.name}\",\"arguments\":\"${c.arguments.replace("\"", "\\\"")}\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"${c.id}\",\"content\":\"$RESULT\"}"
+}
+
+priv const CLAUDE_CALL: str = "{\"id\":\"m1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"up\",\"content\":[{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"weather\",\"input\":{\"city\":\"Kyoto\"}}],\"stop_reason\":\"tool_use\",\"stop_sequence\":null,\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}"
+
+priv fn claude_call_stream() -> str {
+    named([
+        ("message_start", "{\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"up\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}")
+        ("content_block_start", "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"weather\",\"input\":{}}}")
+        ("content_block_delta", "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"city\\\":\"}}")
+        ("content_block_delta", "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\\\"Kyoto\\\"}\"}}")
+        ("content_block_stop", "{\"type\":\"content_block_stop\",\"index\":0}")
+        ("message_delta", "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":5}}")
+        ("message_stop", "{\"type\":\"message_stop\"}")
+    ])
+}
+
+test "a chat client uses tools through a messages upstream" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let whole: Vec<str> = [vamp.proxy.reply(200, CLAUDE_CALL), vamp.proxy.reply(200, CLAUDE_ANSWER)]
+        let streamed: Vec<str> = [vamp.proxy.stream_reply(claude_call_stream()), vamp.proxy.stream_reply("$CLAUDE_START$CLAUDE_END")]
+        for (stream, replies) in [(false, whole), (true, streamed)] {
+            with_gateway(Plan { upstreams: [replies.clone()] }) { s, mocks, _ =>
+                assert connect(s, "a", 0, "anthropic-messages", "free", "")
+                let first = ask(s, CHAT, chat_with_tools(stream, ""))
+                let call = chat_call(first, stream)
+                assert call == Call { id: "toolu_1", name: "weather", arguments: ARGUMENTS } && chat_finish(first, stream) == "tool_calls"
+                let asked = sent_to(mocks[0], 0)
+                assert text_at(asked, "tools.0.name") == "weather" && text_at(asked, "tools.0.input_schema") == SCHEMA && text_at(asked, "stream") == if stream { "true" } else { "" }
+                let second = ask(s, CHAT, chat_with_tools(stream, chat_history(call)))
+                assert chat_text(second, stream) == ANSWER && chat_finish(second, stream) == "stop"
+                let told = sent_to(mocks[0], 1)
+                assert text_at(told, "messages.1.role") == "assistant" && text_at(told, "messages.1.content.0.type") == "tool_use"
+                assert text_at(told, "messages.1.content.0.id") == "toolu_1" && text_at(told, "messages.1.content.0.input") == ARGUMENTS
+                assert text_at(told, "messages.2.role") == "user" && text_at(told, "messages.2.content.0.type") == "tool_result"
+                assert text_at(told, "messages.2.content.0.tool_use_id") == "toolu_1" && text_at(told, "messages.2.content.0.content") == RESULT
+            }?
+        }
+    }
+}
+
+priv const GEMINI_CALL: str = "{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"weather\",\"args\":{\"city\":\"Kyoto\"}}}]},\"finishReason\":\"STOP\",\"index\":0}],\"usageMetadata\":{\"promptTokenCount\":10,\"candidatesTokenCount\":5,\"totalTokenCount\":15}}"
+priv const GEMINI_ANSWER: str = "{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"private-answer\"}]},\"finishReason\":\"STOP\",\"index\":0}],\"usageMetadata\":{\"promptTokenCount\":10,\"candidatesTokenCount\":5,\"totalTokenCount\":15}}"
+
+test "a chat client uses tools through a gemini upstream" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let whole: Vec<str> = [vamp.proxy.reply(200, GEMINI_CALL), vamp.proxy.reply(200, GEMINI_ANSWER)]
+        let streamed: Vec<str> = [vamp.proxy.stream_reply("data: $GEMINI_CALL\n\n"), vamp.proxy.stream_reply("data: $GEMINI_ANSWER\n\n")]
+        for (stream, replies) in [(false, whole), (true, streamed)] {
+            with_gateway(Plan { upstreams: [replies.clone()] }) { s, mocks, _ =>
+                assert connect(s, "a", 0, "google-genai", "free", "")
+                let first = ask(s, CHAT, chat_with_tools(stream, ""))
+                let call = chat_call(first, stream)
+                // Gemini は ID を返さないので、ゲートウェイが付ける。
+                assert !call.id.is_empty() && call.name == "weather" && call.arguments == ARGUMENTS && chat_finish(first, stream) == "tool_calls"
+                let head = mocks[0].requests()[0].clone()
+                assert head.starts_with(if stream { "POST /v1beta/models/up-a:streamGenerateContent?alt=sse HTTP/1.1" } else { "POST /v1beta/models/up-a:generateContent HTTP/1.1" })
+                assert vamp.proxy.header_of(head, "x-goog-api-key") == key_of(0)
+                let declared = "tools.0.functionDeclarations.0"
+                assert text_at(sent_to(mocks[0], 0), "$declared.name") == "weather" && text_at(sent_to(mocks[0], 0), "$declared.parametersJsonSchema") == SCHEMA
+                let second = ask(s, CHAT, chat_with_tools(stream, chat_history(call)))
+                assert chat_text(second, stream) == ANSWER && chat_finish(second, stream) == "stop"
+                let told = sent_to(mocks[0], 1)
+                assert text_at(told, "contents.1.role") == "model" && text_at(told, "contents.1.parts.0.functionCall.name") == "weather" && text_at(told, "contents.1.parts.0.functionCall.args") == ARGUMENTS
+                assert text_at(told, "contents.2.role") == "user" && text_at(told, "contents.2.parts.0.functionResponse.name") == "weather"
+                assert text_at(told, "contents.2.parts.0.functionResponse.response.result") == RESULT
+            }?
+        }
+    }
+}
+
+// ---- Messages のクライアント ----
+
+priv fn messages_with_tools(stream: bool, history: str) -> str {
+    "{\"model\":\"test/m1\",\"max_tokens\":4096,\"stream\":$stream,\"thinking\":{\"type\":\"adaptive\"},\"output_config\":{\"effort\":\"high\"},\"messages\":[{\"role\":\"user\",\"content\":\"private-prompt\"}$history],\"tools\":[{\"name\":\"weather\",\"description\":\"d\",\"input_schema\":$SCHEMA}]}"
+}
+
+/// クライアントが履歴に残す `content`。推論ブロックも、受け取ったとおりに残す。
+priv fn messages_content(answer: str, stream: bool) -> str {
+    if !stream { return text_at(vamp.proxy.body_of(answer), "content") }
+    let events = events_of(answer)
+    let w = std.json.Writer.new()
+    w.begin_array()
+    w.begin_object()
+    w.field_str("type", "thinking")
+    w.field_str("thinking", joined(events, "delta.thinking"))
+    w.field_str("signature", joined(events, "delta.signature"))
+    w.end_object()
+    w.begin_object()
+    w.field_str("type", "tool_use")
+    w.field_str("id", joined(events, "content_block.id"))
+    w.field_str("name", joined(events, "content_block.name"))
+    w.field("input", std.json.Value.parse(joined(events, "delta.partial_json")) ?? .Null)
+    w.end_object()
+    w.end_array()
+    w.finish()
+}
+
+priv const REASONING_ITEM: str = "{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"think\"}]}"
+priv const CALL_ITEM: str = "{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"weather\",\"arguments\":\"{\\\"city\\\":\\\"Kyoto\\\"}\",\"status\":\"completed\"}"
+priv const TEXT_ITEM: str = "{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"private-answer\",\"annotations\":[]}]}"
+
+priv fn response_of(items: str) -> str {
+    "{\"id\":\"resp_1\",\"object\":\"response\",\"status\":\"completed\",\"model\":\"up\",\"output\":[$items],\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":15}}"
+}
+
+/// `middle` を、始まりと終わりのイベントで挟む。
+priv fn responses_stream(middle: [(str, str)], items: str) -> str {
+    let created = "{\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"status\":\"in_progress\",\"model\":\"up\",\"output\":[]}}"
+    vamp.proxy.stream_reply("${named([("response.created", created)])}${named(middle)}${named([("response.completed", "{\"type\":\"response.completed\",\"response\":${response_of(items)}}")])}")
+}
+
+priv fn responses_call_stream() -> str {
+    responses_stream([
+        ("response.output_item.added", "{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[]}}")
+        ("response.reasoning_summary_text.delta", "{\"type\":\"response.reasoning_summary_text.delta\",\"item_id\":\"rs_1\",\"output_index\":0,\"summary_index\":0,\"delta\":\"think\"}")
+        ("response.output_item.done", "{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":$REASONING_ITEM}")
+        ("response.output_item.added", "{\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"weather\",\"arguments\":\"\",\"status\":\"in_progress\"}}")
+        ("response.function_call_arguments.delta", "{\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"output_index\":1,\"delta\":\"{\\\"city\\\":\"}")
+        ("response.function_call_arguments.delta", "{\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"output_index\":1,\"delta\":\"\\\"Kyoto\\\"}\"}")
+        ("response.output_item.done", "{\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":$CALL_ITEM}")
+    ], "$REASONING_ITEM,$CALL_ITEM")
+}
+
+priv fn responses_text_stream() -> str {
+    responses_stream([
+        ("response.output_item.added", "{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"status\":\"in_progress\",\"content\":[]}}")
+        ("response.output_text.delta", "{\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"delta\":\"private-answer\"}")
+        ("response.output_item.done", "{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":$TEXT_ITEM}")
+    ], TEXT_ITEM)
+}
+
+test "a messages client uses tools and reasoning through a responses upstream" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let whole: Vec<str> = [vamp.proxy.reply(200, response_of("$REASONING_ITEM,$CALL_ITEM")), vamp.proxy.reply(200, response_of(TEXT_ITEM))]
+        let streamed: Vec<str> = [responses_call_stream(), responses_text_stream()]
+        for (stream, replies) in [(false, whole), (true, streamed)] {
+            with_gateway(Plan { upstreams: [replies.clone()] }) { s, mocks, _ =>
+                assert connect(s, "a", 0, "openai-responses", "free", "")
+                let first = ask(s, "/v1/messages", messages_with_tools(stream, ""))
+                let content = messages_content(first, stream)
+                assert text_at(content, "0.thinking") == "think" && text_at(content, "0.signature") == "vamp-unsigned"
+                assert text_at(content, "1.type") == "tool_use" && text_at(content, "1.id") == "call_1" && text_at(content, "1.name") == "weather" && text_at(content, "1.input") == ARGUMENTS
+                assert if stream { joined(events_of(first), "delta.stop_reason") } else { text_at(vamp.proxy.body_of(first), "stop_reason") } == "tool_use"
+                let asked = sent_to(mocks[0], 0)
+                assert text_at(asked, "reasoning.effort") == "high" && text_at(asked, "store") == "false" && text_at(asked, "max_output_tokens") == "4096"
+                assert text_at(asked, "tools.0.type") == "function" && text_at(asked, "tools.0.name") == "weather" && text_at(asked, "tools.0.parameters") == SCHEMA
+                let result = ",{\"role\":\"assistant\",\"content\":$content},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"${text_at(content, "1.id")}\",\"content\":\"$RESULT\"}]}"
+                let second = ask(s, "/v1/messages", messages_with_tools(stream, result))
+                assert if stream { joined(events_of(second), "delta.text") } else { text_at(vamp.proxy.body_of(second), "content.0.text") } == ANSWER
+                let told = sent_to(mocks[0], 1)
+                assert text_at(told, "input.1.type") == "function_call" && text_at(told, "input.1.call_id") == "call_1" && text_at(told, "input.1.arguments") == ARGUMENTS
+                assert text_at(told, "input.2.type") == "function_call_output" && text_at(told, "input.2.call_id") == "call_1" && text_at(told, "input.2.output") == RESULT
+                // 署名のない推論は、発行元でない上流に渡さない。
+                assert !told.contains("vamp-unsigned") && !told.contains("\"think\"")
+            }?
+        }
+    }
+}

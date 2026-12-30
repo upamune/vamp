@@ -1,0 +1,183 @@
+/// 本番と同じ構成のゲートウェイを、利用者と同じ入口（推論 API と `/mcp`）だけから確かめるための部品。
+///
+/// 上流は 1 つずつ別のモックサーバーで、鍵と本文はすべて作り物。
+namespace vamp.e2e
+
+priv const CLIENT: str = "client-token-0123456789"
+priv const ADMIN: str = "admin-token-0123456789"
+priv const VAULT_KEY: str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+
+/// どの記録にも応答にも出てはいけない会話の本文。
+priv const PROMPT: str = "private-prompt"
+priv const ANSWER: str = "private-answer"
+
+/// 更新前と更新後の OAuth トークン。
+priv const OLD_ACCESS: str = "dummy-old-access-0123456789"
+priv const OLD_REFRESH: str = "dummy-old-refresh-0123456789"
+priv const NEW_ACCESS: str = "dummy-new-access-0123456789"
+priv const NEW_REFRESH: str = "dummy-new-refresh-0123456789"
+
+/// `i` 番目の上流の API キー。
+priv fn key_of(i: u64) -> str { "sk-dummy-upstream-$i-0123456789" }
+
+priv struct Plan {
+    /// 上流ごとに、接続を受けるたびに順に返す応答。
+    priv upstreams: Vec<Vec<str>>
+    /// 上流 0 を Claude のサブスクリプションの送信先とみなし、認証情報 `key-0` を OAuth にする。
+    priv claude_oauth: bool = false
+    /// トークンエンドポイントが順に返す応答。
+    priv renewals: Vec<str> = []
+}
+
+/// 利用者から見えるゲートウェイ。
+priv struct Site {
+    priv mcp: vamp.mcp.Site
+    /// 上流のポート。
+    priv ports: Vec<u16>
+    priv db_path: str
+}
+
+/// ゲートウェイを起動して `body` を呼ぶ。`body` の 2 つ目の引数は上流、3 つ目はトークンエンドポイント。
+@inline
+priv fn with_gateway(plan: Plan, body: (Site, Vec<vamp.proxy.Mock>, vamp.proxy.Mock) -> () fails E)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, std.sys.Unix, std.sys.Process }
+    fails { sql.Error, vamp.store.RepoError, vamp.store.VaultError, vamp.store.TokenConfigError, vamp.store.PathError, vamp.proxy.BindError, std.sys.IoError, std.os.Errno, E } {
+    let dir = std.r#test.TempDir.with_prefix("vamp-e2e")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let path = dir.join("vamp/vamp.db")?
+    vamp.store.prepare_database(path)?
+    let mocks = Vec.new_linear<vamp.proxy.Mock>()
+    defer close_all(move mocks)
+    let ports: Vec<u16> = []
+    for _ in plan.upstreams {
+        let mock = vamp.proxy.Mock.open()?
+        let port = try mock.port()
+        mocks.push_linear(move mock)
+        ports.push(port?)
+    }
+    let issuer = vamp.proxy.Mock.open()?
+    defer vamp.proxy.close_mock(move issuer)
+    let config = vamp.auth.default_config("", "")
+    config.network = vamp.auth.Network { allow_private_host: true }
+    if plan.claude_oauth { config.claude = vamp.auth.OAuthClient { origin: origin_of(ports[0]), token_url: "${origin_of(issuer.port()?)}/token", ..config.claude.clone() } }
+    let tokens = vamp.store.AuthTokens.new(.Some(CLIENT), .Some(ADMIN))?
+    let timeouts = vamp.proxy.Timeouts { connect_ms: 2_000, stream_head_ms: 5_000, reply_head_ms: 5_000, idle_ms: 5_000 }
+    provide { sql.sqlite.Open(path, vamp.store.open_options()), http.DnsLookup } {
+        vamp.store.configure_session()?
+        let auth = vamp.auth.AuthManager.new(vamp.store.Vault.from_text(VAULT_KEY)?, config)
+        defer auth.close()
+        register_keys(auth, ports, plan.claude_oauth)?
+        let hub = vamp.store.Hub.open(vamp.store.now_ms())?
+        defer hub.release()
+        let server = vamp.proxy.Server.bind(vamp.proxy.ServerConfig { workers: 8, timeouts })?
+        defer server.close()
+        let tools = vamp.mcp.ToolState.new(vamp.mcp.ToolOptions { home: dir.path().clone(), timeouts })?
+        defer tools.close()
+        scope {
+            let writer = fork { hub.run() }
+            let peers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for i in 0..mocks.len() { peers.push_linear(fork { vamp.proxy.run_mock(mocks[i], plan.upstreams[i]) }) }
+            peers.push_linear(fork { vamp.proxy.run_mock(issuer, plan.renewals) })
+            let gateway = fork { server.run(hub, auth, tokens, tools) }
+            defer {
+                server.stop()
+                std.tasks.Task.join_ok(move gateway)
+                cancel_all(move peers)
+                hub.close()
+                std.tasks.Task.join_ok(move writer)
+            }
+            body(Site { mcp: vamp.mcp.Site { port: server.port(), upstream: 0, dir: dir.path().clone() }, ports, db_path: path.clone() }, mocks, issuer)?
+        }
+    }
+}
+
+priv fn close_all(move mocks: Vec<vamp.proxy.Mock>) needs { std.sys.Net } {
+    Vec.drain_with<vamp.proxy.Mock>(move mocks) { move m => vamp.proxy.close_mock(move m) }
+}
+
+priv fn cancel_all(move tasks: Vec<std.tasks.Task<(), std.tasks.NoError>>) needs { std.tasks.Tasks } {
+    Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(move tasks) { move t => std.tasks.Task.cancel(move t) }
+}
+
+priv fn origin_of(port: u16) -> str { "http://127.0.0.1:$port" }
+
+/// 接続を作る前に、上流ごとの認証情報 `key-0`、`key-1`、… を暗号化して保存する。
+priv fn register_keys(auth: vamp.auth.AuthManager, ports: [u16], oauth_first: bool) needs { sql.Db, std.sys.Random } fails { sql.Error, vamp.store.RepoError, vamp.store.VaultError } {
+    let by = vamp.store.Stamp { actor: .Cli, now_ms: 1_000 }
+    for i in 0..ports.len() {
+        let spec = vamp.store.CredentialSpec { ref_id: "key-$i", provider: "test", origin: origin_of(ports[i]) }
+        if i == 0 && oauth_first {
+            auth.vault.with { mut v => vamp.store.save_oauth_tokens(v, spec, vamp.store.OAuthInfo { expires_at_ms: .None, account_id: "", scope: "" }, OLD_ACCESS, .Some(OLD_REFRESH), by)? }
+        } else { auth.register_api_key(spec, std.crypto.Secret.new(std.bytes.Bytes.from_vec(std.bytes.of_str(key_of(i)))), by)? }
+    }
+}
+
+// ---- 管理 ----
+
+/// 管理ツールを呼ぶ。断られたら `refused: 理由`。
+priv fn tool(s: Site, name: str, args: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } { vamp.mcp.use_tool(s.mcp, name, args) }
+
+/// 上流 `i` への接続を `add_connection` で加え、`test/m1` を `up-<id>` に対応させる。`extra` は `,` で始まる項目。
+priv fn connect(s: Site, id: str, i: u64, protocol: str, billing: str, extra: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let added = tool(s, "add_connection", "{\"id\":\"$id\",\"provider\":\"test\",\"protocol\":\"$protocol\",\"billing\":\"$billing\",\"base_url\":\"${origin_of(s.ports[i])}\",\"allow_private_host\":true,\"credential_ref\":\"key-$i\",\"mapping\":\"test/m1 -> up-$id\"$extra}")
+    text_at(added, "connection.id") == id
+}
+
+/// `.` で区切った場所の値。
+priv fn text_at(json: str, path: str) -> str { vamp.mcp.json_field(json, path.split(".")) }
+
+/// 古い順に `接続 状態 フォールバック数 エラー`。
+priv fn history(s: Site) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let recent = tool(s, "get_recent_requests", "{\"limit\":100}")
+    let out: Vec<str> = []
+    for i in 0..100 {
+        let at = "requests.$i"
+        if text_at(recent, at).is_empty() { break }
+        let error = text_at(recent, "$at.error")
+        out.push("${text_at(recent, "$at.connection_id")} ${text_at(recent, "$at.status")} ${text_at(recent, "$at.fallback_count")} ${if error == "null" { "-" } else { error }}")
+    }
+    out.reverse()
+    std.text.join(out, "; ")
+}
+
+/// `test/m1` の担当から外れた接続と、その理由。外れていなければ空。
+priv fn why_not(s: Site, id: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let why = tool(s, "explain_route", "{\"model\":\"test/m1\"}")
+    for i in 0..16 {
+        if text_at(why, "excluded.$i.connection_id") == id { return text_at(why, "excluded.$i.reason") }
+    }
+    ""
+}
+
+// ---- 推論 ----
+
+/// 推論 API に JSON を送る。
+priv fn ask(s: Site, path: str, body: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } { vamp.proxy.call(s.mcp.port, vamp.proxy.post(path, body)) }
+
+priv const CHAT: str = "/v1/chat/completions"
+priv const CHAT_ASK: str = "{\"model\":\"test/m1\",\"max_tokens\":50,\"messages\":[{\"role\":\"user\",\"content\":\"private-prompt\"}]}"
+priv const CHAT_ASK_STREAM: str = "{\"model\":\"test/m1\",\"max_tokens\":50,\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"private-prompt\"}]}"
+priv const CHAT_ANSWER: str = "{\"id\":\"c1\",\"object\":\"chat.completion\",\"model\":\"up\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"private-answer\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}"
+
+priv fn chat(s: Site) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } { ask(s, CHAT, CHAT_ASK) }
+
+/// `状態 接続 上流のモデル フォールバック数`。
+priv fn route_of(answer: str) -> str {
+    "${vamp.proxy.status_of(answer)} ${vamp.proxy.header_of(answer, "x-vamp-connection")} ${vamp.proxy.header_of(answer, "x-vamp-model")} ${vamp.proxy.header_of(answer, "x-vamp-fallback-count")}"
+}
+
+/// SSE の `data` を順につないだ JSON の配列。`[DONE]` は除く。
+priv fn events_of(answer: str) -> str {
+    let out: Vec<str> = []
+    for line in vamp.proxy.body_of(answer).split("\n") {
+        if line.starts_with("data: ") && line.trim_view() != "data: [DONE]" { out.push(line[6..].clone()) }
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
+/// 名前付きの SSE イベント。
+priv fn named(events: [(str, str)]) -> str {
+    let out = ""
+    for (name, data) in events { out.push("event: $name\ndata: $data\n\n") }
+    out
+}

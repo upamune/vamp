@@ -11,7 +11,7 @@ priv const PONG: str = "{\"id\":\"c1\",\"object\":\"chat.completion\",\"model\":
 priv const BY: vamp.store.Stamp = vamp.store.Stamp { actor: .Cli, now_ms: 1_000 }
 
 /// テストから見たゲートウェイ。
-priv struct Site { priv port: u16, priv upstream: u16, priv dir: str }
+pub struct Site { pub port: u16, pub upstream: u16, pub dir: str }
 
 /// 認証情報のいらない接続 `a` と `b`、認証情報 `key-1` を用意する。どちらの接続もモック上流につながる。
 priv fn seed_site(vault: vamp.store.Vault, upstream: u16) needs { sql.Db, std.sys.Random } fails { sql.Error, vamp.store.RepoError, vamp.store.VaultError } {
@@ -66,34 +66,34 @@ priv fn with_site(replies: Vec<str>, body: (Site) -> () fails E)
 }
 
 /// `/mcp` に送る。`headers` は CRLF で終わるヘッダ行。`host` と認証も自分で書く。
-priv fn raw_post(s: Site, headers: str, body: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn raw_post(s: Site, headers: str, body: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     vamp.proxy.call(s.port, "POST /mcp HTTP/1.1\r\n${headers}content-length: ${body.len()}\r\n\r\n$body")
 }
 
-priv const BASE_HEADERS: str = "host: 127.0.0.1\r\nauthorization: Bearer admin-token-0123456789\r\ncontent-type: application/json\r\naccept: application/json, text/event-stream\r\n"
+pub const BASE_HEADERS: str = "host: 127.0.0.1\r\nauthorization: Bearer admin-token-0123456789\r\ncontent-type: application/json\r\naccept: application/json, text/event-stream\r\n"
 priv const MODERN: str = "mcp-protocol-version: 2026-07-28\r\n"
 priv const META: str = "\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}"
 
 /// `2026-07-28` の本文。`params` は空か、`,` で終わる項目。
-priv fn modern_body(method: str, params: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"$method\",\"params\":{$params\"_meta\":{$META}}}" }
+pub fn modern_body(method: str, params: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"$method\",\"params\":{$params\"_meta\":{$META}}}" }
 
 /// 正しいヘッダを付けて送る。`name` は `Mcp-Name`。
-priv fn modern(s: Site, method: str, params: str, name: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn modern(s: Site, method: str, params: str, name: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let extra = if name.is_empty() { "" } else { "mcp-name: $name\r\n" }
     raw_post(s, "$BASE_HEADERS${MODERN}mcp-method: $method\r\n$extra", modern_body(method, params))
 }
 
 /// ツールを呼び、`structuredContent` の JSON を返す。断られたら `refused: 理由`。
-priv fn use_tool(s: Site, name: str, args: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn use_tool(s: Site, name: str, args: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let answer = modern(s, "tools/call", "\"name\":\"$name\",\"arguments\":$args,", name)
     if field(answer, ["result", "isError"]) == "true" { return "refused: ${field(answer, ["result", "content", "0", "text"])}" }
     field(answer, ["result", "structuredContent"])
 }
 
 /// 応答の本文の項目。文字列はそのまま、それ以外は JSON で返す。なければ空。
-priv fn field(answer: str, path: [str]) -> str { json_field(vamp.proxy.body_of(answer), path) }
+pub fn field(answer: str, path: [str]) -> str { json_field(vamp.proxy.body_of(answer), path) }
 
-priv fn json_field(text: str, path: [str]) -> str {
+pub fn json_field(text: str, path: [str]) -> str {
     let found: Option<str> = try dig(std.json.Cursor.new(text), path)
     found ?? ""
 }

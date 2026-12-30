@@ -1,0 +1,170 @@
+/// MCP の 2 世代の手順と、管理面で行った変更が推論に反映されること、秘密値と本文がどこにも残らないこと。
+namespace vamp.e2e
+
+/// `2026-07-28` のメソッドを呼び、`result` を返す。
+priv fn result_of(answer: str) -> str { vamp.mcp.field(answer, ["result"]) }
+
+priv const URIS: [str; 4] = ["vamp://connections", "vamp://routing/graph", "vamp://usage/summary", "vamp://limits/status"]
+
+priv fn read_resource(s: Site, uri: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    text_at(result_of(vamp.mcp.modern(s.mcp, "resources/read", "\"uri\":\"$uri\",", uri)), "contents.0.text")
+}
+
+test "a 2026-07-28 client configures, inspects and uses the gateway" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let ok = vamp.proxy.reply(200, CHAT_ANSWER)
+        with_gateway(Plan { upstreams: [[ok.clone()], [vamp.proxy.reply(500, "{}"), ok.clone(), ok.clone()]] }) { s, mocks, _ =>
+            let discovered = result_of(vamp.mcp.modern(s.mcp, "server/discover", "", ""))
+            assert text_at(discovered, "supportedVersions").contains("2026-07-28") && !text_at(discovered, "capabilities.tools").is_empty() && !text_at(discovered, "capabilities.resources").is_empty()
+            // 接続のないうちは、どこにも送れない。
+            assert vamp.proxy.status_of(chat(s)) == "404"
+
+            assert connect(s, "a", 0, "openai-chat", "subscription", "") && connect(s, "b", 1, "openai-chat", "subscription", "")
+            assert text_at(tool(s, "explain_route", "{\"model\":\"test/m1\"}"), "primary") == "a"
+            assert text_at(tool(s, "set_priority", "{\"id\":\"b\",\"priority\":0}"), "order") == "[\"b\",\"a\"]"
+            let policy = tool(s, "set_routing_policy", "{\"mode\":\"order\",\"allowed_fails\":2,\"cooldown_sec\":300,\"sticky_enabled\":false}")
+            assert text_at(policy, "mode") == "order" && text_at(policy, "allowed_fails") == "2"
+
+            let why = tool(s, "explain_route", "{\"model\":\"test/m1\"}")
+            assert text_at(why, "primary") == "b" && text_at(why, "routes.0.connection_id") == "b" && text_at(why, "routes.0.upstream_model") == "up-b" && text_at(why, "routes.1.connection_id") == "a"
+            let graph = tool(s, "get_routing_graph", "{\"model\":\"test/m1\"}")
+            assert text_at(graph, "mode") == "order" && text_at(graph, "models.0.routes.0.connection_id") == "b" && text_at(graph, "models.0.routes.1.connection_id") == "a"
+
+            // `b` が失敗して `a` が応答するまでの進捗が届く。
+            let body = vamp.mcp.modern_body("tools/call", "\"name\":\"check_access\",\"arguments\":{\"model\":\"test/m1\"},").replace("\"_meta\":{", "\"_meta\":{\"progressToken\":\"p1\",")
+            let checked = vamp.mcp.raw_post(s.mcp, "${vamp.mcp.BASE_HEADERS}mcp-protocol-version: 2026-07-28\r\nmcp-method: tools/call\r\nmcp-name: check_access\r\n", body)
+            assert vamp.proxy.header_of(checked, "content-type").starts_with("text/event-stream")
+            let events = events_of(checked)
+            let last: u64 = 0
+            while !text_at(events, "${last + 1}").is_empty() { last += 1 }
+            assert last >= 2
+            for i in 0..last { assert text_at(events, "$i.method") == "notifications/progress" && text_at(events, "$i.params.progressToken") == "p1" }
+            let outcome = text_at(events, "$last.result.structuredContent")
+            assert text_at(outcome, "ok") == "true" && text_at(outcome, "connection_id") == "a"
+            assert text_at(outcome, "attempts.0.connection_id") == "b" && text_at(outcome, "attempts.0.status") == "500"
+
+            // 確認も推論も同じ経路を通る。
+            assert route_of(chat(s)) == "200 b test/m1 0" && route_of(chat(s)) == "200 b test/m1 0"
+            assert hits(mocks) == [1, 3]
+
+            let usage = tool(s, "get_usage", "{\"period\":\"today\",\"group_by\":\"connection\"}")
+            assert text_at(usage, "total.requests") == "4" && text_at(usage, "total.errors") == "1" && text_at(usage, "total.fallbacks") == "1" && text_at(usage, "total.input_tokens") == "30" && text_at(usage, "total.output_tokens") == "15"
+            let limits = tool(s, "get_limits_status", "{}")
+            assert text_at(limits, "connections.0.connection_id") == "b" && text_at(limits, "connections.0.cooldowns") == "[]" && text_at(limits, "connections.1.connection_id") == "a"
+            assert history(s).ends_with("; a 200 1 -; b 200 0 -; b 200 0 -")
+
+            let shown = [read_resource(s, u) for u in URIS]
+            assert text_at(shown[0], "connections.0.id") == "b" && text_at(shown[0], "connections.0.month.requests") == "2"
+            assert text_at(shown[1], "models.0.model") == "test/m1" && text_at(shown[1], "models.0.routes.0.connection_id") == "b"
+            assert !text_at(shown[2], "month_by_connection.0").is_empty()
+            assert text_at(shown[3], "connections.0.connection_id") == "b"
+        }?
+    }
+}
+
+test "a 2025-11-25 client works within a session that ends for good" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        with_gateway(Plan { upstreams: [[vamp.proxy.reply(200, CHAT_ANSWER)]] }) { s, _, _ =>
+            let post = vamp.mcp.BASE_HEADERS
+            let hello = vamp.mcp.raw_post(s.mcp, post, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"0\"}}}")
+            let id = vamp.proxy.header_of(hello, "mcp-session-id")
+            assert vamp.proxy.status_of(hello) == "200" && text_at(result_of(hello), "protocolVersion") == "2025-11-25" && !id.is_empty()
+            let session = "${post}mcp-session-id: $id\r\nmcp-protocol-version: 2025-11-25\r\n"
+            let ready = vamp.mcp.raw_post(s.mcp, session, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+            assert vamp.proxy.status_of(ready) == "202" && vamp.proxy.body_of(ready).is_empty()
+
+            let add = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"add_connection\",\"arguments\":{\"id\":\"a\",\"provider\":\"test\",\"protocol\":\"openai-chat\",\"billing\":\"free\",\"base_url\":\"${origin_of(s.ports[0])}\",\"allow_private_host\":true,\"credential_ref\":\"key-0\",\"mapping\":\"test/m1 -> up-a\"}}}"
+            let added = vamp.mcp.raw_post(s.mcp, session, add)
+            assert vamp.proxy.status_of(added) == "200" && text_at(result_of(added), "structuredContent.connection.id") == "a"
+            assert route_of(chat(s)) == "200 a test/m1 0"
+
+            let bearer = "host: 127.0.0.1\r\nauthorization: Bearer $ADMIN\r\n"
+            let listen = vamp.proxy.call(s.mcp.port, "GET /mcp HTTP/1.1\r\n${bearer}accept: text/event-stream\r\nmcp-session-id: $id\r\n\r\n")
+            assert vamp.proxy.status_of(listen) == "405"
+            assert vamp.proxy.status_of(vamp.proxy.call(s.mcp.port, "DELETE /mcp HTTP/1.1\r\n${bearer}mcp-session-id: $id\r\n\r\n")) == "200"
+            let after = vamp.mcp.raw_post(s.mcp, session, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"remove_connection\",\"arguments\":{\"id\":\"a\"}}}")
+            assert vamp.proxy.status_of(after) == "404"
+            // 断られた呼び出しは何も変えていない。
+            assert text_at(tool(s, "list_connections", "{}"), "connections.0.id") == "a"
+        }?
+    }
+}
+
+test "each token opens one side and web pages open neither" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        with_gateway(Plan { upstreams: [[vamp.proxy.reply(200, CHAT_ANSWER)]] }) { s, mocks, _ =>
+            assert connect(s, "a", 0, "openai-chat", "free", "")
+            let good = "${vamp.mcp.BASE_HEADERS}mcp-protocol-version: 2026-07-28\r\nmcp-method: tools/call\r\nmcp-name: remove_connection\r\n"
+            let remove = vamp.mcp.modern_body("tools/call", "\"name\":\"remove_connection\",\"arguments\":{\"id\":\"a\"},")
+            for (headers, status) in [
+                (good.replace(ADMIN, CLIENT), "401"), (good.replace("authorization: Bearer $ADMIN\r\n", ""), "401")
+                ("${good}origin: https://evil.test\r\n", "403"), (good.replace("host: 127.0.0.1", "host: evil.test"), "403")
+            ] { assert vamp.proxy.status_of(vamp.mcp.raw_post(s.mcp, headers, remove)) == status }
+            for path in ["/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1beta/models/test/m1:generateContent"] {
+                let asked = vamp.proxy.post(path, CHAT_ASK)
+                assert vamp.proxy.status_of(vamp.proxy.call(s.mcp.port, asked.replace(CLIENT, ADMIN))) == "401"
+                for header in ["x-api-key", "x-goog-api-key"] {
+                    assert vamp.proxy.status_of(vamp.proxy.call(s.mcp.port, asked.replace("authorization: Bearer $CLIENT", "$header: $ADMIN"))) == "401"
+                }
+            }
+            assert hits(mocks) == [0]
+            // 接続は消えていない。
+            assert route_of(chat(s)) == "200 a test/m1 0"
+        }?
+    }
+}
+
+/// DB のファイルに書かれたバイト列。まだ本体に移っていない WAL も含む。
+priv fn stored_bytes(s: Site) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    for suffix in ["", "-wal"] {
+        let path = "${s.db_path}$suffix"
+        if std.sys.Fs.exists(path)? { out.push(std.text.from_utf8_lossy(std.sys.Fs.read(path)?)) }
+    }
+    out
+}
+
+test "no secret or conversation text reaches the database, the audit log or the tools" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // 上流が鍵や本文をエラーに含めて返すことがある。
+        let echo = "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"bad key ${key_of(1)} for private-prompt\"}}"
+        with_gateway(Plan {
+            upstreams: [
+                [vamp.proxy.bearer_only(NEW_ACCESS, vamp.proxy.reply(200, CLAUDE_ANSWER)) for _ in 0..2]
+                [vamp.proxy.reply(401, echo), vamp.proxy.stream_reply("$CLAUDE_START$CLAUDE_END")]
+            ]
+            claude_oauth: true, renewals: [vamp.proxy.reply(200, RENEWED)]
+        }) { s, _, _ =>
+            assert connect(s, "a", 0, "anthropic-messages", "subscription", ",\"auth\":\"oauth\"") && connect(s, "b", 1, "anthropic-messages", "subscription", "")
+            assert route_of(ask(s, "/v1/messages", MESSAGES_ASK)) == "200 a test/m1 0"
+            let _ = tool(s, "set_connection_state", "{\"id\":\"a\",\"action\":\"deactivate\"}")
+            let refused = ask(s, "/v1/messages", MESSAGES_ASK)
+            assert vamp.proxy.status_of(refused) != "200" && !refused.contains("sk-dummy")
+            // 引数に鍵を入れても断るだけで、値を残さない。
+            let misplaced = tool(s, "add_connection", "{\"id\":\"c\",\"provider\":\"test\",\"protocol\":\"openai-chat\",\"billing\":\"free\",\"base_url\":\"https://api.example.test\",\"mapping\":\"test/*\",\"api_key\":\"${key_of(9)}\"}")
+            assert misplaced.starts_with("refused")
+
+            let places: Vec<str> = [misplaced, history(s)]
+            for (name, args) in [("get_recent_requests", "{\"limit\":100}"), ("list_connections", "{}"), ("get_limits_status", "{}"), ("get_usage", "{\"period\":\"all\"}"), ("get_routing_graph", "{}"), ("explain_route", "{\"model\":\"test/m1\"}")] {
+                places.push(tool(s, name, args))
+            }
+            for u in URIS { places.push(read_resource(s, u)) }
+            provide { sql.sqlite.Open(s.db_path, vamp.store.open_options()) } {
+                let audit = vamp.store.list_audit(500)?
+                assert audit.len() >= 3
+                for r in audit { places.push("$r") }
+                let events = vamp.store.recent_requests(500)?
+                assert events.len() == 2
+                for e in events { places.push("$e") }
+            }
+            let files = stored_bytes(s)?
+            // 探し方が正しければ、暗号化していない値は見つかる。
+            assert std.text.join(files, "").contains("test/m1") && std.text.join(files, "").contains("connection.add")
+            places.append_move(move files)
+            for text in places {
+                assert !text.is_empty()
+                for hidden in [PROMPT, ANSWER, CLIENT, ADMIN, VAULT_KEY, OLD_ACCESS, OLD_REFRESH, NEW_ACCESS, NEW_REFRESH, "sk-dummy"] { assert if text.contains(hidden) { hidden } else { "" } == "" }
+            }
+        }?
+    }
+}
