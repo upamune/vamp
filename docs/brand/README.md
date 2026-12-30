@@ -12,7 +12,7 @@
 | --- | --- | --- |
 | ロゴ | A03 · Express | [暗い背景用](identity/vamp-dark.svg) ／ [明るい背景用](identity/vamp-light.svg) ／ [単独の v](identity/mark.svg) |
 | 配達コウモリ | A01 · Fold | [Blender 原本](mascot/vamp.blend) ／ [ポーズの使い方と透過 PNG](mascot/README.md) ／ [正面レンダー](mascot/portrait.png) |
-| ピクセル版 | A06 · Pixel | [40 × 36 グリッドの SVG](identity/pixel.svg) |
+| ピクセル版 | A06 · Pixel | [基本形の SVG](identity/pixel.svg) ／ [9種類の静止画と透過 GIF](pixel/README.md) ／ [全ポーズを再生](pixel/gallery.gif) |
 
 ## ロゴと色
 
