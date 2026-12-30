@@ -1,0 +1,70 @@
+namespace vamp.mcp
+
+priv const LOCAL_UI: str = "host: 127.0.0.1:8787\r\norigin: http://127.0.0.1:8787\r\n"
+priv const JSON_UI: str = "content-type: application/json\r\nx-vamp-ui: 1\r\n"
+
+priv fn ui_call(s: Site, method: str, path: str, headers: str, body: str = "") -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let reply = vamp.proxy.call(s.port, "$method $path HTTP/1.1\r\n${headers}content-length: ${body.len()}\r\n\r\n$body")
+    for private in [ADMIN, CLIENT, DUMMY_SECRET, VAULT_KEY, "private-answer", "private-prompt", "dummy-oauth-access", "dummy-oauth-refresh"] {
+        assert !reply.contains(private)
+    }
+    reply
+}
+
+priv fn ui_action(s: Site, action: str, args: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let reply = ui_call(s, "POST", "/api/ui/$action", "$LOCAL_UI$JSON_UI", args)
+    assert status(reply) == "200"
+    vamp.proxy.body_of(reply)
+}
+
+test "local management serves an SSR island without bearer auth and reloads inference" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        with_site([vamp.proxy.reply(200, PONG) for _ in 0..4]) { s =>
+            assert who_answers(s) == "a"
+            let added = ui_action(s, "add_connection", "{\"id\":\"third\",\"provider\":\"openai\",\"protocol\":\"openai-chat\",\"billing\":\"paid\",\"base_url\":\"https://api.example.test\",\"mapping\":\"openai/test\",\"credential_ref\":\"key-1\"}")
+            assert json_field(added, ["connection", "credential", "ref_id"]) == "key-1"
+            assert json_field(ui_action(s, "set_priority", "{\"id\":\"b\",\"priority\":0}"), ["order", "0"]) == "b"
+            assert who_answers(s) == "b"
+            let paused = ui_action(s, "set_connection_state", "{\"id\":\"b\",\"action\":\"pause\",\"pause_seconds\":600}")
+            assert json_field(paused, ["connection", "state"]) == "paused"
+            assert who_answers(s) == "a"
+            assert json_field(ui_action(s, "set_routing_policy", "{\"mode\":\"smart\",\"sticky_enabled\":false}"), ["mode"]) == "smart"
+            let why = ui_action(s, "explain_route", "{\"model\":\"test/m1\"}")
+            assert json_field(why, ["routes", "0", "upstream_model"]) == "up-a"
+            assert !json_field(why, ["excluded", "0", "reason"]).is_empty()
+            assert json_field(ui_action(s, "get_usage", "{\"period\":\"today\"}"), ["total", "requests"]) == "3"
+            let page = ui_call(s, "GET", "/", LOCAL_UI)
+            assert status(page) == "200" && vamp.proxy.header_of(page, "content-type").starts_with("text/html")
+            assert page.contains("data-bw-island=\"vamp_ui\"") && page.contains("/assets/vamp_ui.wasm")
+            assert page.contains("blood-boot.min.js") && page.contains("Overview") && page.contains("smart")
+            let data = ui_call(s, "GET", "/api/ui/overview", "host: [::1]\r\n")
+            assert status(data) == "200" && field(data, ["policy", "mode"]) == "smart"
+            assert field(data, ["connections", "0", "state"]) == "paused"
+            assert field(data, ["requests", "0", "model"]) == "test/m1"
+        }?
+    }
+}
+
+test "UI rejects non-local and ambiguous sources, simple writes and secret fields" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        with_site([]) { s =>
+            for path in ["/", "/api/ui/overview", "/assets/vamp.css"] {
+                for headers in ["host: evil.test\r\n", "host: localhost\r\norigin: http://evil.test\r\n", "host: localhost\r\norigin: null\r\n", "${LOCAL_UI}origin: http://localhost\r\n"] {
+                    assert status(ui_call(s, "GET", path, headers)) == "403"
+                }
+            }
+            let path = "/api/ui/set_routing_policy"
+            let body = "{\"mode\":\"least-used\"}"
+            for method in ["POST", "PUT", "DELETE"] {
+                for headers in ["content-type: application/json\r\n", "${JSON_UI}sec-fetch-site: cross-site\r\n", "${JSON_UI}sec-fetch-site: same-site\r\n", "${JSON_UI}x-vamp-ui: 1\r\n"] {
+                    assert status(ui_call(s, method, path, "$LOCAL_UI$headers", body)) == "403"
+                }
+            }
+            assert status(ui_call(s, "POST", path, "${LOCAL_UI}x-vamp-ui: 1\r\ncontent-type: text/plain\r\n", body)) == "415"
+            for args in ["{\"api_key\":\"$DUMMY_SECRET\"}", "{\"access_token\":\"dummy-oauth-access\",\"refresh_token\":\"dummy-oauth-refresh\"}", "{\"$ADMIN\":\"$VAULT_KEY\"}", "{\"messages\":[{\"content\":\"private-prompt\"}]}"] {
+                assert status(ui_call(s, "POST", path, "$LOCAL_UI$JSON_UI", args)) == "400"
+            }
+            assert field(ui_call(s, "GET", "/api/ui/overview", LOCAL_UI), ["policy", "mode"]) == "order"
+        }?
+    }
+}

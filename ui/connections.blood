@@ -1,0 +1,152 @@
+namespace dashboard
+
+priv fn input(mut v: web.View<Msg>, name: str, label: str, value: str = "", kind: str = "text", required: bool = true) {
+    v.label { mut v =>
+        v.text(label)
+        v.el(if kind == "textarea" { "textarea" } else { "input" }, .{ key: name }) { mut v =>
+            v.attr("name", name)
+            v.attr("autocomplete", "off")
+            if kind != "textarea" { v.attr("type", kind) }
+            if required { v.attr("required", "") }
+            if kind == "number" { v.attr("min", "0"); v.attr("step", "any") }
+            v.value(value)
+        }
+    }
+}
+
+priv fn hidden(mut v: web.View<Msg>, name: str, value: str) {
+    v.el("input", .{ key: name }) { mut v => v.attr("type", "hidden"); v.attr("name", name); v.attr("value", value) }
+}
+
+priv fn choose(mut v: web.View<Msg>, name: str, label: str, options: [str], current: str = "") {
+    v.label { mut v =>
+        v.text(label)
+        v.el("select", .{ key: name }) { mut v =>
+            v.attr("name", name)
+            v.attr("required", "")
+            for opt in options {
+                v.el("option") { mut v =>
+                    v.attr("value", opt)
+                    if current == opt { v.attr("selected", "") }
+                    v.text(if opt == "true" { "Enabled" } else if opt == "false" { "Disabled" } else { opt.clone() })
+                }
+            }
+        }
+    }
+}
+
+priv fn form(mut v: web.View<Msg>, name: str, button: str, body: (mut web.View<Msg>) -> ()) {
+    v.form(name, "/api/ui/$name", { move fields => .Submit(name.clone(), move fields) }) { mut v =>
+        body(mut v)
+        v.submit(button, .{ class: "primary" })
+    }
+}
+
+priv fn connections(mut v: web.View<Msg>, s: State, data: std.json.Value) {
+    let all = rows(data, "connections")
+    if !s.editor.is_empty() {
+        v.button("back", "← All connections", .Edit("", ""))
+        if s.editor == "add" { editor(mut v, s, data, .Null) }
+        for c in all { if text_of(c, "id") == s.id { editor(mut v, s, data, c) } }
+        return
+    }
+    if all.is_empty() { line(mut v, "p", "No connections. Add a registered credential or import a subscription.", "quiet") }
+    for c in all {
+        let id = text_of(c, "id")
+        let state = text_of(c, "state")
+        let month = get(c, "month")
+        let pos = count(c, "priority")
+        v.section(.{ key: id, class: "account" }) { mut v =>
+            v.div(.{ class: "row" }) { mut v =>
+                line(mut v, "code", "#$pos")
+                line(mut v, "h3", id)
+                badge(mut v, state)
+                badge(mut v, text_of(c, "billing"))
+                if text_of(c, "auth_error") == "true" { badge(mut v, "auth-error") }
+                line(mut v, "small", "${text_of(c, "provider")} · ${text_of(c, "protocol")} · ${text_of(get(c, "credential"), "preview")}")
+            }
+            line(mut v, "p", "This month   ${count(month, "requests")} requests · ${count(month, "input_tokens")} in / ${count(month, "output_tokens")} out · ${money(amount(month, "cost_usd"))}", "mono")
+            if count(c, "pause_until_ms") > 0 { line(mut v, "p", "Resumes ${stamp(count(c, "pause_until_ms"))} UTC") }
+            for cd in rows(c, "cooldowns") {
+                line(mut v, "p", "${text_of(cd, "model")} · ${text_of(cd, "status")} ${if count(cd, "until_ms") > 0 { stamp(count(cd, "until_ms")) } else { "" }}", "danger")
+            }
+            v.div(.{ class: "row actions" }) { mut v =>
+                for (key, label, to, off) in [("up", "↑", pos.saturating_sub(1), pos == 0), ("down", "↓", pos + 1, pos + 1 >= all.len())] {
+                    let move_label = "Move $id $key"
+                    v.button(key, label, .Run("set_priority", "{\"id\":\"$id\",\"priority\":$to}"), .{ disabled: off, label: move_label })
+                }
+                if state == "active" { v.button("pause", "Pause", .Edit("pause", id.clone())) }
+                for (action, label) in [("activate", "Activate"), ("resume", "Resume"), ("deactivate", "Deactivate")] {
+                    if action == "activate" && state != "disabled" || action == "resume" && state != "paused" || action == "deactivate" && state == "disabled" { continue }
+                    v.button(action, label, .Run("set_connection_state", "{\"id\":\"$id\",\"action\":\"$action\"}"))
+                }
+                for (key, label) in [("edit", "Edit"), ("limits", "Set limits"), ("check", "Check access"), ("remove", "Remove")] {
+                    v.button(key, label, .Edit(key.clone(), id.clone()), .{ class: if key == "remove" { "danger" } else { "" } })
+                }
+            }
+        }
+    }
+}
+
+priv fn editor(mut v: web.View<Msg>, s: State, data: std.json.Value, c: std.json.Value) {
+    let add = s.editor == "add"
+    line(mut v, "h2", if add { "Add connection" } else { s.id.clone() })
+    match s.editor {
+        "pause" => form(mut v, "set_connection_state", "Pause") { mut v =>
+            hidden(mut v, "id", s.id)
+            hidden(mut v, "action", "pause")
+            input(mut v, "minutes", "Minutes · blank for indefinite", "", "number", false)
+        }
+        "remove" => form(mut v, "remove_connection", "Confirm removal") { mut v =>
+            hidden(mut v, "id", s.id)
+            line(mut v, "p", "Remove ${s.id} from routing? The credential stays registered.")
+        }
+        "check" => {
+            form(mut v, "check_access", "Send probe") { mut v =>
+                hidden(mut v, "connection_id", s.id)
+                input(mut v, "model", "Model · optional", "", "text", false)
+                line(mut v, "p", "A real request may incur charges.")
+            }
+            let result = json(s.result)
+            for t in rows(result, "attempts") {
+                line(mut v, "p", "${text_of(t, "connection_id")} → ${text_of(t, "upstream_model")} · ${text_of(t, "status")} ${text_of(t, "error")} · ${count(t, "latency_ms")} ms", "mono")
+            }
+            excluded(mut v, result)
+        }
+        "limits" => {
+            let l = get(c, "limits")
+            line(mut v, "p", "Leave a budget or rate blank to remove its limit.")
+            form(mut v, "set_account_limits", "Save limits") { mut v =>
+                hidden(mut v, "connection_id", s.id)
+                for (key, label) in [("daily_budget_usd", "Daily · USD"), ("monthly_budget_usd", "Monthly · USD"), ("rpm", "RPM"), ("itpm", "Input tokens / min"), ("otpm", "Output tokens / min")] {
+                    input(mut v, key, label, text_of(l, key), "number", false)
+                }
+                fallback(mut v, c)
+            }
+        }
+        _ => {
+            let refs = [text_of(k, "ref_id") for k in rows(data, "credentials")]
+            if add && refs.is_empty() { line(mut v, "p", "Register a credential with vamp login or import a subscription first."); return }
+            form(mut v, if add { "add_connection" } else { "update_connection" }, "Save connection") { mut v =>
+                if add {
+                    input(mut v, "id", "Connection ID")
+                    choose(mut v, "credential_ref", "Registered credential", refs)
+                    input(mut v, "provider", "Provider")
+                    input(mut v, "base_url", "Base URL", "", "url")
+                    choose(mut v, "protocol", "Wire protocol", ["openai-chat", "openai-responses", "anthropic-messages", "google-genai"])
+                    choose(mut v, "auth", "Authentication", ["api_key", "oauth"])
+                } else { hidden(mut v, "id", s.id) }
+                choose(mut v, "billing", "Billing", ["subscription", "credits", "free", "paid"], text_of(c, "billing"))
+                input(mut v, "priority", "Priority · 0 first", text_of(c, "priority"), "number", !add)
+                input(mut v, "mapping", "Model mapping · one rule per line", text_of(c, "mapping"), "textarea")
+                fallback(mut v, c)
+            }
+            line(mut v, "p", "Use provider/* to match, -provider/model to exclude, or provider/model -> upstream to remap. Last match wins.", "quiet")
+        }
+    }
+}
+
+priv fn fallback(mut v: web.View<Msg>, c: std.json.Value) {
+    choose(mut v, "allow_paid_fallback", "Paid fallback", ["false", "true"], text_of(c, "allow_paid_fallback"))
+    input(mut v, "max_cost_multiplier", "Maximum cost multiplier", if c.is_null() { "1" } else { text_of(c, "max_cost_multiplier") }, "number")
+}

@@ -1,0 +1,37 @@
+namespace dashboard
+
+test "the hydrated app refreshes and sends typed edits with the UI header" {
+    let t = web.TestApp.new(app(), "{\"connections\":[]}")?
+    assert t.render_html().contains("Connect your first account")
+    t.tick("refresh")
+    assert t.fetches()[0].1.url == "/api/ui/overview"
+    let reply0 = t.fetches()[0].0
+    t.reply_text(reply0, 200, "{\"connections\":[{\"id\":\"alpha\",\"state\":\"active\"}]}")
+    t.send(.Tab("Connections"))
+    let data = t.state().data.clone()
+    let reply1 = t.fetches()[1].0
+    t.reply_text(reply1, 200, data)
+    assert t.render_html().contains("alpha")
+    t.send(.Edit("pause", "alpha"))
+    assert t.render_html().contains("Minutes")
+    t.send(.Submit("set_connection_state", web.Form.from_urlencoded("id=alpha&action=pause&minutes=5")))
+    let (id, req) = t.fetches()[2].clone()
+    assert req.url == "/api/ui/set_connection_state" && req.headers.contains(("X-Vamp-UI", "1"))
+    assert req.body is .Json(raw) && raw.contains("\"pause_seconds\":300")
+    t.reply_text(id, 400, "{\"error\":\"Invalid duration\"}")
+    assert t.render_html().contains("Invalid duration") && t.state().editor == "pause"
+}
+
+test "routing explanation shows the remap and exclusion without injecting HTML" {
+    let t = web.TestApp.new(app(), "{}")?
+    t.send(.Tab("Routing"))
+    let reply0 = t.fetches()[0].0
+    t.reply_text(reply0, 200, "{\"models\":[]}")
+    let reply1 = t.fetches()[1].0
+    t.reply_text(reply1, 200, "{}")
+    t.send(.Submit("explain_route", web.Form.from_urlencoded("model=test%2Fm1")))
+    let reply2 = t.fetches()[2].0
+    t.reply_text(reply2, 200, "{\"model\":\"test/m1\",\"routes\":[{\"upstream_model\":\"<script>\"}],\"excluded\":[{\"connection_id\":\"beta\",\"reason\":\"paused\"}]}")
+    let html = t.render_html()
+    assert html.contains("&lt;script&gt;") && html.contains("Skipped beta") && html.contains("paused")
+}

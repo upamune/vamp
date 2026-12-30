@@ -5,7 +5,7 @@ namespace vamp.store
 
 /// 変更を行った経路。
 @derive(Copy, Eq, Show)
-pub enum Actor { Cli, Mcp, System }
+pub enum Actor { Cli, Mcp, Ui, System }
 
 @derive(Copy, Eq, Show)
 pub enum AuditAction {
@@ -149,6 +149,7 @@ pub fn actor_name(a: Actor) -> str {
     match a {
         .Cli => "cli"
         .Mcp => "mcp"
+        .Ui => "ui"
         .System => "system"
     }
 }

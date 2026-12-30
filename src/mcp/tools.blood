@@ -32,10 +32,10 @@ pub fn ToolState.close(move t: ToolState) {
 }
 
 /// `args` は JSON のオブジェクト。`name` が一覧になければ断る。
-pub fn run_tool(state: ToolState, hub: vamp.store.Hub, auth: vamp.auth.AuthManager, name: str, args: str) -> mcp.Tool.Result
+pub fn run_tool(state: ToolState, hub: vamp.store.Hub, auth: vamp.auth.AuthManager, name: str, args: str, via_ui: bool = false) -> mcp.Tool.Result
     needs { sql.Db, vamp.proxy.AuthProvider, http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { Refusal } {
     let now = vamp.store.now_ms()
-    let by = vamp.store.Stamp { actor: state.options.actor, now_ms: now }
+    let by = vamp.store.Stamp { actor: if via_ui { .Ui } else { state.options.actor }, now_ms: now }
     try {
         match name {
             "list_connections" => {
@@ -259,9 +259,13 @@ priv fn policy_tool(state: ToolState, hub: vamp.store.Hub, a: SetPolicyArgs, by:
         vamp.store.save_routing_settings(s, by)?
         s
     }
+    policy_view(s, hub.reload(by.now_ms)?)
+}
+
+priv fn policy_view(s: vamp.store.RoutingSettings, version: u64) -> PolicyOut {
     let fails_allowed: u8 = s.cooldown.allowed_fails
     PolicyOut {
-        config_version: hub.reload(by.now_ms)?, mode: vamp.store.mode_name(s.mode), allowed_fails: fails_allowed
+        config_version: version, mode: vamp.store.mode_name(s.mode), allowed_fails: fails_allowed
         cooldown_sec: s.cooldown.cooldown_ms / 1_000, sticky_enabled: s.sticky_enabled, sticky_ttl_sec: s.sticky.ttl_ms / 1_000
     }
 }

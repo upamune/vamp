@@ -47,6 +47,8 @@ pub struct ServeArgs {
     /// Requests handled at the same time (1-256)
     @cli.Command(default: "32")
     pub workers: u64
+    /// Disable MCP and start without an admin token
+    pub no_mcp: bool = false
     /// Database file [default: ~/.config/vamp/vamp.db]
     pub db: Option<str>
     /// Master key file [default: ~/.config/vamp/master.key]

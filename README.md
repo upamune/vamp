@@ -20,6 +20,7 @@
 
 <p align="center">
   <a href="#quick-start">Quick Start</a> ·
+  <a href="#web-ui">Web UI</a> ·
   <a href="#connecting-clients">Clients</a> ·
   <a href="#routing--failover">Routing</a> ·
   <a href="#mcp-server">MCP</a> ·
@@ -28,7 +29,7 @@
 
 ---
 
-**vamp** is a personal, single-binary LLM gateway for Linux x86\_64 written entirely in pure [Blood](https://github.com/anomalyco/blood) with zero FFI. Point Claude Code, Codex CLI, T3 Code, or any OpenAI / Anthropic / Google SDK at `http://127.0.0.1:8787`, and route across your API keys and ChatGPT / Claude / Gemini subscriptions with automatic protocol translation, smart failover, flat-rate cost guardrails, and a built-in Streamable HTTP MCP server.
+**vamp** is a personal LLM gateway for Linux x86\_64 written entirely in pure [Blood](https://github.com/anomalyco/blood) with zero native FFI. Point Claude Code, Codex CLI, T3 Code, or any OpenAI / Anthropic / Google SDK at `http://127.0.0.1:8787`, and route across your API keys and ChatGPT / Claude / Gemini subscriptions with automatic protocol translation, smart failover, flat-rate cost guardrails, and a built-in Streamable HTTP MCP server.
 
 > [!WARNING]
 > **Experimental project.** vamp was built to push Blood v0.0.26 on a real systems workload. Both upstream TLS 1.3 and at-rest AES-256-GCM encryption use unaudited pure-Blood implementations, and all verification so far has run against mock upstreams and dummy credentials. Keep it strictly on loopback, do not expose it behind a reverse proxy, and verify live provider behavior and subscription terms before relying on it.
@@ -40,17 +41,18 @@
 - **Proven routing & failover primitives** — Amp-style model mapping DSL, LiteLLM-style cooldowns (`429`/`402` instant cooldown, `5xx` sliding window, `401` single-flight OAuth refresh), Magpie selection modes (`order`, `smart`, `least-used`), and sticky sessions for prompt cache locality.
 - **Hard flat-rate protection** — Paid fallback policy is locked from the configured primary route *before* checking cooldowns, budgets, or stickiness (enforced at the type level and exhaustively model-checked). A cooled-down or exhausted subscription will never silently spill over to a pay-as-you-go API key unless you explicitly opt in.
 - **Built-in Streamable HTTP MCP server (`POST /mcp`)** — Dual-era support for MCP `2026-07-28` (stateless) and `2025-11-25` / `2025-06-18` (session handshake), exposing 17 tools and 4 resources so AI agents can manage routes, inspect cooldowns, run live health checks, and query usage.
-- **Zero-FFI, zero-content, tiny footprint** — Embedded pure-Blood SQLite (WAL + reader pool), Fail-Closed AES-256-GCM vault with origin-bound AAD, strict `NO_CONTENT` storage (prompts and responses are never logged or written to disk), **0.74 ms** median TTFT overhead, and **14–28 MiB** RSS.
+- **Zero native FFI, zero-content, tiny footprint** — Embedded pure-Blood SQLite (WAL + reader pool), Fail-Closed AES-256-GCM vault with origin-bound AAD, strict `NO_CONTENT` storage (prompts and responses are never logged or written to disk), **0.74 ms** median TTFT overhead, and **14–28 MiB** RSS.
 
 ## Quick Start
 
-**Requirements:** Linux x86\_64 and [Blood v0.0.26](https://github.com/anomalyco/blood/tree/v0.0.26).
+**Requirements:** Linux x86\_64, [Blood v0.0.26](https://github.com/anomalyco/blood/tree/v0.0.26) and `wasm-ld` (LLVM lld).
 
 ```sh
 git clone https://github.com/upamune/vamp.git
 cd vamp
 make build
 install -Dm755 build/vamp ~/.local/bin/vamp
+install -Dm644 -t ~/.local/bin/assets build/assets/*
 
 # 1. Create the 0600 master key and SQLite database under ~/.config/vamp
 vamp init
@@ -102,6 +104,21 @@ systemd-run --user --wait --pipe -p ProtectHome=read-only touch ~/x
 If that command fails, isolation is enforced.
 
 </details>
+
+## Web UI
+
+Open [http://127.0.0.1:8787/](http://127.0.0.1:8787/) directly. The dashboard and `/api/ui/*` work without logging in or sending an admin token. Overview refreshes every 15 seconds. Manage priority and budgets, test a route without sending a request, review usage and metadata, or import a local CLI login. **Check access** sends a real request and can incur charges.
+
+To run without configuring `VAMP_ADMIN_TOKEN`, disable MCP. After `vamp init`, with `VAMP_CLIENT_TOKEN` set for inference, run
+
+```sh
+make build
+./build/vamp serve --no-mcp
+```
+
+With MCP enabled, `vamp serve` still requires its separate admin token. Keep `assets/` next to the executable when installing. The build compiles the shared Blood views to native HTML and a WebAssembly island and copies the official [blood-web runtime](https://github.com/anomalyco/blood-web/tree/7455e0ebf55a8fe4691380ed100dc1eef2054687/js). No Node.js or external asset server is needed.
+
+Use a trusted, single-user machine. **Any local process can manage the gateway.** Keep the listener on loopback and avoid proxies, tunnels and port forwarding. The server validates Host and Origin and requires JSON, `X-Vamp-UI: 1` and a local fetch context for browser writes. Register keys with `vamp login` first. The browser selects a credential reference and sees only a masked preview.
 
 ## Accounts & CLI
 
@@ -277,7 +294,7 @@ bearer_token_env_var = "VAMP_ADMIN_TOKEN"
 ## Verification
 
 ```sh
-make check lint test    # type/ownership check, 0-warning lint, 363 tests
+make check lint test    # type/ownership check, 0-warning lint, native and UI tests
 make test-release       # full suite compiled with release optimizations
 make fuzz FUZZ=200      # 200 fuzz cases per seeded property target (31 targets)
 make bench              # microbenchmarks via `blood bench`

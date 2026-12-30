@@ -1,6 +1,7 @@
 # vamp の systemd ユーザーユニットの例。
 #
 #   install -Dm755 build/vamp ~/.local/bin/vamp
+#   install -Dm644 -t ~/.local/bin/assets build/assets/*
 #   install -Dm644 deploy/vamp.service ~/.config/systemd/user/vamp.service
 #   ~/.local/bin/vamp init
 #   (umask 077; printf 'VAMP_CLIENT_TOKEN=%s\nVAMP_ADMIN_TOKEN=%s\n' "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" > ~/.config/vamp/env)

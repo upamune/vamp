@@ -2,7 +2,9 @@
 BLOOD ?= $(or $(shell command -v blood 2>/dev/null),$(HOME)/.blood/bin/blood)
 FUZZ ?= 30s
 
-.PHONY: all check lint test test-release fuzz build bench clean
+.NOTPARALLEL:
+
+.PHONY: ui all check lint test test-release fuzz build bench clean
 
 all: check lint test test-release build
 
@@ -22,9 +24,13 @@ test-release:
 fuzz:
 	$(BLOOD) test --fuzz $(FUZZ)
 
-build:
-	mkdir -p build
-	$(BLOOD) build -o build/vamp
+ui:
+	mkdir -p build/assets
+	cp ui/runtime/blood-*.min.js ui/vamp.css docs/brand/identity/vamp-light.svg docs/brand/identity/vamp-dark.svg docs/brand/pixel/loops/idle.gif build/assets/
+	$(BLOOD) build vamp_ui.bw_call -o build/assets/vamp_ui.wasm --emit cdylib --target wasm32-unknown-unknown --opt z --lto full
+
+build: ui
+	$(BLOOD) build vamp.main -o build/vamp
 
 bench:
 	$(BLOOD) bench

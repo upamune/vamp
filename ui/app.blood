@@ -1,0 +1,153 @@
+/// SSR とブラウザーで同じ初期値を使う。API の結果はマスク済みの JSON のまま保持する。
+namespace dashboard
+
+@derive(web.Wire)
+pub struct State {
+    pub data: str
+    pub tab: str = "Overview"
+    pub editor: str = ""
+    pub id: str = ""
+    pub graph: str = ""
+    pub result: str = ""
+    pub period: str = "today"
+    pub group: str = "connection"
+    pub pending: str = ""
+    pub error: str = ""
+    pub notice: str = ""
+}
+
+pub enum Msg {
+    Tab(str)
+    Edit(str, str)
+    Run(str, str)
+    Submit(str, web.Form)
+    Usage(str, str)
+    Refresh
+    Reply(Result<web.Response, web.NetError>)
+}
+
+pub fn page(data: str) -> Vec<u8> {
+    web.page_bytes(web.Head {
+        title: "vamp · Gateway", color_scheme: "light dark", noindex: true
+        styles: ["/assets/vamp.css"], more: [web.Head.Tag.script("/assets/blood-boot.min.js")]
+    }) { mut v => v.mount(app().with(data.clone()), .{ src: "/assets/vamp_ui.wasm" }) }
+}
+
+pub fn app() -> web.App<State, Msg, str> {
+    web.App.from<State, Msg, str>("vamp_ui", init, draw, on).listen(listen)
+}
+
+priv fn init(move data: str) -> State { State { data } }
+
+priv fn listen(s: State, mut sub: web.Subs<Msg>) {
+    sub.responses { _, move reply => .Reply(move reply) }
+    if s.tab == "Overview" { sub.every("refresh", std.time.millis(15_000), .Refresh) }
+}
+
+priv fn request(mut s: State, mut c: web.Cmds<Msg>, name: str, args: str) {
+    s.pending = name.clone()
+    s.error = ""
+    let url = "/api/ui/$name"
+    let r = if name == "overview" { web.Request.get(url) } else {
+        web.Request.post(url, .Json(args.clone())).with_header("X-Vamp-UI", "1")
+    }
+    let _ = c.fetch(r.with_timeout(std.time.millis(60_000)))
+}
+
+priv fn usage(mut s: State, mut c: web.Cmds<Msg>) {
+    let args = "{\"period\":\"${s.period}\",\"group_by\":\"${s.group}\"}"
+    request(mut s, mut c, "get_usage", args)
+}
+
+priv fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
+    if !s.pending.is_empty() && !(msg is .Reply(_)) { c.skip_draw(); return }
+    match move msg {
+        .Tab(tab) => {
+            s.tab = move tab
+            s.editor = ""
+            s.result = ""
+            s.error = ""
+            s.notice = ""
+            if s.tab == "Routing" { request(mut s, mut c, "get_routing_graph", "{}") }
+            else if s.tab == "Usage" { usage(mut s, mut c) }
+            else if s.tab == "Subscriptions" { request(mut s, mut c, "discover", "{}") }
+            else { request(mut s, mut c, "overview", "") }
+        }
+        .Edit(editor, id) => {
+            s.editor = move editor
+            s.id = move id
+            s.result = ""
+            s.error = ""
+            s.notice = ""
+        }
+        .Run(name, args) => { s.notice = ""; request(mut s, mut c, name, args) }
+        .Submit(name, form) => {
+            s.notice = ""
+            let body = encode_form(form) ?? { s.error = "Check the numeric fields."; return }
+            request(mut s, mut c, name, body)
+        }
+        .Refresh => request(mut s, mut c, "overview", "")
+        .Usage(period, group) => {
+            s.period = move period
+            s.group = move group
+            s.result = ""
+            usage(mut s, mut c)
+        }
+        .Reply(reply) => {
+            let action = s.pending.clone()
+            s.pending = ""
+            let r = match move reply {
+                .Ok(r) => move r
+                .Err(.Status(_, raw)) => { s.error = text_of(json(raw), "error"); return }
+                .Err(_) => { s.error = "Gateway unreachable. Check vamp serve and retry."; return }
+            }
+            let body = r.text()
+            if r.status != 200 { s.error = text_of(json(body), "error"); return }
+            match action {
+                "overview" => s.data = move body
+                "get_routing_graph" => { s.graph = move body; request(mut s, mut c, "overview", "") }
+                "get_usage" => { s.result = move body; request(mut s, mut c, "overview", "") }
+                "explain_route" | "discover" | "check_access" | "start_subscription_login" => s.result = move body
+                "complete_subscription_login" => {
+                    if text_of(json(body), "status") == "pending" { s.notice = "Waiting for approval. Try again shortly."; return }
+                    s.notice = "Subscription connected."
+                    s.result = ""
+                    request(mut s, mut c, "overview", "")
+                }
+                "import_cli_subscriptions" => { s.result = move body; request(mut s, mut c, "overview", "") }
+                _ => {
+                    s.notice = "Changes saved."
+                    s.editor = ""
+                    s.result = ""
+                    if action == "set_routing_policy" { s.graph = ""; request(mut s, mut c, "get_routing_graph", "{}") }
+                    else { request(mut s, mut c, "overview", "") }
+                }
+            }
+        }
+    }
+}
+
+/// HTML の文字列をツール引数に変換。空欄で解除するのは上限だけ。
+priv fn encode_form(form: web.Form) -> Option<str> {
+    let w = std.json.Writer.new()
+    let valid = true
+    w.object { mut w =>
+        for name in ["id", "connection_id", "provider", "protocol", "billing", "auth", "base_url", "credential_ref", "mapping", "model", "thread_id", "action", "mode", "vendor", "method", "session_id", "callback_url"] {
+            if form.get(name) is .Some(value) && !value.is_empty() { w.field_str(name, value) }
+        }
+        for name in ["allow_paid_fallback", "sticky_enabled"] {
+            if form.get(name) is .Some(value) { w.field_bool(name, value == "true") }
+        }
+        for name in ["priority", "allowed_fails", "cooldown_sec", "minutes", "rpm", "itpm", "otpm", "daily_budget_usd", "monthly_budget_usd", "max_cost_multiplier"] {
+            let .Some(raw) = form.get(name) else { continue }
+            if raw.is_empty() {
+                if name != "minutes" && name != "priority" { w.field_null(name) }
+            } else if name == "minutes" {
+                let n = std.num.parse_u64(raw) ?? 0
+                w.field_u64("pause_seconds", n.saturating_mul(60))
+            } else if (try std.json.Value.parse(raw)) is .Ok(n) && n.is_number() { w.field(name, n) }
+            else { valid = false }
+        }
+    }
+    if valid { .Some(w.finish()) } else { .None }
+}

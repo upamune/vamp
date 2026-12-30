@@ -1,0 +1,140 @@
+namespace dashboard
+
+priv fn routing(mut v: web.View<Msg>, s: State, data: std.json.Value) {
+    let p = get(data, "policy")
+    line(mut v, "h2", "Selection policy")
+    form(mut v, "set_routing_policy", "Save policy") { mut v =>
+        choose(mut v, "mode", "Selection", ["order", "smart", "least-used"], text_of(p, "mode"))
+        input(mut v, "allowed_fails", "Allowed failures · 1–8", text_of(p, "allowed_fails"), "number")
+        input(mut v, "cooldown_sec", "Cooldown · seconds", text_of(p, "cooldown_sec"), "number")
+        choose(mut v, "sticky_enabled", "Sticky sessions", ["true", "false"], text_of(p, "sticky_enabled"))
+    }
+    line(mut v, "h2", "Explain route")
+    form(mut v, "explain_route", "Run dry test") { mut v =>
+        input(mut v, "model", "Model · provider/model")
+        input(mut v, "thread_id", "Thread ID · optional", "", "text", false)
+    }
+    if !s.result.is_empty() { graph(mut v, json(s.result)) }
+    line(mut v, "h2", "Routing graph")
+    let models = rows(json(s.graph), "models")
+    if models.is_empty() { line(mut v, "p", "No named routes. Use Explain route to test a wildcard mapping.", "quiet") }
+    for model in models { graph(mut v, model) }
+}
+
+priv fn graph(mut v: web.View<Msg>, model: std.json.Value) {
+    v.section(.{ class: "graph" }) { mut v =>
+        v.div(.{ class: "row" }) { mut v =>
+            line(mut v, "h3", text_of(model, "model"))
+            for step in rows(model, "routes") {
+                line(mut v, "span", "→", "arrow")
+                v.div(.{ class: "hop" }) { mut v =>
+                    line(mut v, "strong", text_of(step, "connection_id"))
+                    line(mut v, "small", text_of(step, "reason"))
+                    line(mut v, "code", text_of(step, "upstream_model"))
+                    badge(mut v, text_of(step, "protocol"))
+                    badge(mut v, text_of(step, "billing"))
+                }
+            }
+        }
+        let primary = text_of(model, "primary")
+        let paid = if text_of(model, "paid_allowed") == "true" { "allowed" } else { "blocked" }
+        line(mut v, "p", "Primary · ${if primary.is_empty() { "none" } else { primary.clone() }}   /   Paid fallback · $paid")
+        excluded(mut v, model)
+    }
+}
+
+priv fn excluded(mut v: web.View<Msg>, model: std.json.Value) {
+    for e in rows(model, "excluded") {
+        let detail = "Skipped ${text_of(e, "connection_id")} · ${text_of(e, "reason")}"
+        if count(e, "mapping_line") > 0 { detail.push(" · mapping line ${count(e, "mapping_line")}") }
+        if count(e, "until_ms") > 0 { detail.push(" until ${stamp(count(e, "until_ms"))} UTC") }
+        line(mut v, "p", detail, "quiet")
+    }
+}
+
+priv fn usage_view(mut v: web.View<Msg>, s: State, data: std.json.Value) {
+    v.div(.{ class: "row filters" }) { mut v =>
+        for (key, label) in [("today", "Today"), ("last_7_days", "Week"), ("this_month", "Month"), ("all", "All")] {
+            v.button(key, label, .Usage(key.clone(), s.group.clone()), .{ class: if key == s.period { "primary" } else { "" } })
+        }
+        for key in ["connection", "model"] {
+            v.button(key, "By $key", .Usage(s.period.clone(), key.clone()), .{ class: if key == s.group { "primary" } else { "" } })
+        }
+    }
+    let report = json(s.result)
+    let total = get(report, "total")
+    v.div(.{ class: "scroll" }) { mut v =>
+        v.el("table") { mut v =>
+            usage_head(mut v, s.group)
+            v.el("tbody") { mut v =>
+                for g in rows(report, "groups") { usage_row(mut v, text_of(g, "key"), get(g, "usage")) }
+                if !total.is_null() { usage_row(mut v, "Total", total) }
+            }
+        }
+    }
+    if count(total, "unpriced_requests") > 0 { line(mut v, "p", "Spend excludes ${count(total, "unpriced_requests")} unpriced requests.") }
+    line(mut v, "h2", "Budgets and quotas")
+    let accounts = rows(data, "limits")
+    if accounts.is_empty() { line(mut v, "p", "Add a connection to track its limits.", "quiet") }
+    for a in accounts {
+        let limits = get(a, "limits")
+        v.section(.{ class: "limits" }) { mut v =>
+            line(mut v, "h3", text_of(a, "connection_id"))
+            for (key, label) in [("daily", "Daily"), ("monthly", "Monthly")] {
+                let spent = amount(a, "${key}_spent_usd")
+                let limit = amount(limits, "${key}_budget_usd")
+                let cap = if get(limits, "${key}_budget_usd").is_null() { "unlimited" } else { money(limit) }
+                meter(mut v, "$label · ${money(spent)} / $cap", if limit > 0.0 { spent / limit } else if cap == "unlimited" { 0.0 } else { 1.0 })
+            }
+            for (key, label) in [("short_quota", "5 hours"), ("weekly_quota", "Weekly")] {
+                let q = get(a, key)
+                if q.is_null() { continue }
+                meter(mut v, "$label · ${percent(amount(q, "used"))} · resets ${stamp(count(q, "resets_at_ms"))} UTC", amount(q, "used"))
+            }
+        }
+    }
+    recent(mut v, data)
+}
+
+priv fn meter(mut v: web.View<Msg>, label: str, used: f64) {
+    v.label { mut v =>
+        v.text(label)
+        v.el("progress") { mut v => v.attr("value", "$used"); v.attr("max", "1") }
+    }
+}
+
+priv fn subscriptions(mut v: web.View<Msg>, s: State) {
+    let result = json(s.result)
+    line(mut v, "h2", "Local CLI accounts")
+    line(mut v, "p", "Importing creates a connection or refreshes a previous import. Credentials stay in the local vault.")
+    v.div(.{ class: "row" }) { mut v =>
+        v.button("discover", "Scan again", .Run("discover", "{}"))
+        let found = std.json.decode<Vec<str>>(s.result) ?? []
+        for vendor in ["codex", "claude", "gemini"] {
+            v.button(vendor, "Import $vendor", .Run("import_cli_subscriptions", "{\"vendors\":[\"$vendor\"]}"), .{ disabled: !found.contains(vendor) })
+        }
+        if result.is_array() && found.is_empty() { line(mut v, "small", "No local CLI accounts found.") }
+    }
+    for item in rows(result, "results") {
+        line(mut v, "p", "${text_of(item, "vendor")} · ${text_of(item, "status")} ${text_of(item, "reason")}")
+    }
+    line(mut v, "h2", "Subscription login")
+    if !get(result, "session_id").is_null() {
+        let code = text_of(result, "user_code")
+        let url = text_of(result, "url")
+        v.link(url) { mut v => v.attr("target", "_blank"); v.attr("rel", "noopener noreferrer"); v.text(url) }
+        if !code.is_empty() { line(mut v, "h3", "Device code · $code") }
+        else { line(mut v, "p", "After approval, copy the full callback address from the browser, even if the page fails to load.") }
+        form(mut v, "complete_subscription_login", "Complete login") { mut v =>
+            hidden(mut v, "session_id", text_of(result, "session_id"))
+            if code.is_empty() { input(mut v, "callback_url", "Callback URL", "", "url") }
+        }
+    } else {
+        form(mut v, "start_subscription_login", "Start login") { mut v =>
+            choose(mut v, "vendor", "Provider", ["codex", "gemini", "claude"])
+            choose(mut v, "method", "Login method", ["browser", "device"])
+            input(mut v, "credential_ref", "Credential ID")
+        }
+        line(mut v, "p", "Claude uses vamp login claude or a local CLI import. Device login requires provider support.", "quiet")
+    }
+}

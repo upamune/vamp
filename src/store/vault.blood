@@ -219,7 +219,7 @@ pub fn mask_secret(secret: [u8]) -> str {
 pub enum TokenConfigError { ClientMissing, AdminMissing, ClientInvalid, AdminInvalid, Identical }
 
 /// 推論用と管理用の待ち受けトークン。表示と JSON 出力では伏せられる。
-pub struct AuthTokens { priv client: std.Redacted<str>, priv admin: std.Redacted<str> }
+pub struct AuthTokens { priv client: std.Redacted<str>, priv admin: Option<std.Redacted<str>> }
 
 /// 未設定、空、ヘッダに載せられない文字を含む値、同一の値を拒否する。
 pub fn AuthTokens.new(move client: Option<str>, move admin: Option<str>) -> AuthTokens fails { TokenConfigError } {
@@ -230,11 +230,17 @@ pub fn AuthTokens.new(move client: Option<str>, move admin: Option<str>) -> Auth
     if !is_token(c) { fail .ClientInvalid }
     if !is_token(a) { fail .AdminInvalid }
     if std.crypto.ct_eq(c, a) { fail .Identical }
-    AuthTokens { client: std.Redacted.new(move c), admin: std.Redacted.new(move a) }
+    AuthTokens { client: std.Redacted.new(move c), admin: .Some(std.Redacted.new(move a)) }
 }
 
-pub fn AuthTokens.from_env() -> AuthTokens needs { std.sys.Env } fails { TokenConfigError } {
+pub fn AuthTokens.from_env(no_mcp: bool = false) -> AuthTokens needs { std.sys.Env } fails { TokenConfigError } {
     let client = try { std.sys.Env.var_strict(CLIENT_TOKEN_VAR)? } catch { std.Malformed { .. } => fail .ClientInvalid }
+    if no_mcp {
+        let c = client ?? ""
+        if c.is_empty() { fail .ClientMissing }
+        if !is_token(c) { fail .ClientInvalid }
+        return AuthTokens { client: std.Redacted.new(move c), admin: .None }
+    }
     let admin = try { std.sys.Env.var_strict(ADMIN_TOKEN_VAR)? } catch { std.Malformed { .. } => fail .AdminInvalid }
     AuthTokens.new(move client, move admin)?
 }
@@ -243,7 +249,7 @@ pub fn AuthTokens.from_env() -> AuthTokens needs { std.sys.Env } fails { TokenCo
 pub fn AuthTokens.is_client(t: AuthTokens, candidate: str) -> bool { matches(t.client, candidate) }
 
 /// 管理経路の検証。推論用トークンは受け付けない。
-pub fn AuthTokens.is_admin(t: AuthTokens, candidate: str) -> bool { matches(t.admin, candidate) }
+pub fn AuthTokens.is_admin(t: AuthTokens, candidate: str) -> bool { t.admin is .Some(token) && matches(token, candidate) }
 
 priv fn matches(expected: std.Redacted<str>, candidate: str) -> bool {
     candidate.len() <= MAX_TOKEN_LEN && std.Redacted.eq_str(expected, candidate)

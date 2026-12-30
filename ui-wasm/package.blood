@@ -1,0 +1,12 @@
+/// Thin generated-style WASM cdylib entry exporting `bw_call` for `dashboard`.
+/// Keeps `dashboard` and `vamp` completely free of `ffi` declarations.
+Package {
+    name: "vamp_ui"
+    src: "."
+    caps: []
+    ffi: Ffi { symbols: ["bw_call"] }
+    deps: [
+        Dep { name: "web", source: .Git { url: "https://github.com/anomalyco/blood-web.git", rev: "7455e0ebf55a8fe4691380ed100dc1eef2054687", path: "pkg/web" } }
+        Dep { name: "dashboard" }
+    ]
+}

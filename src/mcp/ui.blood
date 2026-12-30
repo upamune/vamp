@@ -1,0 +1,126 @@
+/// ブラウザー用の管理経路。MCP のセッションや Bearer 認証とは独立に検査する。
+namespace vamp.mcp
+
+@derive(std.Json)
+priv struct Overview {
+    pub at_ms: u64
+    pub policy: PolicyOut
+    pub connections: Vec<ConnectionOut>
+    pub today: UsageOut
+    pub month: UsageOut
+    pub requests: Vec<RequestOut>
+    pub limits: Vec<LimitStatusOut>
+    pub credentials: Vec<CredentialOut>
+}
+
+priv fn overview(state: ToolState, hub: vamp.store.Hub) -> str
+    needs { sql.Db, std.sys.Clock } fails { sql.Error, vamp.store.RepoError, Refusal } {
+    let now = vamp.store.now_ms()
+    settle_usage(state, hub, now)
+    let snap = hub.snapshot()
+    let policy = snap.with { s => policy_view(s.settings, s.version) }
+    std.sync.Shared.release(move snap)
+    let credentials: Vec<CredentialOut> = []
+    for c in vamp.store.list_credentials()? {
+        credentials.push(CredentialOut { ref_id: c.ref_id.clone(), kind: c.kind.clone(), preview: c.masked_preview.clone(), updated_at_ms: c.updated_at_ms })
+    }
+    let summary = usage_summary(now)?
+    std.json.encode(Overview {
+        at_ms: now, policy, credentials, connections: connections_view(hub, now)?
+        today: move summary.today, month: move summary.month
+        requests: recent_view(30)?.requests.clone(), limits: limits_report(hub, .None, now)?.connections.clone()
+    })
+}
+
+priv fn ui_reply(mut socket: http.Socket, status: u16, mime: str, bytes: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let tx = std.bytes.Bytes.with_capacity(bytes.len() + 512)
+    let w = http.begin_response(mut tx, status, vamp.proxy.http_date())
+    let _ = w.header(mut tx, "content-type", mime)
+    let _ = w.header(mut tx, "cache-control", "no-store")
+    let _ = w.header(mut tx, "connection", "close")
+    let _ = w.header(mut tx, "x-content-type-options", "nosniff")
+    let _ = w.header(mut tx, "referrer-policy", "no-referrer")
+    let _ = w.header(mut tx, "cross-origin-resource-policy", "same-origin")
+    let _ = w.header(mut tx, "content-security-policy", "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'self'")
+    let b = w.begin_body_sized(mut tx, bytes.len())
+    tx.push_bytes(bytes)
+    b.finish(mut tx)
+    let _ = vamp.proxy.write_out(mut socket, tx.view_of())
+}
+
+priv fn ui_error(mut socket: http.Socket, status: u16, message: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let w = std.json.Writer.new()
+    w.object { mut w => w.field_str("error", message) }
+    ui_reply(mut socket, status, "application/json", w.finish())
+}
+
+/// ビルドした実行ファイルの隣の assets だけを使う。任意の作業ディレクトリから起動できる。
+priv fn asset(path: str, mut socket: http.Socket) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let mime = match path {
+        "/assets/blood-boot.min.js" | "/assets/blood-net.min.js" | "/assets/blood-motion.min.js" => "text/javascript"
+        "/assets/vamp_ui.wasm" => "application/wasm"
+        "/assets/vamp-light.svg" | "/assets/vamp-dark.svg" => "image/svg+xml"
+        "/assets/idle.gif" => "image/gif"
+        "/assets/vamp.css" => "text/css"
+        _ => return ui_error(mut socket, 404, "Unknown asset.")
+    }
+    let exe = std.sys.Fs.read_link("/proc/self/exe") ?? ""
+    let root = std.path.parent(exe) ?? return ui_error(mut socket, 500, "Cannot locate assets.")
+    let raw = std.sys.Fs.read_regular_bounded_nofollow("$root$path", 4_194_304) ?? return ui_error(mut socket, 404, "Run make build to install assets.")
+    ui_reply(mut socket, 200, mime, raw.view_of())
+}
+
+priv fn allowed_action(name: str, args: str) -> bool {
+    match name {
+        "add_connection" => {
+            let a = std.json.decode<AddConnectionArgs>(args) ?? return false
+            a.credential_ref.is_some()
+        }
+        "update_connection" | "remove_connection" | "set_connection_state" | "set_priority"
+        | "set_account_limits" | "set_routing_policy" | "get_routing_graph" | "explain_route"
+        | "check_access" | "get_usage" | "get_limits_status" | "get_recent_requests" | "list_connections"
+        | "import_cli_subscriptions" | "start_subscription_login" | "complete_subscription_login" => true
+        _ => false
+    }
+}
+
+pub fn serve_ui(state: ToolState, hub: vamp.store.Hub, auth: vamp.auth.AuthManager, req: http.Request, mut socket: http.Socket)
+    needs { sql.Db, vamp.proxy.AuthProvider, http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let lines = header_lines(req)
+    let h = read_headers(lines)
+    if !is_local_source(h) { return ui_error(mut socket, 403, "Local requests only.") }
+    let path = std.text.from_utf8_slice(req.path()) ?? ""
+    if req.method() is .Get {
+        if path.starts_with("/assets/") { return asset(path, mut socket) }
+        if path != "/" && path != "/api/ui/overview" { return ui_error(mut socket, 404, "Unknown view.") }
+        let data = overview(state, hub) ?? return ui_error(mut socket, 500, "Could not load gateway data.")
+        if path == "/" { return ui_reply(mut socket, 200, "text/html; charset=utf-8", dashboard.page(data)) }
+        return ui_reply(mut socket, 200, "application/json", data)
+    }
+    let site = find_header(lines, "sec-fetch-site")
+    if find_header(lines, "x-vamp-ui") != .One("1") || !(site is .Absent || site == .One("same-origin") || site == .One("none")) {
+        return ui_error(mut socket, 403, "A same-origin UI request is required.")
+    }
+    if !is_json(h) { return ui_error(mut socket, 415, "Use application/json.") }
+    if !(req.method() is .Post) || !path.starts_with("/api/ui/") { return ui_error(mut socket, 405, "Use POST.") }
+    if req.body_bytes().len() > MAX_MESSAGE { return ui_error(mut socket, 413, "Request too large.") }
+    let args = std.text.from_utf8_lossy(req.body_bytes())
+    let name = path["/api/ui/".len()..]
+    if name == "discover" {
+        let _ = std.json.decode<NoArgs>(args) ?? return ui_error(mut socket, 400, "No arguments expected.")
+        let found: Vec<str> = []
+        if state.options.home.starts_with("/") {
+            for f in vamp.auth.find_credential_files(state.options.home) { if f.exists { found.push(vendor_name(f.vendor)) } }
+        }
+        return ui_reply(mut socket, 200, "application/json", std.json.encode(found))
+    }
+    if !allowed_action(name, args) { return ui_error(mut socket, 400, "Invalid action or missing credential reference.") }
+    match try run_tool(state, hub, auth, name, args, true) {
+        .Ok(r) => if r.structured is .Some(s) { ui_reply(mut socket, 200, "application/json", s.as_bytes()) }
+            else { ui_error(mut socket, 500, "No result.") }
+        .Err(e) => {
+            // デコードエラーの項目名はリクエスト由来なので、ブラウザーには返さない。
+            ui_error(mut socket, 400, if e.message.starts_with("Invalid argument") { "Invalid action arguments." } else { e.message.clone() })
+        }
+    }
+}

@@ -1,0 +1,155 @@
+/* System fonts keep SSR and hydration metrics identical. */
+:root {
+  color-scheme: light dark;
+  --paper: #f7f3e9;
+  --ink: #19171d;
+  --muted: #625f5c;
+  --rule: #d8d2c7;
+  --surface: #fffcf5;
+  --accent: #f43b38;
+  --danger: #a32320;
+  --green: #276248;
+  --mono: ui-monospace, "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+  font: 15px/1.5 system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
+  background: var(--paper);
+  color: var(--ink);
+  scrollbar-gutter: stable;
+  scrollbar-color: var(--muted) var(--paper);
+}
+.dark { display: none }
+@media (prefers-color-scheme: dark) {
+  :root {
+    --ink: #f7f3e9;
+    --paper: #19171d;
+    --surface: #232127;
+    --rule: #403e44;
+    --muted: #bbb6ae;
+    --green: #90dab5;
+    --danger: #ff8b84;
+  }
+  .dark { display: block }
+  .light { display: none }
+}
+* { box-sizing: border-box }
+body, h1, h2, h3, p { margin: 0 }
+::selection { background: #f43b3844 }
+.wrap { width: min(1152px, 92%); margin-inline: auto }
+main { padding-block: clamp(28px, 5vw, 64px) 80px }
+header { border-bottom: 1px solid var(--rule) }
+.bar, nav, .heading, .row { display: flex; align-items: center }
+.bar { gap: 5%; min-height: 84px }
+.bar img { flex: none }
+nav { align-self: stretch; gap: clamp(14px, 2.5vw, 36px); overflow-x: auto }
+nav button {
+  position: relative;
+  padding: 0;
+  border: none;
+  border-radius: 0;
+  align-self: stretch;
+  background: transparent;
+  color: var(--muted);
+}
+nav button.current { color: var(--ink) }
+nav button.current::after {
+  content: "";
+  position: absolute;
+  inset: auto 0 0;
+  height: 3px;
+  background: var(--accent);
+}
+.local { margin-left: auto; font-size: 13px; color: var(--green); white-space: nowrap }
+.local::before { content: ""; display: inline-block; width: 8px; height: 8px; background: currentColor; border-radius: 50%; margin-right: 8px }
+.heading { flex-wrap: wrap; gap: 14px }
+h1 { font-size: clamp(32px, 4vw, 48px); line-height: 1.12; letter-spacing: -.04em; margin-right: auto }
+h2 { font-size: 22px; line-height: 1.28; letter-spacing: -.025em; margin: 38px 0 16px }
+h3 { font-size: 17px; letter-spacing: -.01em }
+small, .quiet, .notice { color: var(--muted); font-size: 14px }
+.notice { min-height: 34px; padding-top: 5px }
+.mono, .clock, code, td, .strip strong { font-family: var(--mono) }
+.clock { font-size: 13px }
+.row { gap: 10px; flex-wrap: wrap }
+button, select, input, textarea {
+  font: inherit;
+  background: var(--surface);
+  color: var(--ink);
+  border: 1px solid var(--rule);
+  border-radius: 7px;
+  min-height: 40px;
+  padding: 8px 13px;
+  caret-color: var(--accent);
+}
+button { font-size: 14px; font-weight: 600; cursor: pointer; white-space: nowrap }
+button.primary { background: var(--ink); color: var(--paper); border-color: var(--ink) }
+button:disabled { opacity: .58; cursor: default }
+button:enabled:hover { border-color: var(--accent) }
+nav button:enabled:hover, a { color: var(--danger) }
+a { overflow-wrap: anywhere; text-underline-offset: 3px }
+:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px }
+.strip {
+  display: grid;
+  grid-template-columns: 100px repeat(4, 1fr) 1.2fr;
+  align-items: center;
+  background: #19171d;
+  color: #f7f3e9;
+  border: 1px solid #403e44;
+  border-radius: 12px;
+  padding: 22px 28px;
+  gap: 12px;
+}
+.strip img { image-rendering: pixelated }
+.strip small { color: #cdc7bf }
+.strip strong { display: block; font-size: clamp(20px, 2.5vw, 29px); font-weight: 500; letter-spacing: -.03em }
+.empty { padding: 26px 0; border-bottom: 1px solid var(--rule) }
+.empty h2 { margin: 0 0 8px }
+.empty p { margin-bottom: 18px; color: var(--muted) }
+.empty button { margin: 0 10px 6px 0 }
+.scroll { overflow-x: auto }
+table { width: 100%; border-spacing: 0; text-align: right; white-space: nowrap }
+th, td { padding: 14px 12px; border-bottom: 1px solid var(--rule); font-size: 14px }
+th { font-size: 13px; color: var(--muted); background: var(--surface); font-weight: 600 }
+td:first-child, th:first-child { text-align: left }
+tr:hover td { background: var(--surface) }
+.account, .graph, .limits { border-top: 1px solid var(--rule); padding: 22px 0; overflow-wrap: anywhere }
+.account p, .graph p, .actions, .filters, p + .row { margin-block: 14px }
+.account .mono { font-size: 14px }
+.actions button { min-width: 40px }
+.badge { font-size: 13px; padding: 2px 9px; border: 1px solid var(--rule); border-radius: 99px; background: var(--surface) }
+.active { color: var(--green) }
+.danger, .paid, .auth-error { color: var(--danger) }
+form, .limits { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(210px, 100%), 1fr)); align-items: end; gap: 16px; margin: 18px 0 }
+form { padding: 22px; background: var(--surface); border: 1px solid var(--rule); border-radius: 10px }
+label { display: grid; gap: 6px; color: var(--muted); font-size: 14px; min-width: 0 }
+input, select, textarea { width: 100%; font-family: var(--mono); background: var(--paper) }
+label:has(textarea) { grid-column: 1 / -1 }
+textarea { min-height: 100px; resize: vertical }
+progress { width: 100%; accent-color: var(--accent) }
+.hop { padding: 14px; background: var(--surface); border: 1px solid var(--rule); border-radius: 8px; max-width: 100% }
+.hop small, .hop .badge + .badge { margin-left: 8px }
+.hop code { display: block; margin: 7px 0 }
+.arrow { font-size: 22px; color: var(--danger) }
+@media (max-width: 930px) {
+  .bar { flex-wrap: wrap; padding-top: 16px; gap: 10px }
+  nav { order: 3; flex-basis: 100%; min-height: 48px; gap: 22px }
+  .strip { grid-template-columns: repeat(3, 1fr); gap: 16px }
+}
+@media (max-width: 600px) {
+  nav { flex-wrap: wrap; column-gap: 18px; row-gap: 0; justify-content: center }
+  nav button { font-size: 13px }
+  .heading { gap: 8px }
+  .clock { order: 3; width: 100% }
+  .strip { padding: 14px; gap: 12px; grid-template-columns: 1fr 1fr 1.3fr }
+  .strip small { font-size: 12px }
+  .strip strong { font-size: 17px }
+  .strip div:last-child strong { font-size: 15px; overflow-wrap: anywhere }
+  .strip img { width: 40px; height: 36px; margin-inline: auto }
+  form { padding: 16px }
+  button { min-height: 44px }
+  th, td { padding-inline: 9px }
+  .row { gap: 8px }
+  .graph .row { align-items: stretch; flex-direction: column }
+  .arrow { align-self: center; transform: rotate(90deg) }
+}
+@media (prefers-reduced-motion: reduce) {
+  .strip img { visibility: hidden }
+}

@@ -1,0 +1,175 @@
+namespace dashboard
+
+priv fn json(raw: str) -> std.json.Value { std.json.Value.parse(raw) ?? .Null }
+priv fn get(v: std.json.Value, key: str) -> std.json.Value {
+    if v.get_view(key) is .Some(x) { x.to_owned() } else { .Null }
+}
+priv fn text_of(v: std.json.Value, key: str) -> str {
+    let x = get(v, key)
+    if x.is_null() { "" } else { x.as_str() ?? x.encode() }
+}
+priv fn count(v: std.json.Value, key: str) -> u64 { get(v, key).as_u64() ?? 0 }
+priv fn amount(v: std.json.Value, key: str) -> f64 { std.json.decode<f64>(text_of(v, key)) ?? 0.0 }
+priv fn rows(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if v.get_view(key) is .Some(a) {
+        for i in 0..a.len() { if a.at_view(i) is .Some(x) { out.push(x.to_owned()) } }
+    }
+    out
+}
+priv fn money(usd: f64) -> str {
+    if usd < 0.0 || !usd.is_finite() || usd > 1_000_000_000_000.0 { return "—" }
+    let units = (usd * 1_000_000.0 + 0.5).to_u64()
+    let part = "${units % 1_000_000}"
+    let fraction = "${"000000"[part.len()..]}$part"
+    let end = fraction.len()
+    while end > 2 && fraction.byte(end - 1) == '0' { end -= 1 }
+    "$$${units / 1_000_000}.${fraction[..end]}"
+}
+priv fn percent(n: f64) -> str { "${(n * 100.0 + 0.5).to_u64()}%" }
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+priv fn stamp(ms: u64) -> str {
+    let date = std.time.civil_from_days(std.num.min(2_000_000u64, ms / 86_400_000).to_i64())
+    let m: u8 = date.month
+    let d: u8 = date.day
+    "${two(m.to_u64())}/${two(d.to_u64())} ${two(ms / 3_600_000 % 24)}:${two(ms / 60_000 % 60)}:${two(ms / 1_000 % 60)}"
+}
+
+priv fn line(mut v: web.View<Msg>, tag: str, label: str, class: str = "") {
+    v.el(tag, .{ class }) { mut v => v.text(label) }
+}
+
+priv fn badge(mut v: web.View<Msg>, label: str) { line(mut v, "span", label, "badge $label") }
+
+priv fn draw(s: State, mut v: web.View<Msg>) {
+    let data = json(s.data)
+    let busy = !s.pending.is_empty()
+    v.header { mut v =>
+        v.div(.{ class: "bar wrap" }) { mut v =>
+            for theme in ["light", "dark"] {
+                v.el("img", .{ class: theme }) { mut v =>
+                    v.attr("src", "/assets/vamp-$theme.svg")
+                    v.attr("alt", "vamp")
+                    v.attr("width", "146")
+                    v.attr("height", "34")
+                }
+            }
+            v.nav { mut v =>
+                for tab in ["Overview", "Connections", "Routing", "Usage", "Subscriptions"] {
+                    v.button(tab, tab, .Tab(tab.clone()), .{ class: if s.tab == tab { "current" } else { "" }, disabled: busy })
+                }
+            }
+            line(mut v, "span", "Loopback", "local")
+        }
+    }
+    v.main(.{ class: "wrap" }) { mut v =>
+        v.div(.{ class: "heading" }) { mut v =>
+            line(mut v, "h1", s.tab)
+            if s.tab == "Overview" {
+                line(mut v, "small", "${stamp(count(data, "at_ms"))} UTC · 15s", "clock")
+                v.button("refresh", "↻ Refresh", .Refresh, .{ disabled: busy })
+            }
+            if s.tab == "Connections" && s.editor.is_empty() {
+                v.button("add", "+ Add connection", .Edit("add", ""), .{ class: "primary", disabled: busy })
+            }
+        }
+        v.div(.{ role: "status", class: "notice" }) { mut v =>
+            if !s.error.is_empty() { line(mut v, "strong", s.error, "danger") }
+            else if busy { v.text("Updating…") } else { v.text(s.notice) }
+        }
+        v.div(.{ key: s.tab }) { mut v =>
+            match s.tab {
+                "Connections" => connections(mut v, s, data)
+                "Routing" => routing(mut v, s, data)
+                "Usage" => usage_view(mut v, s, data)
+                "Subscriptions" => subscriptions(mut v, s)
+                _ => overview(mut v, data)
+            }
+        }
+    }
+}
+
+priv fn overview(mut v: web.View<Msg>, data: std.json.Value) {
+    let all = rows(data, "connections")
+    let active: u64 = 0
+    let paused: u64 = 0
+    let cooling: u64 = 0
+    let errors: u64 = 0
+    for c in all {
+        if text_of(c, "state") == "active" { active += 1 }
+        if text_of(c, "state") == "paused" { paused += 1 }
+        if get(c, "cooldowns").len() > 0 { cooling += 1 }
+        if text_of(c, "auth_error") == "true" { errors += 1 }
+    }
+    v.section(.{ class: "strip" }) { mut v =>
+        v.el("img") { mut v =>
+            v.attr("src", "/assets/idle.gif")
+            v.attr("alt", "")
+            v.attr("width", "80")
+            v.attr("height", "72")
+        }
+        for (label, value) in [("Active", "$active"), ("Paused", "$paused"), ("Cooling", "$cooling"), ("Auth errors", "$errors"), ("Routing", text_of(get(data, "policy"), "mode"))] {
+            v.div { mut v => line(mut v, "small", label); line(mut v, "strong", value) }
+        }
+    }
+    if all.is_empty() {
+        v.div(.{ class: "empty" }) { mut v =>
+            line(mut v, "h2", "Connect your first account")
+            line(mut v, "p", "Import a local CLI subscription or use a credential registered with vamp login.")
+            v.button("import", "Find subscriptions", .Tab("Subscriptions"), .{ class: "primary" })
+            v.button("manage", "Manage connections", .Tab("Connections"))
+        }
+    }
+    line(mut v, "h2", "Gateway usage")
+    v.div(.{ class: "scroll" }) { mut v =>
+        v.el("table") { mut v =>
+            usage_head(mut v, "Period · UTC")
+            v.el("tbody") { mut v =>
+                usage_row(mut v, "Today", get(data, "today"))
+                usage_row(mut v, "This month", get(data, "month"))
+            }
+        }
+    }
+    recent(mut v, data)
+}
+
+priv fn table_head(mut v: web.View<Msg>, labels: [str]) {
+    v.el("thead") { mut v => v.el("tr") { mut v => for label in labels { line(mut v, "th", label) } } }
+}
+
+priv fn usage_head(mut v: web.View<Msg>, label: str) {
+    table_head(mut v, [label.clone(), "Spend · USD", "Requests", "Input", "Output", "Cache hit", "429", "Fallbacks"])
+}
+
+priv fn usage_row(mut v: web.View<Msg>, name: str, u: std.json.Value) {
+    v.el("tr") { mut v =>
+        line(mut v, "td", name)
+        line(mut v, "td", money(amount(u, "cost_usd")))
+        for key in ["requests", "input_tokens", "output_tokens"] { line(mut v, "td", text_of(u, key)) }
+        line(mut v, "td", percent(amount(u, "cache_hit_rate")))
+        for key in ["rate_limited", "fallbacks"] { line(mut v, "td", text_of(u, key)) }
+    }
+}
+
+priv fn recent(mut v: web.View<Msg>, data: std.json.Value) {
+    line(mut v, "h2", "Recent requests")
+    let events = rows(data, "requests")
+    if events.is_empty() { line(mut v, "p", "No requests yet. Only metadata will appear here.", "quiet"); return }
+    v.div(.{ class: "scroll" }) { mut v =>
+        v.el("table") { mut v =>
+            table_head(mut v, ["Time · UTC", "Connection", "Model", "Status", "Fallbacks", "TTFT · ms", "Latency · ms", "In / Out", "USD"])
+            v.el("tbody") { mut v =>
+                for e in events {
+                    v.el("tr") { mut v =>
+                        line(mut v, "td", stamp(count(e, "ts_ms")))
+                        for k in ["connection_id", "model", "status", "fallback_count", "ttft_ms", "latency_ms"] {
+                            line(mut v, "td", if get(e, k).is_null() { "—" } else { text_of(e, k) })
+                        }
+                        line(mut v, "td", "${count(e, "input_tokens")} / ${count(e, "output_tokens")}")
+                        line(mut v, "td", if get(e, "cost_usd").is_null() { "—" } else { money(amount(e, "cost_usd")) })
+                    }
+                }
+            }
+        }
+    }
+}

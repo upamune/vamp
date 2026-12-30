@@ -129,7 +129,13 @@ priv fn run_worker(accepted: std.sync.Channel<std.os.Fd>, config: ServerConfig, 
             let .Ok(fd) = move next else { break }
             let opened = try http.Socket.from_fd(move fd)
             if move opened is .Ok(socket) {
-                if serve_connection(mut socket, config, hub, tokens) is .Some(req) { vamp.mcp.serve(tools, hub, auth, jobs, req, mut socket) }
+                if serve_connection(mut socket, config, hub, tokens) is .Some(req) {
+                    if (std.text.from_utf8_slice(req.path()) ?? "") == "/mcp" {
+                        vamp.mcp.serve(tools, hub, auth, jobs, req, mut socket)
+                    } else {
+                        vamp.mcp.serve_ui(tools, hub, auth, req, mut socket)
+                    }
+                }
                 socket.close()
             }
         }
@@ -162,7 +168,7 @@ pub fn receive(mut socket: http.Socket, config: ServerConfig) -> Received needs 
     }
 }
 
-/// 管理用トークンを確かめた `/mcp` のリクエストだけは、応答せずに返す。
+/// UI と認証済み MCP は管理処理へ渡す。
 priv fn serve_connection(mut socket: http.Socket, config: ServerConfig, hub: vamp.store.Hub, tokens: vamp.store.AuthTokens) -> Option<http.Request>
     needs { AuthProvider, http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     match move receive(mut socket, config) {
@@ -182,11 +188,13 @@ priv enum Endpoint {
     Models
     Health
     Mcp
+    Ui
     Missing
     WrongMethod
 }
 
 priv fn endpoint_of(method: http.Method, path: str) -> Endpoint {
+    if path == "/" || path.starts_with("/assets/") || path.starts_with("/api/ui/") { return .Ui }
     let post = method is .Post
     let get = method is .Get
     let fixed: Option<vamp.core.WireProtocol> = match path {
@@ -205,14 +213,14 @@ priv fn endpoint_of(method: http.Method, path: str) -> Endpoint {
     }
 }
 
-/// 応答したら `true`。`/mcp` への正しいリクエストなら、何もせずに `false`。
+/// 応答したら `true`。管理経路なら `false`。
 priv fn serve_request(mut socket: http.Socket, req: http.Request, config: ServerConfig, hub: vamp.store.Hub, tokens: vamp.store.AuthTokens) -> bool
     needs { AuthProvider, http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let endpoint = endpoint_of(req.method(), std.text.from_utf8_slice(req.path()) ?? "")
     // エラーの形は、呼び出したプロトコルに合わせる。
     let protocol: vamp.core.WireProtocol = if endpoint is .Infer { protocol, .. } { protocol } else { .OpenAiChat }
     let refusal: Option<(u16, str)> = match endpoint {
-        .Health => .None
+        .Health | .Ui => .None
         .Missing => .Some((404, "Unknown path."))
         .WrongMethod => .Some((405, "This method is not allowed here."))
         .Mcp => if has_admin_token(req, tokens) { .None } else { .Some((401, "A valid admin token is required.")) }
@@ -229,9 +237,9 @@ priv fn serve_request(mut socket: http.Socket, req: http.Request, config: Server
         .Infer { protocol: p, gemini } => execute(hub, mut socket, req, Inference { protocol: p, gemini: gemini.clone() }, config.timeouts)
         .Models => { let _ = send_body(mut socket, 200, "application/json", models_body(hub), RouteHeaders {}) }
         .Health => { let _ = send_body(mut socket, 200, "application/json", "{\"status\":\"ok\"}", RouteHeaders {}) }
-        .Mcp | .Missing | .WrongMethod => {}
+        .Ui | .Mcp | .Missing | .WrongMethod => {}
     }
-    !(endpoint is .Mcp)
+    !(endpoint is .Mcp || endpoint is .Ui)
 }
 
 /// 各 SDK が使うヘッダのどれかに推論用トークンがあるか。クエリの `key` は、URL が記録に残りやすいので受け付けない。

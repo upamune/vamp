@@ -6,7 +6,7 @@
 
 ## 開発方針
 
-本体、テスト、形式検証、ベンチマークはすべてBloodで記述する。公式の純Bloodパッケージを使い、FFIを有効にしない。LeanとQuintは参考用のスキルだけを置き、ビルド・検証には導入しない。スキルに同梱された補助ツールは製品の依存に含めない。
+本体、テスト、形式検証、ベンチマークはすべてBloodで記述する。公式の純Bloodパッケージを使い、ネイティブ本体ではFFIを有効にしない。LeanとQuintは参考用のスキルだけを置き、ビルド・検証には導入しない。スキルに同梱された補助ツールは製品の依存に含めない。
 
 - **形式検証**　[公式の `pkg/verify`](https://github.com/anomalyco/blood/tree/v0.0.26/pkg/verify) をテスト専用依存にする。有限モデルから本体の純粋関数を呼び、状態・遷移の範囲を記録する。全探索の合格条件は `Proved`。探索打ち切りやサンプリングは区別し、ガードを外した変異で意図した反例が出ることも確かめる。
 - **PBT**　`std.Tape` と `blood test --fuzz` で課金、予算境界、モデル変換、分割されたSSE入力を検査する。失敗時は最小化した入力を回帰テストに残す。通常テストとリリースビルドのテストも別に実行する。
@@ -24,8 +24,15 @@
 4. **実績ある標準フォールバック＆アカウント選択ロジック**: **Amp（優先順位・Sticky・定額保護）＋ LiteLLM Router（`allowed_fails` / `cooldown_time` / 429即時クールダウン）＋ Magpie（`order` / `smart` / `least-used`）** の組み合わせを採用。
 5. **最新仕様準拠の組み込み Streamable HTTP MCP サーバー**: ゲートウェイ自身の `POST /mcp` が **MCP `2026-07-28`（Modern ステートレス）および `2025-11-25`（現行クライアント互換）の Streamable HTTP** を実装し、AIエージェント自身がアカウント登録・設定・疎通確認・Usage分析を完結可能。
 
+### 管理 Web UI（ユーザー承認済みの追加範囲）
+
+- `vamp serve` の `/` と `/api/ui/*` はループバック専用で、管理トークンもログインも求めない。`/v1/*` の推論用認証と `/mcp` の管理用認証は独立して維持する。
+- [blood-web の pkg/web](https://github.com/anomalyco/blood-web/tree/7455e0ebf55a8fe4691380ed100dc1eef2054687/pkg/web) の Tier 2 を使う。`ui/` の同じビューから `web.page_bytes` と `View.mount` で HTML を生成し、ブラウザーで WASM が引き継ぐ。`ui-wasm/` だけが `bw_call` のエクスポートを宣言する。JS は同じコミットの公式配布物だけを使う。
+- UI の全経路で Host と、指定があれば Origin を検査する。操作は JSON の POST に限定し、`X-Vamp-UI: 1` がない場合や、別のサイトや同じサイト内の別オリジンからの fetch を拒否する。同じマシンのプロセスには管理権限があるため、共有環境や転送経由では使わない。
+- 認証情報は登録済みの ID で選ぶ。接続、経路、使用量、上限、疎通確認、CLI 取り込み、購読ログインは MCP と同じ処理を使う。監査ログの操作元は `ui`。会話本文は取得・保存しない。
+
 ### 個人用だからこそ切るもの（Non-Goals）
-- マルチテナント RBAC / SSO・SCIM / 組織課金 / 管理用Web UI（操作は **Streamable HTTP MCP + CLI** に集約）
+- マルチテナント RBAC / SSO・SCIM / 組織課金
 - Stdio MCP モード（Streamable HTTP `POST /mcp` に一本化）
 - Kubernetes CRD / Envoy `ext_proc` / Redis・PostgreSQL 等の外部ミドルウェア
 - セマンティックキャッシュ（埋め込み・ベクトルDB）・ONNX分類器・Presidio NER・LLM-as-a-Judge
@@ -190,7 +197,7 @@ MCP トランスポートは **Streamable HTTP (`POST /mcp`)** に一本化し�
   - Claude Code / Cursor / Amp など既存 MCP クライアントが `initialize` を送ってきた場合は `2025-11-25` をネゴシエートし、暗号論的に安全な `MCP-Session-Id` 発行・検証、`notifications/initialized` 等への `202 Accepted`、`DELETE /mcp` でのセッション終了、`GET /mcp` への `405 Method Not Allowed` を仕様どおり処理。
 - **トランスポートセキュリティ（仕様 MUST 要件）**:
   - 全リクエストで `Origin` ヘッダを検証し、不正な `Origin` は HTTP `403 Forbidden` で拒否（DNSリバインディング防御）。
-  - `127.0.0.1` のみで待ち受け、すべての管理操作で `Authorization: Bearer <VAMP_ADMIN_TOKEN>` を必須とする。
+  - `127.0.0.1` のみで待ち受け、MCP の管理操作で `Authorization: Bearer <VAMP_ADMIN_TOKEN>` を必須とする。
 
 ### 5.2 提供 MCP ツール & リソース
 すべてのツールに厳格な `inputSchema` / `outputSchema`（`structuredContent`）を定義し、設定変更系ツールは SQLite 更新と同時にデータプレーンのインメモリ・スナップショットを即座にアトミック更新します。
@@ -227,7 +234,7 @@ MCP トランスポートは **Streamable HTTP (`POST /mcp`)** に一本化し�
 - 主要テーブル: `connections`, `oauth_tokens`（暗号化済み access/refresh token・有効期限・アカウント識別子）, `account_limits`, `account_runtime_state`, `usage_events`, `model_catalog`, `routing_settings`, `audit_log`。
 
 ### セキュリティ（個人用 Credential Vault）
-- ループバック限定。推論には `VAMP_CLIENT_TOKEN`、管理には `VAMP_ADMIN_TOKEN` を必須とする。未設定、空文字、同一値なら起動しない。各経路は対応するトークンだけを定数時間比較で検証する。
+- ループバック限定。推論には `VAMP_CLIENT_TOKEN`、MCP には `VAMP_ADMIN_TOKEN` を必須とする。`--no-mcp` で MCP を停止する場合は推論用トークンだけを検証する。未設定、空文字、同一値なら起動しない。各経路は対応するトークンだけを定数時間比較で検証する。
 - APIキー・OAuthトークンは `VAMP_MASTER_KEY` または `0600` 鍵ファイル（`~/.config/vamp/master.key`）で AES-256-GCM 暗号化（Fail-Closed）。
 - 厳格な Allowlist JSON パース（ユーザーリクエストから上流URL/認証/ログ先の上書き不可）。
 - Egress ホワイトリスト（プライベートIP・クラウドメタデータIP `169.254.169.254` 等を既定ブロック、ローカル推論のみ `allow_private_host: true` で許可）。
