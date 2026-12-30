@@ -1,0 +1,56 @@
+/// Gemini のサブスクリプション。AI Pro/Ultra のクレジットが付く API キーと、Gemini CLI の Code Assist。
+///
+/// Code Assist のエンドポイントと形式は、公開されている Gemini CLI のソースに合わせた。公式に文書化された API ではない。
+namespace vamp.auth
+
+pub const GEMINI_API_URL: str = "https://generativelanguage.googleapis.com"
+pub const CODE_ASSIST_ORIGIN: str = "https://cloudcode-pa.googleapis.com"
+pub const CODE_ASSIST_URL: str = "https://cloudcode-pa.googleapis.com/v1internal"
+
+/// Google のデスクトップアプリ用の OAuth クライアント。更新には取り込み元と同じクライアントが要る。
+///
+/// ID とシークレットはリポジトリに置かず、設定で受け取る。空なら、期限が切れたトークンは更新できない。
+pub fn gemini_client(client_id: str, client_secret: str) -> OAuthClient {
+    gemini_client_at(CODE_ASSIST_ORIGIN, "https://accounts.google.com/o/oauth2/v2/auth", "https://oauth2.googleapis.com/token", client_id, client_secret)
+}
+
+pub fn gemini_client_at(origin: str, authorize_url: str, token_url: str, client_id: str, client_secret: str) -> OAuthClient {
+    OAuthClient {
+        origin: origin.clone(), authorize_url: authorize_url.clone(), token_url: token_url.clone()
+        client_id: client_id.clone(), client_secret: client_secret.clone(), redirect_uri: "http://127.0.0.1:1456/oauth2callback"
+        scope: "https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile"
+        // 更新用のトークンを必ず受け取る。
+        extra: [("access_type", "offline"), ("prompt", "consent")]
+    }
+}
+
+/// `~/.gemini/oauth_creds.json`。
+priv fn read_gemini_credentials(body: [u8]) -> TokenSet fails { std.json.Bad, OAuthError } {
+    let root = whole_object(body)?
+    let scope = root.str_or("scope", "")?
+    // ミリ秒。小数で書かれることがある。
+    let expires_at_ms: Option<u64> = if root.opt_f64("expiry_date")? is .Some(ms) && ms >= 0.0 && ms < 100_000_000_000_000.0 { .Some(ms.to_u64()) } else { .None }
+    imported(root, "access_token", "refresh_token", vamp.store.OAuthInfo { expires_at_ms, account_id: "", scope: clipped(scope) })?
+}
+
+/// Code Assist の課金先を調べる。Gemini CLI で一度も使っていないアカウントにはなく、`Denied` になる。
+priv fn find_project(net: Network, base_url: str, access: [u8]) -> str
+    needs { http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { OAuthError } {
+    let request = secret_copy(b"{\"metadata\":{\"ideType\":\"IDE_UNSPECIFIED\",\"platform\":\"PLATFORM_UNSPECIFIED\",\"pluginType\":\"GEMINI\"}}")
+    let url = "${vamp.core.without_slashes(base_url)}:loadCodeAssist"
+    let reply = vamp.proxy.post_secret(url, "application/json", move request, .Some(access), net.allow_private_host, net.timeouts) catch { e => fail oauth_error_of(e) }
+    let status = reply.status
+    let body = reply.into_body()
+    defer std.crypto.Secret.wipe(move body)
+    check_status(status)?
+    let project = try { std.json.Cursor.new(body.expose_bytes()).str_or("cloudaicompanionProject", "")? } catch { std.json.Bad { .. } => fail OAuthError.BadReply }
+    if !is_account_id(project) { fail OAuthError.Denied }
+    project
+}
+
+/// Google AI Studio の API キーの形か。打ち間違いや別の種類の鍵を、保存する前に見つける。
+pub fn is_gemini_key(key: [u8]) -> bool {
+    if key.len() < 20 || key.len() > 256 { return false }
+    for c in key { if !(is_unreserved(c)) { return false } }
+    std.bytes.starts_with(key, b"AIza") || std.bytes.starts_with(key, b"AQ.")
+}

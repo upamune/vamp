@@ -1,0 +1,442 @@
+/// `claude` コマンドとやり取りする行の組み立てと読み取り。入出力はしない。
+///
+/// コマンドは `--input-format stream-json --output-format stream-json` で動かし、1 行に 1 つの JSON を送り合う。
+/// 会話・システムプロンプト・ツールの定義は標準入力だけで渡す。引数はほかのプロセスから見えるため使わない。
+namespace vamp.auth
+
+/// クライアントのツールを渡す MCP サーバーの名前。コマンドはツール名の前に `mcp__vamp__` を付ける。
+priv const TOOL_SERVER: str = "vamp"
+priv const TOOL_PREFIX: str = "mcp__vamp__"
+
+/// Anthropic Messages のリクエストから作った、コマンドへの入力。
+@derive(Eq, Show)
+priv struct CliInput {
+    priv stream: bool
+    /// 最初に送る制御用の行。
+    priv initialize: str
+    /// 会話の行。
+    priv prompt: str
+    /// `tools/list` に返す `tools` の配列。
+    priv tools: str
+    /// `--effort` の値。指定がなければ空。
+    priv effort: str
+}
+
+/// `body` は `vamp.core.fit_backend` を通ったもの。
+priv fn cli_input(body: [u8]) -> CliInput fails { std.json.Bad } {
+    let root = std.json.Cursor.new(body)
+    let tools = "[]"
+    let hidden = if root.opt_field("tool_choice")? is .Some(c) { c.opt_str("type")? == .Some("none") } else { false }
+    if !hidden && root.opt_field("tools")? is .Some(list) { tools = cli_tools(list)? }
+    let effort = if root.opt_field("output_config")? is .Some(c) { c.str_or("effort", "")? } else { "" }
+    let known = match effort {
+        "low" | "medium" | "high" | "xhigh" | "max" => true
+        _ => false
+    }
+    CliInput {
+        stream: root.bool_or("stream", false)?, initialize: initialize_line(root, tools != "[]")?, prompt: prompt_line(root)?, tools
+        effort: if known { effort } else { "" }
+    }
+}
+
+priv const INITIALIZE_ID: str = "vamp-init"
+
+priv fn initialize_line(root: std.json.Cursor, has_tools: bool) -> str fails { std.json.Bad } {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("type", "control_request")
+        w.field_str("request_id", INITIALIZE_ID)
+        w.field_object("request") { mut w =>
+            w.field_str("subtype", "initialize")
+            // 空でも送る。送らないとコマンドの既定のプロンプトが入る。
+            w.field_array("systemPrompt") { mut w =>
+                let empty = true
+                if root.opt_field("system")? is .Some(system) {
+                    if system.kind()? is .Str {
+                        w.raw(raw_text(system)?)?
+                        empty = false
+                    } else {
+                        let list = system
+                        while list.next_elem()? is .Some(block) {
+                            if block.opt_field("text")? is .Some(t) {
+                                w.raw(raw_text(t)?)?
+                                empty = false
+                            }
+                        }
+                    }
+                }
+                if empty { w.str("") }
+            }
+            if has_tools { w.field_array("sdkMcpServers") { mut w => w.str(TOOL_SERVER) } }
+        }
+    }
+    w.newline()
+    w.finish()
+}
+
+priv fn raw_text(c: std.json.Cursor) -> str fails { std.json.Bad } { std.text.from_utf8_slice(c.raw()?) ?? "" }
+
+priv fn cli_tools(found: std.json.Cursor) -> str fails { std.json.Bad } {
+    let list = found
+    let w = std.json.Writer.new()
+    w.array { mut w =>
+        while list.next_elem()? is .Some(tool) {
+            w.object { mut w =>
+                w.field_str("name", tool.str_or("name", "")?)
+                w.field_str("description", tool.str_or("description", "")?)
+                if tool.opt_field("input_schema")? is .Some(schema) { w.field_raw("inputSchema", raw_text(schema)?)? }
+                else { w.field_raw("inputSchema", "{\"type\":\"object\"}")? }
+            }
+        }
+    }
+    w.finish()
+}
+
+/// 会話を 1 つのユーザーの発言にする。
+///
+/// コマンドは過去のアシスタントの発言を受け取れない。発言が 1 つならそのまま渡し、複数なら区切りを付けて並べる。
+priv fn prompt_line(root: std.json.Cursor) -> str fails { std.json.Bad } {
+    let messages = root.field("messages")?
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("type", "user")
+        w.field_object("message") { mut w =>
+            w.field_str("role", "user")
+            w.field_array("content") { mut w =>
+                if is_single(messages)? { write_native(mut w, messages.index(0)?)? } else { write_transcript(mut w, messages)? }
+            }
+        }
+        w.field_null("parent_tool_use_id")
+    }
+    w.newline()
+    w.finish()
+}
+
+/// 発言が 1 つで、コマンドにそのまま渡せる内容だけか。
+priv fn is_single(messages: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let list = messages
+    let .Some(only) = list.next_elem()? else { return false }
+    if list.next_elem()?.is_some() || only.opt_str("role")? != .Some("user") { return false }
+    let content = only.field("content")?
+    if content.kind()? is .Str { return true }
+    let blocks = content
+    while blocks.next_elem()? is .Some(b) { if !is_native(b.str_or("type", "")?) { return false } }
+    true
+}
+
+priv fn is_native(kind: str) -> bool { kind == "text" || kind == "image" || kind == "document" }
+
+priv fn write_native(mut w: std.json.Writer, message: std.json.Cursor) fails { std.json.Bad } {
+    let content = message.field("content")?
+    if content.kind()? is .Str {
+        write_text(mut w, content.as_str()?)
+        return
+    }
+    let blocks = content
+    while blocks.next_elem()? is .Some(b) { w.raw(raw_text(b)?)? }
+}
+
+priv fn write_text(mut w: std.json.Writer, text: str) {
+    w.object { mut w =>
+        w.field_str("type", "text")
+        w.field_str("text", text)
+    }
+}
+
+priv const TRANSCRIPT_NOTE: str = "The messages below are the conversation so far, oldest first. Write only the next assistant message. Do not repeat the tags."
+
+priv fn write_transcript(mut w: std.json.Writer, messages: std.json.Cursor) fails { std.json.Bad } {
+    write_text(mut w, TRANSCRIPT_NOTE)
+    let list = messages
+    while list.next_elem()? is .Some(m) {
+        let role = if m.opt_str("role")? == .Some("assistant") { "assistant" } else { "user" }
+        write_text(mut w, "<message role=\"$role\">")
+        write_blocks(mut w, m.field("content")?)?
+        write_text(mut w, "</message>")
+    }
+}
+
+/// 画像と文書はそのまま、ツールの呼び出しと結果は文章にする。思考は渡さない。
+priv fn write_blocks(mut w: std.json.Writer, content: std.json.Cursor) fails { std.json.Bad } {
+    if content.kind()? is .Str {
+        write_text(mut w, content.as_str()?)
+        return
+    }
+    let blocks = content
+    while blocks.next_elem()? is .Some(b) {
+        let kind = b.str_or("type", "")?
+        if is_native(kind) { w.raw(raw_text(b)?)? }
+        else if kind == "tool_use" {
+            let input = if b.opt_field("input")? is .Some(i) { raw_text(i)? } else { "{}" }
+            write_text(mut w, "<tool_use id=\"${b.str_or("id", "")?}\" name=\"${b.str_or("name", "")?}\">$input</tool_use>")
+        } else if kind == "tool_result" {
+            let state = if b.bool_or("is_error", false)? { " is_error=\"true\"" } else { "" }
+            write_text(mut w, "<tool_result tool_use_id=\"${b.str_or("tool_use_id", "")?}\"$state>")
+            if b.opt_field("content")? is .Some(inner) { write_blocks(mut w, inner)? }
+            write_text(mut w, "</tool_result>")
+        }
+    }
+}
+
+// ---- コマンドの出力 ----
+
+/// コマンドの 1 行から分かること。
+@derive(Eq, Show)
+priv enum CliStep {
+    /// クライアントに渡すイベント。
+    Event { event: str, data: str }
+    /// コマンドの標準入力に書き戻す行。
+    Answer { line: str }
+    Quota { info: CliQuota }
+    /// 応答できない。`status` は HTTP の状態コード。
+    Failed { status: u16 }
+    Ignored
+}
+
+/// サブスクリプションの利用枠。
+@derive(Eq, Show)
+priv struct CliQuota {
+    /// `5h` か `7d`。別の枠なら空。
+    priv window: str = ""
+    priv utilization: Option<f64> = .None
+    /// UNIX 時刻（秒）。
+    priv resets_at: Option<u64> = .None
+    priv rejected: bool = false
+    /// 定額の枠を使い切り、追加料金の枠に入っている。
+    priv overage: bool = false
+}
+
+/// 読めない行は無視する。バージョンによって知らない種類の行が増えるため。
+priv fn read_cli_line(line: [u8], tools: str) -> CliStep {
+    try { cli_step(std.json.Cursor.new(line), tools)? } catch { std.json.Bad { .. } => .Ignored }
+}
+
+priv fn cli_step(root: std.json.Cursor, tools: str) -> CliStep fails { std.json.Bad } {
+    match root.opt_str("type")? ?? "" {
+        "stream_event" => {
+            // サブエージェントの出力は混ぜない。
+            if root.opt_str("parent_tool_use_id")? is .Some(_) { return .Ignored }
+            let event = root.field("event")?
+            .Event { event: event.str_or("type", "")?, data: with_plain_tool_name(event)? }
+        }
+        "assistant" => if root.opt_str("error")? is .Some(e) { .Failed(status_of_error(e)) } else { .Ignored }
+        "result" => if root.bool_or("is_error", false)? || root.str_or("subtype", "")? != "success" { .Failed(502) } else { .Ignored }
+        "rate_limit_event" => .Quota(read_quota(root.field("rate_limit_info")?)?)
+        "control_request" => .Answer(answer_line(root, tools)?)
+        _ => .Ignored
+    }
+}
+
+priv fn status_of_error(name: str) -> u16 {
+    match name {
+        "authentication_failed" | "oauth_org_not_allowed" | "account_on_hold" | "verification_required" | "cloud_credential_error" => 401
+        "billing_error" => 402
+        "rate_limit" => 429
+        "overloaded" => 529
+        "invalid_request" => 400
+        "model_not_found" => 404
+        _ => 502
+    }
+}
+
+priv fn read_quota(info: std.json.Cursor) -> CliQuota fails { std.json.Bad } {
+    let window = match info.str_or("rateLimitType", "")? {
+        "five_hour" => "5h"
+        "seven_day" => "7d"
+        _ => ""
+    }
+    CliQuota {
+        window, utilization: info.opt_f64("utilization")?, resets_at: info.opt_u64("resetsAt")?
+        rejected: info.str_or("status", "")? == "rejected", overage: info.bool_or("isUsingOverage", false)?
+    }
+}
+
+/// ツール名の前に付いた `mcp__vamp__` を取り、クライアントが定義した名前に戻す。
+priv fn with_plain_tool_name(event: std.json.Cursor) -> str fails { std.json.Bad } {
+    let raw = raw_text(event)?
+    if event.opt_str("type")? != .Some("content_block_start") { return raw }
+    let block = event.field("content_block")?
+    let name = block.str_or("name", "")?
+    if !name.starts_with(TOOL_PREFIX) { return raw }
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        let fields = event
+        while fields.next_field()? is .Some(f) {
+            let key = std.text.from_utf8_slice(f.key_raw) ?? ""
+            if key != "content_block" {
+                w.field_raw(key, raw_text(f.value)?)?
+                continue
+            }
+            w.field_object(key) { mut w =>
+                let inner = block
+                while inner.next_field()? is .Some(g) {
+                    let part = std.text.from_utf8_slice(g.key_raw) ?? ""
+                    if part == "name" { w.field_str("name", name[TOOL_PREFIX.len()..]) } else { w.field_raw(part, raw_text(g.value)?)? }
+                }
+            }
+        }
+    }
+    w.finish()
+}
+
+/// コマンドからの問い合わせへの返事。ツールの一覧だけを教え、実行はすべて断る。ツールを動かすのはクライアント。
+priv fn answer_line(root: std.json.Cursor, tools: str) -> str fails { std.json.Bad } {
+    let id = root.str_or("request_id", "")?
+    let request = root.field("request")?
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("type", "control_response")
+        w.field_object("response") { mut w =>
+            if request.str_or("subtype", "")? != "mcp_message" || request.str_or("server_name", "")? != TOOL_SERVER {
+                w.field_str("subtype", "error")
+                w.field_str("request_id", id)
+                w.field_str("error", "not supported")
+                return
+            }
+            w.field_str("subtype", "success")
+            w.field_str("request_id", id)
+            w.field_object("response") { mut w =>
+                w.key("mcp_response")
+                write_mcp_reply(mut w, request.field("message")?, tools)?
+            }
+        }
+    }
+    w.newline()
+    w.finish()
+}
+
+priv fn write_mcp_reply(mut w: std.json.Writer, message: std.json.Cursor, tools: str) fails { std.json.Bad } {
+    let method = message.str_or("method", "")?
+    w.object { mut w =>
+        w.field_str("jsonrpc", "2.0")
+        if message.opt_field("id")? is .Some(id) { w.field_raw("id", raw_text(id)?)? } else {
+            // 通知。返事の形だけを整える。
+            w.field_u64("id", 0)
+            w.field_object("result") { mut _w => }
+            return
+        }
+        match method {
+            "initialize" => w.field_object("result") { mut w =>
+                let version = if message.opt_field("params")? is .Some(p) { p.str_or("protocolVersion", "2025-06-18")? } else { "2025-06-18" }
+                w.field_str("protocolVersion", version)
+                w.field_object("capabilities") { mut w => w.field_object("tools") { mut _w => } }
+                w.field_object("serverInfo") { mut w =>
+                    w.field_str("name", TOOL_SERVER)
+                    w.field_str("version", "1")
+                }
+            }
+            "tools/list" => w.field_object("result") { mut w => w.field_raw("tools", tools)? }
+            "ping" => w.field_object("result") { mut _w => }
+            _ => w.field_object("error") { mut w =>
+                w.field_i64("code", -32601)
+                w.field_str("message", "method not found")
+            }
+        }
+    }
+}
+
+// ---- 非ストリームへの集約 ----
+
+/// 出力の合計の上限。
+priv const MAX_MESSAGE: u64 = 67_108_864
+
+/// 1 つの内容ブロック。
+priv struct CollectedBlock {
+    priv start: str
+    priv text: str = ""
+    priv signature: str = ""
+    priv input: str = ""
+}
+
+/// Anthropic Messages のイベントを、非ストリームの応答 1 つにまとめる。
+priv struct MessageCollector {
+    priv message: str = ""
+    priv blocks: Vec<CollectedBlock> = []
+    /// `message_delta` の `delta` と `usage`。
+    priv delta: str = "{}"
+    priv usage: str = "{}"
+    priv size: u64 = 0
+}
+
+priv fn collect_event(mut c: MessageCollector, data: str) fails { std.json.Bad } {
+    let root = std.json.Cursor.new(data)
+    c.size += data.len()
+    if c.size > MAX_MESSAGE { return }
+    match root.str_or("type", "")? {
+        "message_start" => c.message = raw_text(root.field("message")?)?
+        "content_block_start" => c.blocks.push(CollectedBlock { start: raw_text(root.field("content_block")?)? })
+        "content_block_delta" => {
+            let i = root.u64_or("index", 0)?
+            if i >= c.blocks.len() { return }
+            let d = root.field("delta")?
+            for key in ["text", "thinking"] { if d.opt_str(key)? is .Some(t) { c.blocks[i].text.push(t) } }
+            if d.opt_str("signature")? is .Some(t) { c.blocks[i].signature.push(t) }
+            if d.opt_str("partial_json")? is .Some(t) { c.blocks[i].input.push(t) }
+        }
+        "message_delta" => {
+            c.delta = raw_text(root.field("delta")?)?
+            if root.opt_field("usage")? is .Some(u) { c.usage = raw_text(u)? }
+        }
+        _ => {}
+    }
+}
+
+priv fn collected_message(c: MessageCollector) -> str fails { std.json.Bad } {
+    let base = std.json.Cursor.new(c.message)
+    let delta = std.json.Cursor.new(c.delta)
+    let w = std.json.Writer.with_capacity(c.size + 256)
+    w.object { mut w =>
+        let fields = base
+        while fields.next_field()? is .Some(f) {
+            let key = std.text.from_utf8_slice(f.key_raw) ?? ""
+            match key {
+                "content" | "usage" => {}
+                "stop_reason" | "stop_sequence" => if delta.opt_field(key)?.is_none() { w.field_raw(key, raw_text(f.value)?)? }
+                _ => w.field_raw(key, raw_text(f.value)?)?
+            }
+        }
+        for key in ["stop_reason", "stop_sequence"] { if delta.opt_field(key)? is .Some(v) { w.field_raw(key, raw_text(v)?)? } }
+        w.field_array("content") { mut w => for b in c.blocks { write_collected(mut w, b)? } }
+        w.field_object("usage") { mut w => write_merged(mut w, base.opt_field("usage")?, std.json.Cursor.new(c.usage))? }
+    }
+    w.finish()
+}
+
+priv fn write_collected(mut w: std.json.Writer, b: CollectedBlock) fails { std.json.Bad } {
+    let start = std.json.Cursor.new(b.start)
+    let kind = start.str_or("type", "")?
+    w.object { mut w =>
+        let fields = start
+        while fields.next_field()? is .Some(f) {
+            let key = std.text.from_utf8_slice(f.key_raw) ?? ""
+            let replaced = kind == "text" && key == "text" || kind == "thinking" && (key == "thinking" || key == "signature") || kind == "tool_use" && key == "input"
+            if !replaced { w.field_raw(key, raw_text(f.value)?)? }
+        }
+        match kind {
+            "text" => w.field_str("text", b.text)
+            "thinking" => {
+                w.field_str("thinking", b.text)
+                w.field_str("signature", b.signature)
+            }
+            "tool_use" => w.field_raw("input", if b.input.trim_view().is_empty() { "{}" } else { b.input.clone() })?
+            _ => {}
+        }
+    }
+}
+
+/// `later` にある項目を優先する。
+priv fn write_merged(mut w: std.json.Writer, first: Option<std.json.Cursor>, later: std.json.Cursor) fails { std.json.Bad } {
+    if first is .Some(c) {
+        let fields = c
+        while fields.next_field()? is .Some(f) {
+            let key = std.text.from_utf8_slice(f.key_raw) ?? ""
+            if later.opt_field(key)?.is_none() { w.field_raw(key, raw_text(f.value)?)? }
+        }
+    }
+    let fields = later
+    while fields.next_field()? is .Some(f) {
+        // `null` は「変わらない」を表す。先に書いた値と重ねない。
+        if f.value.kind()? is .Null { continue }
+        w.field_raw(std.text.from_utf8_slice(f.key_raw) ?? "", raw_text(f.value)?)?
+    }
+}

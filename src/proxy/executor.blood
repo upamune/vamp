@@ -142,24 +142,30 @@ priv fn Run.attempt(mut run: Run, hub: vamp.store.Hub, mut socket: http.Socket, 
     run.event.connection_id = ticket.connection_id.clone()
     run.event.upstream_model = target.upstream_model.clone()
     run.event.fallback_count = ticket.fallback_count
-    let body = vamp.core.upstream_body(run.protocol, target.protocol, req.body_bytes(), run.info, target.upstream_model) catch {
+    let backend = vamp.core.backend_of(target.protocol, target.base_url)
+    let body = try {
+        vamp.core.fit_backend(backend, vamp.core.upstream_body(run.protocol, target.protocol, req.body_bytes(), run.info, target.upstream_model)?)?
+    } catch {
         vamp.core.ProtocolError.Malformed(field) | vamp.core.ProtocolError.Unsupported(field) => {
             hub.cancel(move ticket, vamp.store.now_ms())
             return .Missed(.Inexpressible(field))
         }
     }
     let passed = passed_headers(run.protocol, target.protocol) { name => req.header(name) }
+    // Codex はストリームでしか返さない。クライアントが望まなければ、こちらでまとめる。
+    let streamed = run.info.stream || backend is .Codex
+    let version: u64 = 0
     let t = move ticket
     loop {
-        let failure: vamp.core.Failure = match move (try open_with_auth(target, body, run.info.stream, passed, timeouts)) {
+        let failure: vamp.core.Failure = match move (try open_with_auth(target, backend, body, streamed, passed, timeouts, mut version)) {
             .Ok(stream) => {
                 let now = vamp.store.now_ms()
                 let limits = limits_of(stream, now)
                 hub.update_quota(t, limits.short_quota, limits.weekly_quota, now)
                 let status = stream.status()
                 if status >= 200 && status < 300 {
-                    return if run.info.stream { run.relay_stream(hub, mut socket, mut route, move t, move stream, timeouts) }
-                        else { run.relay_reply(hub, mut socket, mut route, move t, move stream) }
+                    return if run.info.stream { run.relay_stream(hub, mut socket, mut route, move t, move stream, backend, timeouts) }
+                        else { run.relay_reply(hub, mut socket, mut route, move t, move stream, backend, timeouts) }
                 }
                 let raw = read_capped(mut stream)
                 let content_type = stream.header("content-type") ?? "application/json"
@@ -184,7 +190,7 @@ priv fn Run.attempt(mut run: Run, hub: vamp.store.Hub, mut socket: http.Socket, 
         }
         let after = hub.record_failure(mut route, move t, failure, .Some(vamp.core.TokenUsage {}), vamp.store.now_ms())
         let .Some(again) = after.refresh_ticket() else { return .Missed(.Failed(failure)) }
-        if !AuthProvider.refresh(target) {
+        if !AuthProvider.refresh(target, version) {
             settle_failure(hub, mut route, move again, failure, .Some(vamp.core.TokenUsage {}))
             return .Missed(.Failed(failure))
         }
@@ -192,13 +198,20 @@ priv fn Run.attempt(mut run: Run, hub: vamp.store.Hub, mut socket: http.Socket, 
     }
 }
 
-priv fn open_with_auth(target: vamp.store.Target, body: std.bytes.Bytes, stream: bool, passed: [vamp.core.HeaderField], timeouts: Timeouts) -> http.HttpStream
+/// `version` には、送った認証の `Grant.version` を入れる。
+priv fn open_with_auth(target: vamp.store.Target, backend: vamp.core.Backend, body: std.bytes.Bytes, stream: bool, passed: [vamp.core.HeaderField], timeouts: Timeouts, mut version: u64) -> http.HttpStream
     needs { AuthProvider, http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SendError } {
+    version = 0
     let grant = AuthProvider.grant(target) catch {
         AuthError.Unusable => fail SendError.BadCredential
         AuthError.Unavailable => fail SendError.Unreachable
     }
-    open_upstream(target, move grant, body.clone(), stream, passed, timeouts)?
+    version = grant.version
+    let sent = if backend is .CodeAssist {
+        // 読めない本文は、ここに来る前に断っている。
+        try { vamp.core.code_assist_body(body.view_of(), target.upstream_model, grant.project)? } catch { std.json.Bad { .. } => body.clone() }
+    } else { body.clone() }
+    open_upstream(target, move grant, move sent, stream, passed, timeouts)?
 }
 
 /// 3xx は追わない。リクエストの問題ではないので、接続の障害とみなす。
@@ -247,26 +260,77 @@ priv fn Run.bill(mut run: Run, t: vamp.store.Ticket, tokens: Option<vamp.core.To
     run.event.cost_micros = t.cost_micros(u)
 }
 
-/// 非ストリームの応答。
-priv fn Run.relay_reply(mut run: Run, hub: vamp.store.Hub, mut socket: http.Socket, mut route: vamp.store.ActiveRoute, move t: vamp.store.Ticket, move stream: http.HttpStream) -> Attempt
-    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let upstream = t.target.protocol
-    let readable = is_plain(stream)
-    let content_type = stream.header("content-type") ?? "application/json"
+/// 上流の応答本文。Codex のストリームは 1 つにまとめ、Code Assist の包みは外す。
+priv fn read_reply(mut stream: http.HttpStream, backend: vamp.core.Backend, timeouts: Timeouts) -> std.bytes.Bytes
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { vamp.core.Failure } {
+    if backend is .Codex {
+        if !is_event_stream(stream) { fail vamp.core.Failure.Transient }
+        return collect_stream(mut stream, timeouts) catch { fault => fail fault.failure() }
+    }
+    if !is_plain(stream) { fail vamp.core.Failure.Transient }
     let read = try stream.read_all_bytes()
+    let .Ok(raw) = move read else { fail vamp.core.Failure.Transient }
+    if !(backend is .CodeAssist) { return std.bytes.Bytes.from_vec(move raw) }
+    let inner = vamp.core.unwrap_code_assist(raw.view_of())
+    let out = std.bytes.Bytes.with_capacity(inner.len())
+    out.push_bytes(inner)
+    out
+}
+
+priv fn collect_stream(mut stream: http.HttpStream, timeouts: Timeouts) -> std.bytes.Bytes
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { vamp.core.StreamFault } {
+    let relay = Relay.collecting(vamp.store.now_ms())
+    let quiet_ms: u64 = 0
+    while !relay.is_over() { let _ = relay.pull(mut stream, mut quiet_ms, timeouts) }
+    relay.collected()?
+}
+
+/// 上流から届いた分を読む。`keepalive_ms` の間なにも届かなければ `true`。`idle_ms` を超えたら打ち切る。
+priv fn Relay.pull(mut relay: Relay, mut stream: http.HttpStream, mut quiet_ms: u64, timeouts: Timeouts) -> bool
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let step = try stream.next_chunk()
+    match move step {
+        .Ok(.Some(chunk)) => {
+            quiet_ms = 0
+            relay.push(chunk.view_of())
+        }
+        .Ok(.None) => relay.end()
+        .Err(.Request { kind: .Timeout { .. }, .. }) => {
+            quiet_ms += timeouts.keepalive_ms
+            if quiet_ms >= timeouts.idle_ms { relay.break_off(.Truncated) }
+            return true
+        }
+        .Err(_) => relay.break_off(.Truncated)
+    }
+    false
+}
+
+/// 非ストリームの応答。
+priv fn Run.relay_reply(
+    mut run: Run, hub: vamp.store.Hub, mut socket: http.Socket, mut route: vamp.store.ActiveRoute, move t: vamp.store.Ticket
+    move stream: http.HttpStream, backend: vamp.core.Backend, timeouts: Timeouts
+) -> Attempt needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let upstream = t.target.protocol
+    let content_type = if backend is .Codex { "application/json" } else { stream.header("content-type") ?? "application/json" }
+    let read = try read_reply(mut stream, backend, timeouts)
     http.HttpStream.close(move stream)
-    let raw: Option<Vec<u8>> = if readable { read.ok() } else { .None }
+    let failure: vamp.core.Failure = .Transient
+    let raw: Option<std.bytes.Bytes> = .None
+    match move read {
+        .Ok(b) => raw = .Some(move b)
+        .Err(f) => failure = f
+    }
     let usage: Option<vamp.core.TokenUsage> = .None
     let body: Option<std.bytes.Bytes> = .None
     if raw is .Some(bytes) {
         usage = vamp.core.read_usage(upstream, bytes.view_of())
-        body = if upstream == run.protocol { .Some(std.bytes.Bytes.from_vec(bytes.clone())) }
+        body = if upstream == run.protocol { .Some(bytes.clone()) }
             else { (try vamp.core.downstream_body(run.protocol, upstream, bytes.view_of(), run.info.model, vamp.store.now_ms())).ok() }
     }
     run.bill(t, usage)
     let .Some(out) = body else {
-        settle_failure(hub, mut route, move t, .Transient, usage)
-        return .Missed(.Failed(.Transient))
+        settle_failure(hub, mut route, move t, failure, usage)
+        return .Missed(.Failed(failure))
     }
     hub.succeed(route, move t, usage, vamp.store.now_ms())
     let sent = send_body(mut socket, 200, if upstream == run.protocol { content_type } else { "application/json" }, out.view_of(), run.headers)
@@ -286,30 +350,16 @@ priv fn is_event_stream(stream: http.HttpStream) -> bool {
 }
 
 /// ストリームの応答。最初の出力ができるまではヘッダも送らず、失敗すれば次の接続へ進む。
-priv fn Run.relay_stream(mut run: Run, hub: vamp.store.Hub, mut socket: http.Socket, mut route: vamp.store.ActiveRoute, move t: vamp.store.Ticket, move stream: http.HttpStream, timeouts: Timeouts) -> Attempt
+priv fn Run.relay_stream(mut run: Run, hub: vamp.store.Hub, mut socket: http.Socket, mut route: vamp.store.ActiveRoute, move t: vamp.store.Ticket, move stream: http.HttpStream, backend: vamp.core.Backend, timeouts: Timeouts) -> Attempt
     needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let relay = Relay.new(vamp.core.StreamConverter.new(run.protocol, t.target.protocol, run.info.model, run.info.include_usage, vamp.store.now_ms()))
+    let relay = Relay.new(vamp.core.StreamConverter.new(run.protocol, t.target.protocol, run.info.model, run.info.include_usage, vamp.store.now_ms()), backend)
     if !is_event_stream(stream) { relay.break_off(.Malformed) }
     let headed = false
     let connected = true
     let quiet_ms: u64 = 0
     let tx = std.bytes.Bytes.new()
     while connected && !relay.is_over() {
-        let idle = false
-        let step = try stream.next_chunk()
-        match move step {
-            .Ok(.Some(chunk)) => {
-                quiet_ms = 0
-                relay.push(chunk.view_of())
-            }
-            .Ok(.None) => relay.end()
-            .Err(.Request { kind: .Timeout { .. }, .. }) => {
-                idle = true
-                quiet_ms += timeouts.keepalive_ms
-                if quiet_ms >= timeouts.idle_ms { relay.break_off(.Truncated) }
-            }
-            .Err(_) => relay.break_off(.Truncated)
-        }
+        let idle = relay.pull(mut stream, mut quiet_ms, timeouts)
         if !headed {
             if relay.fault().is_some() { break }
             // 長い思考の間は中身がまだない。クライアントが待ちきれなくなる前に始める。

@@ -85,6 +85,11 @@ test "endpoint urls respect a versioned base url" {
         ("https://v2", .OpenAiChat, false, "https://v2/v1/chat/completions"),
         ("https://api.test", .GoogleGenAi, false, "https://api.test/v1beta/models/m-1:generateContent"),
         ("https://api.test/v1beta", .GoogleGenAi, true, "https://api.test/v1beta/models/m-1:streamGenerateContent?alt=sse"),
+        ("https://chatgpt.com/backend-api/codex/responses", .OpenAiResponses, true, "https://chatgpt.com/backend-api/codex/responses"),
+        ("https://chatgpt.com/backend-api/codex/", .OpenAiResponses, false, "https://chatgpt.com/backend-api/codex/responses"),
+        ("https://api.test/v1/messages", .AnthropicMessages, false, "https://api.test/v1/messages"),
+        ("https://code.test/v1internal", .GoogleGenAi, true, "https://code.test/v1internal:streamGenerateContent?alt=sse"),
+        ("https://code.test/v1internal", .GoogleGenAi, false, "https://code.test/v1internal:generateContent"),
     ]
     for (base, protocol, stream, want) in cases { assert endpoint_url(target_at(base, protocol, true), stream) == want }
 }

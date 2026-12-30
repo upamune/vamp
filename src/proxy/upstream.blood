@@ -116,22 +116,26 @@ priv fn resolve_target(url: http.Url, allow_private: bool) -> Vec<http.Ip> needs
 
 // ---- URL とヘッダ ----
 
-/// `base_url` に各プロトコルのパスを付ける。`base_url` が `/v1` のようなバージョンで終わっていれば、重ねない。
+/// `base_url` に各プロトコルのパスを付ける。
+///
+/// `base_url` が `/v1` のようなバージョンや、`/responses` のような完全なパスで終わっていれば、重ねない。
+/// サブスクリプション用の上流では、`vamp.core.Backend` ごとのパスを付ける。
 pub fn endpoint_url(target: vamp.store.Target, stream: bool) -> str {
-    let base = target.base_url.clone()
-    while base.ends_with("/") { base = base[..base.len() - 1].clone() }
+    let base = vamp.core.without_slashes(target.base_url)
+    let backend = vamp.core.backend_of(target.protocol, base)
+    if backend is .CodeAssist { return if stream { "$base:streamGenerateContent?alt=sse" } else { "$base:generateContent" } }
     let version = match target.protocol {
         .GoogleGenAi => "/v1beta"
         .OpenAiChat | .OpenAiResponses | .AnthropicMessages => "/v1"
     }
-    let prefix = if ends_with_version(base) { "" } else { version }
+    let prefix = if ends_with_version(base) || backend is .Codex { "" } else { version }
     let path = match target.protocol {
         .OpenAiChat => "/chat/completions"
         .OpenAiResponses => "/responses"
         .AnthropicMessages => "/messages"
         .GoogleGenAi => if stream { "/models/${target.upstream_model}:streamGenerateContent?alt=sse" } else { "/models/${target.upstream_model}:generateContent" }
     }
-    "$base$prefix$path"
+    if base.ends_with(path) { base } else { "$base$prefix$path" }
 }
 
 /// 最後の区切りが `v1`・`v4`・`v1beta` の形か。
@@ -183,14 +187,7 @@ priv fn build_request(url: str, target: vamp.store.Target, grant: Grant, move bo
             (.ApiKey, .GoogleGenAi) => ("x-goog-api-key", "")
             _ => ("authorization", "Bearer ")
         }
-        let value = std.bytes.Bytes.new()
-        value.push_str(prefix)
-        value.push_bytes(s.expose_bytes())
-        let text = value.into_str_lossy()
-        let added = try r.with_header(name, text)
-        let spent = text.into_bytes()
-        spent.zeroize()
-        r = added?
+        r = with_secret_header(move r, name, prefix, s.expose_bytes())?
     }
     r
 }
@@ -226,16 +223,95 @@ pub fn open_upstream(target: vamp.store.Target, move grant: Grant, move body: st
     defer http.internal.zeroize_client_request(mut request)
     let config = http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: if stream { .None } else { .Some(MAX_REPLY_BODY) } }
     if move channel is .Some(fd) { return http.HttpStream.open_fd(move fd, request, config) catch { e => fail send_error(e) } }
+    send_checked(url, request, target.allow_private_host, config, timeouts.connect_ms)?
+}
+
+/// 名前解決・検査・接続・送信。外へ出る通信はすべてここを通る。
+priv fn send_checked(url: str, request: http.ClientRequest, allow_private: bool, config: http.StreamConfig, connect_ms: u64) -> http.HttpStream
+    needs { http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SendError } {
     let parsed = http.parse_url(url) ?? fail SendError.Refused(.InvalidUrl)
-    let addresses = resolve_target(parsed, target.allow_private_host) catch {
+    let addresses = resolve_target(parsed, allow_private) catch {
         EgressError.Unresolved => fail SendError.Unreachable
         why => fail SendError.Refused(why)
     }
-    let deadline = std.sys.Clock.now() + timeouts.connect_ms * 1_000_000
+    let deadline = std.sys.Clock.now() + connect_ms * 1_000_000
     let fd = dial(addresses, parsed.port, deadline)?
     if parsed.scheme is .Http { return http.HttpStream.open_fd(move fd, request, config) catch { e => fail send_error(e) } }
     let secured = start_tls(move fd, parsed.host, deadline)?
     http.HttpStream.open_tls(move secured, request, config) catch { e => fail send_error(e) }
+}
+
+/// 認証サーバーなどの応答。本文に秘密値を含む。
+pub linear struct SecretReply { pub status: u16, priv body: std.crypto.Secret<std.bytes.Bytes> }
+
+pub fn SecretReply.into_body(move r: SecretReply) -> std.crypto.Secret<std.bytes.Bytes> {
+    let SecretReply { body, .. } = move r
+    move body
+}
+
+/// 認証サーバーの応答の大きさの上限。
+priv const MAX_SECRET_REPLY: u64 = 262_144
+
+/// 認証サーバーなどに 1 回だけ POST し、応答全体を読む。推論と同じ送信先の検査を通り、リダイレクトは追わない。
+///
+/// `body` は送った後に消す。`bearer` があれば `authorization` ヘッダに入れる。
+pub fn post_secret(url: str, content_type: str, move body: std.crypto.Secret<std.bytes.Bytes>, bearer: Option<[u8]>, allow_private: bool, timeouts: Timeouts) -> SecretReply
+    needs { http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SendError } {
+    let copy = std.bytes.Bytes.with_capacity(body.expose_bytes().len())
+    copy.push_bytes(body.expose_bytes())
+    std.crypto.Secret.wipe(move body)
+    let built = try secret_request(url, content_type, move copy, bearer, timeouts)
+    let .Ok(request) = move built else { fail SendError.BadCredential }
+    defer http.internal.zeroize_client_request(mut request)
+    let config = http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: .Some(MAX_SECRET_REPLY) }
+    let stream = send_checked(url, request, allow_private, config, timeouts.connect_ms)?
+    let status = stream.status()
+    // 伸長で写しが残らないように、先に容量を確保する。
+    let out = std.bytes.Bytes.with_capacity(MAX_SECRET_REPLY)
+    let whole = false
+    loop {
+        let step = try stream.next_chunk()
+        match move step {
+            .Ok(.Some(chunk)) => {
+                if out.len() + chunk.len() > MAX_SECRET_REPLY { break }
+                out.push_bytes(chunk.view_of())
+                chunk.zeroize()
+            }
+            .Ok(.None) => {
+                whole = true
+                break
+            }
+            .Err(_) => break
+        }
+    }
+    http.HttpStream.close(move stream)
+    let read = std.crypto.Secret.from_mut(mut out)
+    if !whole {
+        std.crypto.Secret.wipe(move read)
+        fail SendError.Unreachable
+    }
+    SecretReply { status, body: move read }
+}
+
+priv fn secret_request(url: str, content_type: str, move body: std.bytes.Bytes, bearer: Option<[u8]>, timeouts: Timeouts) -> http.ClientRequest fails { http.InvalidHeader } {
+    let r = http.ClientRequest.post(url).with_bytes_body(body.into_vec()).with_timeout(http.ClientTimeout {
+        connect_ms: timeouts.connect_ms, headers_ms: timeouts.stream_head_ms, total_ms: 0, idle_ms: timeouts.idle_ms
+    })
+    r = r.with_header("content-type", content_type)?.with_header("accept", "application/json")?.with_header("accept-encoding", "identity")?.with_header("user-agent", "vamp")?
+    if bearer is .Some(token) { r = with_secret_header(move r, "authorization", "Bearer ", token)? }
+    r
+}
+
+/// 途中で作った文字列を消しながら、秘密値をヘッダに入れる。
+priv fn with_secret_header(move r: http.ClientRequest, name: str, prefix: str, secret: [u8]) -> http.ClientRequest fails { http.InvalidHeader } {
+    let value = std.bytes.Bytes.with_capacity(prefix.len() + secret.len())
+    value.push_str(prefix)
+    value.push_bytes(secret)
+    let text = value.into_str_lossy()
+    let added = try r.with_header(name, text)
+    let spent = text.into_bytes()
+    spent.zeroize()
+    added?
 }
 
 /// 非ストリームの応答の大きさの上限。

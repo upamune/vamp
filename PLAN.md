@@ -303,6 +303,18 @@ upamune/vamp/
 - **ファイルの分割**　`src/core/protocol.blood` を `protocol_request`・`protocol_response`・`protocol_stream` に分け、ヘッダ解析を `upstream_headers` に置く。`src/proxy/` に `auth` と `reply` を加える。
 - **テストの依存**　HTTPS のモック上流のため、`tls.io` を `test_deps` に加える。
 
+### Phase 4 で決めた差異
+
+- **上流の種類**　Codex・Code Assist・`claude` コマンドの違いは、プロトコルと `base_url` から決まる `vamp.core.Backend` で表す。DB に列を加えない。
+- **トークンの世代**　401 を受けたら、送ったトークンのハッシュを保存済みのものと比べ、すでに変わっていれば更新しない。同じ認証情報の更新は `SingleFlight` で 1 回にまとめる。
+- **ログインのセッション**　`SecureMap` は線形値を持てないので、`Mutex` の下の一覧に最大 16 件、15 分まで保持する。再起動すると失われる。`state` が違うコールバックではセッションを消さない。
+- **Device Code**　対応するのは Codex 独自の手順だけ。RFC 8628 の汎用の手順は使う相手がないので作らない。Claude のブラウザログインも作らず、`setup-token` とインポートだけにする。
+- **公式クライアントを装わない**　`User-Agent` は `vamp` とし、公式 CLI のシステムプロンプトも付けない。上流が断ることはありうる。Google の OAuth クライアント ID とシークレットは埋め込まず、設定で渡す。
+- **Codex の制限**　常にストリームで受け、非ストリームのクライアントには 1 つの応答にまとめて返す。出力長や `temperature` など、受け付けない項目は取り除く。
+- **`claude` コマンド**　1 リクエストごとに起動し、接続済みのソケットの対で HTTP として応答する。ツールは MCP サーバーとして見せるだけで、コマンドには実行させない。複数ターンの会話は 1 つの文章にまとめる。`stop_sequences` やツールの強制指定があれば別の接続を試す。追加料金の枠に入ったら 429 とする。
+- **Phase 3 の不具合の修正**　非ストリームの応答がすべて `Content-Length: 0` になっていた。本文を書く前に長さを確定していたため。結合テストの共通部分で、長さと本文の一致を毎回確かめる。
+- **ファイルの分割**　`src/auth/` に `manager`・`login`・`import`・`claude_cli`・`cli_protocol`、`src/core/` に `backend` を加える。プロキシを通す結合テストは、モックを共有するため `src/proxy/subscription_tests.blood` に置く。
+
 ---
 
 ## 8. 段階的実装ロードマップ（`main` へ順次プッシュ）

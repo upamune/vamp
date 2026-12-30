@@ -587,7 +587,11 @@ pub fn read_fault(body: [u8]) -> UpstreamFault {
     if is_quota_code(str_of(details, "error_code")) { out.quota_exhausted = true }
     for i in 0..details.len() {
         if !details.is_array() { break }
-        if details.at_view(i) is .Some(d) && parse_seconds(str_of(d, "retryDelay")) is .Some(ms) { out.retry_after_ms = .Some(ms) }
+        let .Some(d) = details.at_view(i) else { continue }
+        if parse_seconds(str_of(d, "retryDelay")) is .Some(ms) { out.retry_after_ms = .Some(ms) }
+        // Code Assist は、日ごとの枠を使い切ったことと解除までの時間をここで知らせる。
+        if str_of(d, "reason") == "QUOTA_EXHAUSTED" { out.quota_exhausted = true }
+        if present(d, "metadata") is .Some(m) && parse_duration(str_of(m, "quotaResetDelay")) is .Some(ms) { out.retry_after_ms = .Some(ms) }
     }
     out
 }

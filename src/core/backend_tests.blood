@@ -1,0 +1,73 @@
+/// サブスクリプション用の上流に合わせた本文のテスト。
+namespace vamp.core
+
+test "the backend follows from the protocol and the base url" {
+    assert backend_of(.OpenAiResponses, "https://chatgpt.com/backend-api/codex/responses") == .Codex
+    assert backend_of(.OpenAiResponses, "https://chatgpt.com/backend-api/codex/") == .Codex
+    assert backend_of(.OpenAiResponses, "https://api.openai.com/v1") == .Standard
+    assert backend_of(.OpenAiChat, "https://chatgpt.com/backend-api/codex") == .Standard
+    assert backend_of(.GoogleGenAi, "https://cloudcode-pa.googleapis.com/v1internal") == .CodeAssist
+    assert backend_of(.GoogleGenAi, "https://generativelanguage.googleapis.com") == .Standard
+    assert backend_of(.AnthropicMessages, CLAUDE_CLI_ORIGIN) == .ClaudeCli
+    assert backend_of(.AnthropicMessages, "https://api.anthropic.com") == .Standard
+}
+
+priv fn fitted(backend: Backend, body: str) -> str {
+    match move (try fit_backend(backend, body.clone().into_bytes())) {
+        .Ok(b) => b.into_str_lossy()
+        .Err(ProtocolError.Malformed(field)) => "malformed $field"
+        .Err(ProtocolError.Unsupported(field)) => "unsupported $field"
+    }
+}
+
+test "codex bodies always stream, are never stored and keep other fields as they are" {
+    assert fitted(.Codex, "{\"model\":\"m\",\"stream\":false,\"store\":true,\"temperature\":1,\"max_output_tokens\":5,\"input\":[1.50]}") == "{\"model\":\"m\",\"input\":[1.50],\"stream\":true,\"store\":false}"
+    assert fitted(.Codex, "{\"input\":\"a\\u00e9\"}") == "{\"input\":[{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"a\\u00e9\"}]}],\"stream\":true,\"store\":false}"
+    assert fitted(.Codex, "[]") == "malformed body"
+    assert fitted(.Standard, "{ \"x\" : 1 }") == "{ \"x\" : 1 }"
+}
+
+test "code assist wraps requests and unwraps replies" {
+    assert code_assist_body("{\"contents\":[]}", "m", "p")?.into_str_lossy() == "{\"model\":\"m\",\"project\":\"p\",\"request\":{\"contents\":[]}}"
+    assert code_assist_body("{}", "m", "")?.into_str_lossy() == "{\"model\":\"m\",\"request\":{}}"
+    assert std.text.from_utf8_slice(unwrap_code_assist("{\"traceId\":\"t\",\"response\":{\"a\":1}}"))? == "{\"a\":1}"
+    for same in ["{\"error\":{}}", "not json", "", "{\"response\":"] { assert std.text.from_utf8_slice(unwrap_code_assist(same))? == same }
+}
+
+test "a collected response keeps its own output when it has one" {
+    let c = ResponseCollector.new()
+    c.feed("{\"type\":\"response.output_item.done\",\"item\":{\"id\":\"x\"}}")
+    assert (try c.finish()).is_err()
+    let filled = c.clone()
+    c.feed("{\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"output\":[]}}")
+    assert c.finish()?.into_str_lossy() == "{\"id\":\"r\",\"output\":[{\"id\":\"x\"}]}"
+    filled.feed("{\"type\":\"response.incomplete\",\"response\":{\"id\":\"r\",\"output\":[{\"id\":\"y\"}]}}")
+    assert filled.finish()?.into_str_lossy() == "{\"id\":\"r\",\"output\":[{\"id\":\"y\"}]}"
+}
+
+test "code assist quota errors carry their reset" {
+    let f = read_fault("{\"error\":{\"code\":429,\"status\":\"RESOURCE_EXHAUSTED\",\"details\":[{\"reason\":\"QUOTA_EXHAUSTED\",\"metadata\":{\"quotaResetDelay\":\"1h1m1.5s\"}}]}}")
+    assert f.quota_exhausted && f.retry_after_ms == .Some(3_661_500)
+    assert !read_fault("{\"error\":{\"details\":[{\"reason\":\"RATE_LIMIT_EXCEEDED\"}]}}").quota_exhausted
+}
+
+/// 任意の入力で止まらず、成功したら正しい JSON を返す。
+priv fn fitting_is_total(mut t: std.Tape) -> bool {
+    let keys = ["model", "input", "stream", "store", "tools", "tool_choice", "stop_sequences", "temperature", "response", "x\\u0041"]
+    let body = "{"
+    for i in 0..t.uint_span(0, 6) {
+        let value = ["1", "\"a\"", "[{\"type\":\"b\"}]", "{\"type\":\"any\"}", "null", "tru"][t.pick(6)].clone()
+        body = "$body${if i > 0 { "," } else { "" }}\"${keys[t.pick(keys.len())]}\":$value"
+    }
+    let text = if t.pick(4) == 0 { t.utf8(40) } else { "$body}" }
+    for backend in [Backend.Codex, Backend.ClaudeCli, Backend.CodeAssist] { let _ = try fit_backend(backend, text.clone().into_bytes()) }
+    let _ = unwrap_code_assist(text)
+    let made = try fit_backend(.Codex, text.clone().into_bytes())
+    if move made is .Ok(b) { (try std.json.Value.parse_bytes(b.view_of())).is_ok() } else { true }
+}
+
+test "fitting arbitrary bodies never traps" (seed: u64, mut t: std.Tape) { assert fitting_is_total(mut t) }
+
+test "fitting arbitrary bodies never traps (200 trials)" {
+    verify.property(seed: 44, trials: 200) { mut t => fitting_is_total(mut t) }
+}

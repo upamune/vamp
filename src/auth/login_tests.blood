@@ -1,0 +1,183 @@
+/// ログインの手順と、トークンの更新のテスト。認証サーバーはすべてループバックのモック。
+namespace vamp.auth
+
+priv const TOKENS: str = "{\"access_token\":\"dummy-access\",\"refresh_token\":\"dummy-refresh\",\"expires_in\":3600}"
+
+/// `port` の認証サーバーを使う設定。
+priv fn mock_config(port: u16) -> AuthConfig {
+    let base = "http://127.0.0.1:$port"
+    AuthConfig {
+        codex: codex_client_at("https://codex.test", base), claude: claude_client_at("https://claude.test", "$base/token")
+        gemini: gemini_client_at("https://gemini.test", "https://accounts.test/auth", "$base/token", "dummy-client", "dummy-secret")
+        network: Network { allow_private_host: true, timeouts: vamp.proxy.Timeouts { connect_ms: 2_000, stream_head_ms: 10_000, idle_ms: 5_000 } }
+    }
+}
+
+priv fn query_of(url: str, key: str) -> str { (try std.url.query_param(url[(url.find("?") ?? 0) + 1..], key)).ok() ?? "" }
+
+/// 認証サーバーが `replies` を順に返す間に `body` を実行し、届いたリクエストを返す。
+@inline
+priv fn with_issuer(replies: Vec<str>, body: (AuthManager) -> () fails E) -> Vec<str>
+    needs { sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, sql.Error, vamp.store.VaultError, E } {
+    let mock = vamp.proxy.Mock.open()?
+    defer vamp.proxy.close_mock(move mock)
+    let _ = vamp.store.migrate()?
+    let m = AuthManager.new(vamp.store.Vault.from_text(TEST_KEY)?, mock_config(mock.port()?))
+    defer m.close()
+    scope {
+        let issuer = fork { vamp.proxy.run_mock(mock, replies) }
+        defer std.tasks.Task.cancel(move issuer)
+        body(m)?
+    }
+    mock.requests()
+}
+
+test "a browser login exchanges its code once and stores encrypted tokens" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { sql.sqlite.MemoryWith(vamp.store.memory_options()), http.DnsLookup, http.TlsNone } {
+            let challenge = ""
+            let seen = with_issuer([vamp.proxy.reply(200, TOKENS)]) { m =>
+                let p = m.start_browser_login(.Codex, "codex-1", "")?
+                challenge = query_of(p.url, "code_challenge")
+                let state = query_of(p.url, "state")
+                // 違う `state` では終わらず、正しいコールバックは後からでも使える。
+                assert (try m.complete_browser_login(p.session_id, Callback.new("code-1", "wrong"), BY)) == .Err(.StateMismatch)
+                assert (try m.complete_browser_login("unknown", Callback.new("code-1", state), BY)) == .Err(.UnknownSession)
+                assert (try m.poll_device_login(p.session_id, BY)) == .Err(.UnknownSession)
+                let info = m.complete_browser_login(p.session_id, Callback.new("code-1", state), BY)?
+                assert info.ref_id == "codex-1" && info.renewable
+                // 使い終えたセッションは再利用できない。
+                assert (try m.complete_browser_login(p.session_id, Callback.new("code-1", state), BY)) == .Err(.UnknownSession)
+                assert stored_text(m, "codex-1", "https://codex.test/x")? == "dummy-access dummy-refresh "
+            }?
+            assert seen.len() == 1 && seen[0].starts_with("POST /oauth/token HTTP/1.1\r\n")
+            let form = vamp.proxy.body_of(seen[0])
+            assert std.url.query_param(form, "grant_type")? == "authorization_code" && std.url.query_param(form, "code")? == "code-1"
+            assert std.url.query_param(form, "redirect_uri")? == "http://localhost:1455/auth/callback"
+            assert code_challenge(std.url.query_param(form, "code_verifier")?) == challenge
+        }
+    }
+}
+
+test "a refused code ends the login" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { sql.sqlite.MemoryWith(vamp.store.memory_options()), http.DnsLookup, http.TlsNone } {
+            let seen = with_issuer([vamp.proxy.reply(400, "{\"error\":\"invalid_grant\"}")]) { m =>
+                let p = m.start_browser_login(.Gemini, "g", "http://127.0.0.1:40000/oauth2callback")?
+                assert query_of(p.url, "access_type") == "offline"
+                assert (try m.complete_browser_login(p.session_id, Callback.new("c", query_of(p.url, "state")), BY)) == .Err(.Denied)
+                assert m.login_count(vamp.store.now_ms()) == 0
+            }?
+            assert vamp.proxy.body_of(seen[0]).contains("client_secret=dummy-secret")
+        }
+    }
+}
+
+test "logins expire, are limited and can be cancelled" {
+    provide { std.sys.Host } {
+        let m = AuthManager.new(vamp.store.Vault.from_text(TEST_KEY)?, mock_config(9))
+        defer m.close()
+        assert (try m.start_browser_login(.Claude, "c", "")) == .Err(.NotConfigured)
+        for bad in ["https://evil.test/cb", "http://127.0.0.1.evil.test/cb", "http://10.0.0.1:80/cb", "http://127.0.0.1:80/cb?x=1"] {
+            assert (try m.start_browser_login(.Codex, "c", bad)) == .Err(.InvalidRequest)
+        }
+        assert (try m.start_browser_login(.Codex, "bad id", "")) == .Err(.InvalidRequest)
+        let first = m.start_browser_login(.Codex, "c", "")?
+        for _ in 1..MAX_LOGINS { let _ = m.start_browser_login(.Codex, "c", "")? }
+        assert (try m.start_browser_login(.Codex, "c", "")) == .Err(.TooManySessions)
+        assert m.cancel_login(first.session_id) && !m.cancel_login(first.session_id)
+        assert m.login_count(vamp.store.now_ms()) == MAX_LOGINS - 1
+        assert m.login_count(vamp.store.now_ms() + LOGIN_TTL_MS) == 0
+    }
+}
+
+test "a device login waits for approval and stores encrypted tokens" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.sys.Clock.Test, sql.sqlite.MemoryWith(vamp.store.memory_options()), http.DnsLookup, http.TlsNone } {
+            let replies: Vec<str> = [
+                vamp.proxy.reply(200, "{\"device_auth_id\":\"dev-1\",\"user_code\":\"ABCD-1234\",\"interval\":\"1\"}"), vamp.proxy.reply(403, "{}")
+                vamp.proxy.reply(200, "{\"authorization_code\":\"code-9\",\"code_challenge\":\"x\",\"code_verifier\":\"verifier-9\"}"), vamp.proxy.reply(200, TOKENS)
+            ]
+            let seen = with_issuer(replies) { m =>
+                let p = m.start_device_login(.Codex, "codex-1")?
+                assert p.user_code == "ABCD-1234" && p.url.ends_with("/codex/device") && p.poll_interval_ms == 1_000
+                assert !"$p".contains("dev-1")
+                // 間隔を空けずに呼んでも、問い合わせない。
+                assert (try m.poll_device_login(p.session_id, BY)) is .Ok(.Pending(_))
+                std.sys.Clock.Test.advance(std.time.millis(1_050))
+                assert (try m.poll_device_login(p.session_id, BY)) is .Ok(.Pending(_))
+                std.sys.Clock.Test.advance(std.time.millis(1_050))
+                assert m.poll_device_login(p.session_id, BY)? is .Done(_)
+                assert (try m.poll_device_login(p.session_id, BY)) == .Err(.UnknownSession)
+                assert stored_text(m, "codex-1", "https://codex.test")? == "dummy-access dummy-refresh "
+            }?
+            assert seen.len() == 4
+            assert seen[0].starts_with("POST /api/accounts/deviceauth/usercode ") && seen[1].starts_with("POST /api/accounts/deviceauth/token ")
+            assert vamp.proxy.body_of(seen[1]) == "{\"device_auth_id\":\"dev-1\",\"user_code\":\"ABCD-1234\"}"
+            assert std.url.query_param(vamp.proxy.body_of(seen[3]), "code_verifier")? == "verifier-9"
+            assert std.url.query_param(vamp.proxy.body_of(seen[3]), "redirect_uri")?.ends_with("/deviceauth/callback")
+        }
+    }
+}
+
+// ---- 更新 ----
+
+priv fn save_dummy(m: AuthManager, access: str, refresh: str, expires_at_ms: Option<u64>) needs { sql.Db, std.sys.Random } fails { OAuthError } {
+    let t = TokenSet { access: secret_copy(access), refresh: secret_copy(refresh), info: vamp.store.OAuthInfo { expires_at_ms, account_id: "acct", scope: "s" } }
+    defer t.wipe()
+    let _ = save_tokens(m, .Codex, "openai", "codex-1", t, BY)?
+}
+
+/// `count` 個のタスクから同時に更新し、成功した数を返す。
+priv fn renew_together(m: AuthManager, version: u64, count: u64) -> u64 needs { sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, http.Tls, std.tasks.Tasks } {
+    let done = 0
+    scope {
+        let calls = Vec.new_linear<std.tasks.Task<bool, std.tasks.NoError>>()
+        for _ in 0..count { calls.push_linear(fork { (try m.renew("codex-1", "https://codex.test/x", version)).is_ok() }) }
+        Vec.drain_with<std.tasks.Task<bool, std.tasks.NoError>>(move calls) { move c => if std.tasks.Task.join_ok(move c) { done += 1 } }
+    }
+    done
+}
+
+test "simultaneous renewals reach the token endpoint once and all succeed" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("vamp-auth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("vamp/vamp.db")?
+        vamp.store.prepare_database(path)?
+        provide { sql.sqlite.Open(path, vamp.store.open_options()), http.DnsLookup, http.TlsNone } {
+            vamp.store.configure_session()?
+            // 2 回目の問い合わせがあれば失敗する。
+            let replies: Vec<str> = [vamp.proxy.reply(200, TOKENS).replace("\r\n\r\n", "\r\n\r\nPAUSE"), vamp.proxy.reply(400, "{}")]
+            let seen = with_issuer(replies) { m =>
+                save_dummy(m, "old", "old-refresh", .None)?
+                let version = vamp.proxy.token_version("old")
+                assert renew_together(m, version, 8) == 8
+                // 後から古いトークンで 401 を受けたリクエストも、更新し直さない。
+                m.renew("codex-1", "https://codex.test/x", version)?
+                assert stored_text(m, "codex-1", "https://codex.test/x")? == "dummy-access dummy-refresh acct"
+            }?
+            assert seen.len() == 1
+        }
+        let raw = std.sys.Fs.read(path)?
+        assert !std.text.from_utf8_lossy(raw).contains("dummy-access")
+    }
+}
+
+test "a failed renewal keeps the stored tokens" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { sql.sqlite.MemoryWith(vamp.store.memory_options()), http.DnsLookup, http.TlsNone } {
+            let seen = with_issuer([vamp.proxy.reply(400, "{}"), vamp.proxy.reply(503, "{}"), vamp.proxy.reply(200, "{}"), vamp.proxy.reply_with(307, "", "location: http://127.0.0.1:1/\r\n")]) { m =>
+                save_dummy(m, "old", "old-refresh", .None)?
+                let version = vamp.proxy.token_version("old")
+                for why in [OAuthError.Denied, OAuthError.Unreachable, OAuthError.BadReply, OAuthError.Unreachable] {
+                    assert (try m.renew("codex-1", "https://codex.test", version)) == .Err(why)
+                }
+                assert (try m.renew("codex-1", "https://other.test", version)) == .Err(.NotConfigured)
+                assert (try m.renew("missing", "https://codex.test", version)) == .Err(.Storage)
+                assert stored_text(m, "codex-1", "https://codex.test")? == "old old-refresh acct"
+            }?
+            assert seen.len() == 4
+        }
+    }
+}

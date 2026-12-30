@@ -27,6 +27,7 @@ pub fn read_limits(headers: [HeaderField], now_ms: u64) -> UpstreamLimits {
     let groups: Vec<LimitGroup> = []
     let short = Window {}
     let weekly = Window {}
+    let codex: [Window; 2] = [Window {}, Window {}]
     for h in headers {
         let name = h.name.ascii_lower_str()
         let value: view str = h.value.trim_view()
@@ -41,8 +42,14 @@ pub fn read_limits(headers: [HeaderField], now_ms: u64) -> UpstreamLimits {
         }
         else if (try name.strip_prefix("anthropic-ratelimit-")) is .Ok(rest) { note_suffix(mut groups, rest, value, now_ms) }
         else if (try name.strip_prefix("x-ratelimit-")) is .Ok(rest) { note_prefix(mut groups, rest, value, now_ms) }
-        else if (try name.strip_prefix("x-codex-primary-")) is .Ok(part) { short.read_codex(part, value, now_ms) }
-        else if (try name.strip_prefix("x-codex-secondary-")) is .Ok(part) { weekly.read_codex(part, value, now_ms) }
+        else if (try name.strip_prefix("x-codex-primary-")) is .Ok(part) { codex[0].read_codex(part, value, now_ms) }
+        else if (try name.strip_prefix("x-codex-secondary-")) is .Ok(part) { codex[1].read_codex(part, value, now_ms) }
+    }
+    // 契約によっては、1 つ目の枠が週次になる。長さが分からなければ、1 つ目を 5 時間、2 つ目を週次とみなす。
+    for i in 0..2 {
+        let w = codex[i]
+        if w.used_permille.is_none() { continue }
+        if (w.minutes ?? if i == 0 { 0 } else { WEEKLY_MIN_MINUTES }) >= WEEKLY_MIN_MINUTES { weekly = w } else { short = w }
     }
     out.reset_at_ms = if retry.is_some() { retry } else { latest_reset(groups) }
     out.short_quota = short.finish(now_ms, SHORT_WINDOW_MS)
@@ -59,8 +66,12 @@ pub fn parse_retry_after(value: view str, now_ms: u64) -> Option<u64> {
 
 // ---- 利用枠 ----
 
+/// `minutes` は枠の長さ。Codex だけが返す。
 @derive(Copy)
-priv struct Window { priv used_permille: Option<u16> = .None, priv resets_at_ms: Option<u64> = .None }
+priv struct Window { priv used_permille: Option<u16> = .None, priv resets_at_ms: Option<u64> = .None, priv minutes: Option<u64> = .None }
+
+/// これより長い枠を週次として扱う。
+priv const WEEKLY_MIN_MINUTES: u64 = 1_440
 
 /// `utilization` は 0 から 1 の小数、`reset` は時刻。
 priv fn Window.read(mut w: Window, part: str, value: view str, now_ms: u64) {
@@ -71,6 +82,7 @@ priv fn Window.read(mut w: Window, part: str, value: view str, now_ms: u64) {
 /// ChatGPT は百分率と、時刻か残り秒数で返す。
 priv fn Window.read_codex(mut w: Window, part: str, value: view str, now_ms: u64) {
     if part == "used-percent" { w.used_permille = share_permille(value, 10.0) }
+    if part == "window-minutes" { w.minutes = parse_count(value) }
     if part == "reset-at" { w.resets_at_ms = parse_reset(value, now_ms) }
     if part == "reset-after-seconds" && parse_seconds(value) is .Some(ms) { w.resets_at_ms = .Some(after(now_ms, ms)) }
 }

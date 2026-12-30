@@ -1,0 +1,195 @@
+/// サブスクリプション用の上流に特有の本文。公開 API と同じ形式を包んだり、一部の項目を制限したりする。
+///
+/// どの上流かは `base_url` だけで決める。設定と食い違う別の指定は持たない。
+namespace vamp.core
+
+@derive(Copy, Eq, Show)
+pub enum Backend {
+    /// 公開 API と同じ。
+    Standard
+    /// ChatGPT の `/backend-api/codex`。ストリームでしか返さず、会話を保存しない。
+    Codex
+    /// Gemini CLI が使う Code Assist の `/v1internal`。本文を `request` と `response` で包む。
+    CodeAssist
+    /// 手元の `claude` コマンド。プロキシの内側のブリッジが受け取る。
+    ClaudeCli
+}
+
+/// `claude` コマンドの接続を表す送信先。名前解決できないので、ブリッジを通さずに外へ送ることはない。
+pub const CLAUDE_CLI_ORIGIN: str = "https://claude-cli.invalid"
+
+pub fn backend_of(protocol: WireProtocol, base_url: str) -> Backend {
+    let base = without_slashes(base_url)
+    match protocol {
+        .OpenAiResponses => if base.ends_with("/codex") || base.ends_with("/codex/responses") { .Codex } else { .Standard }
+        .GoogleGenAi => if base.ends_with("/v1internal") { .CodeAssist } else { .Standard }
+        .AnthropicMessages => if base == CLAUDE_CLI_ORIGIN { .ClaudeCli } else { .Standard }
+        .OpenAiChat => .Standard
+    }
+}
+
+/// 末尾の `/` を除く。
+pub fn without_slashes(url: str) -> str {
+    let end = url.len()
+    while end > 0 && url.byte(end - 1) == 47 { end -= 1 }
+    url[..end].clone()
+}
+
+/// 上流の制限に合わせた本文。表せない項目があれば失敗するので、別の接続を試せる。
+///
+/// Code Assist の包みは認証情報で決まる値を含むので、送る直前に `code_assist_body` で付ける。
+pub fn fit_backend(backend: Backend, move body: std.bytes.Bytes) -> std.bytes.Bytes fails { ProtocolError } {
+    try {
+        match backend {
+            .Standard | .CodeAssist => move body
+            .Codex => codex_body(body.view_of())?
+            .ClaudeCli => {
+                check_cli_body(std.json.Cursor.new(body.view_of()))?
+                move body
+            }
+        }
+    } catch {
+        std.json.Bad { .. } => fail ProtocolError.Malformed("body")
+        ProtocolError.Malformed(field) => fail ProtocolError.Malformed(field)
+        ProtocolError.Unsupported(field) => fail ProtocolError.Unsupported(field)
+    }
+}
+
+/// `claude` コマンドに渡す手段がなく、無視すると出力が変わる項目を断る。
+priv fn check_cli_body(root: std.json.Cursor) fails { std.json.Bad, ProtocolError } {
+    if root.opt_field("stop_sequences")? is .Some(found) {
+        let list = found
+        if list.next_elem()?.is_some() { fail ProtocolError.Unsupported("stop_sequences") }
+    }
+    if root.opt_field("tool_choice")? is .Some(choice) {
+        let kind = choice.opt_str("type")? ?? ""
+        if kind != "auto" && kind != "none" { fail ProtocolError.Unsupported("tool_choice") }
+    }
+    if root.opt_field("tools")? is .Some(found) {
+        let list = found
+        while list.next_elem()? is .Some(tool) {
+            // 提供元が実行するツールは、クライアントのツールとして渡せない。
+            if (tool.opt_str("type")? ?? "custom") != "custom" { fail ProtocolError.Unsupported("tools") }
+        }
+    }
+}
+
+/// Codex が受け付けず、なくても会話が成り立つ項目。出力の長さの指定は効かなくなる。
+priv const CODEX_DROPPED: [str; 7] = ["max_output_tokens", "temperature", "top_p", "metadata", "user", "safety_identifier", "prompt_cache_retention"]
+
+priv fn is_dropped(name: str) -> bool {
+    for d in CODEX_DROPPED { if name == d { return true } }
+    false
+}
+
+priv fn codex_body(body: [u8]) -> std.bytes.Bytes fails { std.json.Bad } {
+    let w = std.json.Writer.with_capacity(body.len() + 64)
+    w.begin_object()
+    let c = std.json.Cursor.new(body)
+    while c.next_field()? is .Some(f) {
+        let name = std.text.from_utf8_slice(f.key_raw) ?? ""
+        if name == "stream" || name == "store" || is_dropped(name) { continue }
+        if name == "input" && f.value.kind()? is .Str {
+            // 文字列の省略形は受け付けない。
+            w.key("input")
+            w.array { mut w =>
+                w.object { mut w =>
+                    w.field_str("type", "message")
+                    w.field_str("role", "user")
+                    w.field_array("content") { mut w =>
+                        w.object { mut w =>
+                            w.field_str("type", "input_text")
+                            w.key("text")
+                            w.raw(text_of(f.value.raw()?))?
+                        }
+                    }
+                }
+            }
+            continue
+        }
+        w.field_raw(name, text_of(f.value.raw()?))?
+    }
+    w.field_bool("stream", true)
+    w.field_bool("store", false)
+    w.end_object()
+    w.finish_bytes()
+}
+
+priv fn text_of(raw: [u8]) -> str { std.text.from_utf8_slice(raw) ?? "" }
+
+/// Code Assist の形に包む。`project` は課金先で、なければ空。`body` は `upstream_body` が作った正しい JSON。
+pub fn code_assist_body(body: [u8], model: str, project: str) -> std.bytes.Bytes fails { std.json.Bad } {
+    let w = std.json.Writer.with_capacity(body.len() + 128)
+    w.object { mut w =>
+        w.field_str("model", model)
+        if !project.is_empty() { w.field_str("project", project) }
+        w.field_raw("request", text_of(std.json.Cursor.new(body).raw()?))?
+    }
+    w.finish_bytes()
+}
+
+/// Code Assist の応答から、公開 API と同じ形の部分を取り出す。包まれていなければ（エラーなど）そのまま返す。
+pub fn unwrap_code_assist(body: [u8]) -> [u8] from { body } {
+    let found = try { std.json.Cursor.new(body).opt_field("response")? } catch { std.json.Bad { .. } => .None }
+    let .Some(inner) = found else { return body }
+    try { inner.raw()? } catch { std.json.Bad { .. } => body }
+}
+
+// ---- ストリームの集約 ----
+
+/// 集めるイベントの本文の合計の上限。
+priv const MAX_COLLECTED_BODY: u64 = 67_108_864
+
+/// Codex のストリームを、非ストリームの応答 1 つにまとめる。障害と終わりの判定は `StreamConverter` に任せる。
+pub struct ResponseCollector {
+    priv items: Vec<str> = []
+    priv size: u64 = 0
+    priv response: str = ""
+}
+
+pub fn ResponseCollector.new() -> ResponseCollector { ResponseCollector {} }
+
+pub fn ResponseCollector.feed(mut c: ResponseCollector, data: str) {
+    c.size = c.size.saturating_add(data.len())
+    // 上限を超えたら最後の応答も受け取らず、`finish` で失敗させる。
+    if c.size > MAX_COLLECTED_BODY { return }
+    // 読めないイベントは `StreamConverter` も無視する。
+    let _ = try c.read_event(std.json.Cursor.new(data))
+}
+
+priv fn ResponseCollector.read_event(mut c: ResponseCollector, root: std.json.Cursor) fails { std.json.Bad } {
+    match root.opt_str("type")? ?? "" {
+        "response.output_item.done" => if root.opt_field("item")? is .Some(item) { c.items.push(text_of(item.raw()?)) }
+        "response.completed" | "response.incomplete" => if root.opt_field("response")? is .Some(r) { c.response = text_of(r.raw()?) }
+        _ => {}
+    }
+}
+
+/// まとめた応答。最後のイベントが届いていなければ `Truncated`。
+pub fn ResponseCollector.finish(c: ResponseCollector) -> std.bytes.Bytes fails { StreamFault } {
+    if c.response.is_empty() { fail StreamFault.Truncated }
+    try { with_items(c.response, c.items)? } catch { std.json.Bad { .. } => fail StreamFault.Malformed }
+}
+
+/// 最後のイベントの `output` が空のことがある。そのときは途中のイベントで届いた項目を入れる。
+priv fn with_items(response: str, items: [str]) -> std.bytes.Bytes fails { std.json.Bad } {
+    let filled = false
+    if std.json.Cursor.new(response).opt_field("output")? is .Some(found) {
+        let list = found
+        filled = list.next_elem()?.is_some()
+    }
+    if filled || items.len() == 0 { return response.clone().into_bytes() }
+    let w = std.json.Writer.with_capacity(response.len() + 1_024)
+    w.begin_object()
+    let c = std.json.Cursor.new(response)
+    while c.next_field()? is .Some(f) {
+        let name = std.text.from_utf8_slice(f.key_raw) ?? ""
+        if name != "output" { w.field_raw(name, text_of(f.value.raw()?))? }
+    }
+    w.key("output")
+    w.begin_array()
+    for item in items { w.raw(item)? }
+    w.end_array()
+    w.end_object()
+    w.finish_bytes()
+}

@@ -1,0 +1,68 @@
+/// ほかの CLI が保存した認証情報の取り込み。読むだけで、元のファイルは変えない。
+///
+/// パスは必ず引数で受け取る。ホームディレクトリを自分で調べることはない。
+namespace vamp.auth
+
+@derive(Copy, Eq, Show)
+pub enum ImportError {
+    NotFound
+    /// シンボリックリンク、ディレクトリ、名前付きパイプなど。
+    NotRegularFile
+    TooLarge
+    /// 所有者以外に権限がある。
+    Permissions { mode: u16 }
+    /// JSON でないか、形が違う。
+    Malformed
+    /// アクセストークンがない。API キーだけでログインしている場合も含む。
+    NoToken
+    Io { kind: std.sys.IoKind }
+    /// 暗号化か保存に失敗した。同じ ID の別の認証情報があるときも失敗する。
+    Storage
+}
+
+/// 認証情報のファイルの大きさの上限。
+pub const MAX_IMPORT_FILE: u64 = 262_144
+
+/// 認証情報のファイルを読む。検査と読み取りは同じ記述子で行う。
+pub fn read_credential_file(path: str) -> std.crypto.Secret<std.bytes.Bytes> needs { std.sys.Fs } fails { ImportError } {
+    let fd = try { std.sys.Fs.open(path, .ReadNonBlockNoFollow)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail ImportError.NotFound
+        std.sys.IoError { kind: .Other { code }, .. } => fail if code == ELOOP { ImportError.NotRegularFile } else { ImportError.Io(.Other(code)) }
+        std.sys.IoError { kind, .. } => fail ImportError.Io(kind)
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) catch { std.sys.IoError { kind, .. } => fail ImportError.Io(kind) }
+    if !(st.kind is .File) { fail ImportError.NotRegularFile }
+    if st.len > MAX_IMPORT_FILE { fail ImportError.TooLarge }
+    if st.mode == 0 || st.mode & 0o077 != 0 { fail ImportError.Permissions(st.mode & 0o7777) }
+    let raw = std.sys.Fs.read_regular_bounded_fd(fd, MAX_IMPORT_FILE) catch { std.sys.IoError { kind, .. } => fail ImportError.Io(kind) }
+    std.crypto.Secret.from_mut(mut raw)
+}
+
+/// Linux の `ELOOP`。`O_NOFOLLOW` でシンボリックリンクを開こうとした。
+priv const ELOOP: i32 = 40
+
+/// `vendor` の形式で認証情報のファイルを読む。
+pub fn parse_credential_file(vendor: Vendor, body: [u8]) -> TokenSet fails { ImportError } {
+    try {
+        match vendor {
+            .Codex => read_codex_auth(body)?
+            .Claude => read_claude_credentials(body)?
+            .Gemini => read_gemini_credentials(body)?
+        }
+    } catch {
+        OAuthError.Denied => fail ImportError.NoToken
+        _ => fail ImportError.Malformed
+    }
+}
+
+/// `c` にある 2 つのトークンを検査して取り出す。`Denied` はアクセストークンがないことを表す。
+priv fn imported(c: std.json.Cursor, access_key: str, refresh_key: str, info: vamp.store.OAuthInfo) -> TokenSet fails { std.json.Bad, OAuthError } {
+    let refresh = secret_field(c, refresh_key)?
+    errdefer std.crypto.Secret.wipe(move refresh)
+    let access = secret_field(c, access_key)?
+    errdefer std.crypto.Secret.wipe(move access)
+    if access.expose_bytes().len() == 0 { fail OAuthError.Denied }
+    if !is_token(access.expose_bytes()) || refresh.expose_bytes().len() > 0 && !is_token(refresh.expose_bytes()) { fail OAuthError.BadReply }
+    TokenSet { access: move access, refresh: move refresh, info: info.clone() }
+}

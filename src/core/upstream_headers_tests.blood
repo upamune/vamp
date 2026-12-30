@@ -59,6 +59,14 @@ test "codex windows are read as percent" {
     assert l.weekly_quota == .Some(QuotaWindow { used_permille: 125, resets_at_ms: HEADER_NOW + 120_000 })
 }
 
+test "a codex window is classified by its length" {
+    let l = limits_of([("x-codex-primary-used-percent", "40"), ("x-codex-primary-window-minutes", "10080"), ("x-codex-primary-reset-after-seconds", "60")])
+    assert l.short_quota.is_none()
+    assert l.weekly_quota == .Some(QuotaWindow { used_permille: 400, resets_at_ms: HEADER_NOW + 60_000 })
+    let unknown = limits_of([("x-codex-secondary-used-percent", "7"), ("x-codex-secondary-window-minutes", "soon")])
+    assert unknown.short_quota.is_none() && unknown.weekly_quota.is_some()
+}
+
 test "unreadable values are ignored" {
     let l = limits_of([
         ("retry-after", "NaN"), ("anthropic-ratelimit-unified-5h-utilization", "NaN"), ("anthropic-ratelimit-unified-7d-utilization", "-1"),
@@ -67,10 +75,11 @@ test "unreadable values are ignored" {
     assert l == UpstreamLimits { reset_at_ms: .None, short_quota: .None, weekly_quota: .None }
 }
 
-priv const HEADER_NAMES: [str; 11] = [
+priv const HEADER_NAMES: [str; 14] = [
     "retry-after", "retry-after-ms", "anthropic-ratelimit-unified-5h-utilization", "anthropic-ratelimit-unified-5h-reset",
     "anthropic-ratelimit-tokens-remaining", "anthropic-ratelimit-tokens-reset", "x-ratelimit-remaining-tokens", "x-ratelimit-reset-tokens",
-    "x-ratelimit-reset", "x-codex-primary-used-percent", "x-codex-secondary-reset-after-seconds",
+    "x-ratelimit-reset", "x-codex-primary-used-percent", "x-codex-secondary-reset-after-seconds", "x-codex-primary-window-minutes",
+    "x-codex-secondary-used-percent", "x-codex-secondary-reset-at",
 ]
 
 priv fn draw_header_value(mut t: std.Tape) -> str {

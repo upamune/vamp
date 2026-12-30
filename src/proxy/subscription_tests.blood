@@ -1,0 +1,404 @@
+/// サブスクリプションの接続を、プロキシを通して確かめるテスト。上流・認証サーバー・`claude` コマンドはすべてモック。
+namespace vamp.proxy
+
+priv const RESPONSES_BODY: str = "{\"model\":\"test/m1\",\"input\":\"ping\",\"max_output_tokens\":9}"
+priv const MESSAGES_BODY: str = "{\"model\":\"test/m1\",\"max_tokens\":9,\"messages\":[{\"role\":\"user\",\"content\":\"ping\"}]}"
+priv const MESSAGES_REPLY: str = "{\"id\":\"m1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"up-a\",\"content\":[{\"type\":\"text\",\"text\":\"pong\"}],\"stop_reason\":\"end_turn\",\"stop_sequence\":null,\"usage\":{\"input_tokens\":3,\"output_tokens\":2}}"
+priv const CODEX_EVENTS: str = "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"i1\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"pong\",\"annotations\":[]}]}}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"object\":\"response\",\"status\":\"completed\",\"model\":\"up-a\",\"output\":[],\"usage\":{\"input_tokens\":3,\"output_tokens\":2,\"total_tokens\":5}}}\n\n"
+
+/// 新しいトークンを返す応答。
+priv const RENEWED: str = "{\"access_token\":\"new-access\",\"refresh_token\":\"new-refresh\",\"expires_in\":3600,\"token_type\":\"Bearer\"}"
+
+priv fn codex_peer(id: str) -> Peer {
+    Peer {
+        id: id.clone(), protocol: .OpenAiResponses, billing: .Subscription, key: "old-access", oauth: true, refresh: "old-refresh", account: "acct-1"
+        base_url: "MOCK/backend-api/codex/responses"
+    }
+}
+
+priv fn claude_peer(id: str) -> Peer {
+    Peer { id: id.clone(), protocol: .AnthropicMessages, billing: .Subscription, key: "old-access", oauth: true, refresh: "old-refresh" }
+}
+
+priv fn gemini_peer(id: str) -> Peer {
+    Peer { id: id.clone(), protocol: .GoogleGenAi, billing: .Subscription, key: "old-access", oauth: true, refresh: "old-refresh", account: "project-1", base_url: "MOCK/v1internal" }
+}
+
+priv fn codex_reply(headers: str) -> str { stream_reply(CODEX_EVENTS).replace("content-type: text/event-stream\r\n", "content-type: text/event-stream\r\n$headers") }
+
+/// 401 の後に更新して成功するまでの、認証の部分だけを確かめる。
+priv fn renewed_once(o: Observed) -> bool {
+    status_of(o.answers[0]) == "200" && gists(o.events) == "a 200 0 -" && o.received.len() == 2 && o.token_requests.len() == 1
+        && header_of(o.received[0], "authorization") == "Bearer old-access" && header_of(o.received[1], "authorization") == "Bearer new-access"
+        && !o.accounts[0].auth_error && o.accounts[0].cooldowns.is_empty()
+}
+
+test "a codex subscription refreshes on 401 and answers a non-streaming client" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let quota = "x-codex-primary-used-percent: 25\r\nx-codex-primary-window-minutes: 300\r\nx-codex-primary-reset-after-seconds: 600\r\nx-codex-secondary-used-percent: 50\r\nx-codex-secondary-window-minutes: 10080\r\nx-codex-secondary-reset-after-seconds: 6000\r\n"
+        let o = play(Scenario {
+            peers: [codex_peer("a")], replies: [reply(401, "{}"), codex_reply(quota)], requests: [post("/v1/responses", RESPONSES_BODY)]
+            vendor: .Some(.Codex), token_replies: [reply(200, RENEWED)]
+        })?
+        assert renewed_once(o)
+        assert o.received[1].starts_with("POST /backend-api/codex/responses HTTP/1.1\r\n")
+        assert header_of(o.received[1], "chatgpt-account-id") == "acct-1"
+        let sent = std.json.Value.parse(body_of(o.received[1]))?
+        assert sent.get("stream")?.as_bool() == .Some(true) && sent.get("store")?.as_bool() == .Some(false)
+        assert sent.get_view("max_output_tokens").is_none() && sent.get("input")?.is_array()
+        let answer = std.json.Value.parse(body_of(o.answers[0]))?
+        assert answer.get("output")?.at(0)?.get("content")?.at(0)?.get("text")?.as_str() == .Some("pong")
+        assert o.events[0].tokens == vamp.core.TokenUsage { input: 3, output: 2 }
+        assert o.accounts[0].short_quota.map({ move q => q.used_permille }) == .Some(250)
+        assert o.accounts[0].weekly_quota.map({ move q => q.used_permille }) == .Some(500)
+        assert header_of(o.token_requests[0], "content-type") == "application/json"
+        assert body_of(o.token_requests[0]).contains("\"refresh_token\":\"old-refresh\"")
+        assert o.saved[0] == "new-access new-refresh acct-1"
+    }
+}
+
+test "a codex stream passes through and converts to other protocols" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let o = play(Scenario {
+            peers: [codex_peer("a")], replies: [codex_reply(""), codex_reply("")], vendor: .Some(.Codex)
+            requests: [post("/v1/responses", RESPONSES_BODY.replace("\"input\"", "\"stream\":true,\"input\"")), post("/v1/messages", MESSAGES_BODY)]
+        })?
+        assert body_of(o.answers[0]) == CODEX_EVENTS
+        assert std.json.Value.parse(body_of(o.answers[1]))?.get("content")?.at(0)?.get("text")?.as_str() == .Some("pong")
+        assert gists(o.events) == "a 200 0 -; a 200 0 -"
+    }
+}
+
+test "a codex stream that fails or stops early is not returned as an answer" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let failed = stream_reply("event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"x\"}}}\n\n")
+        let cut = stream_reply("event: response.created\ndata: {\"type\":\"response.created\",\"response\":{}}\n\n")
+        let o = play(Scenario {
+            peers: [codex_peer("a"), codex_peer("b"), codex_peer("c")], replies: [failed, cut, codex_reply("")], requests: [post("/v1/responses", RESPONSES_BODY)], vendor: .Some(.Codex)
+        })?
+        assert gists(o.events) == "c 200 2 -"
+    }
+}
+
+test "a claude subscription refreshes on 401 and reports both quota windows" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let reset = vamp.store.now_ms() / 1_000 + 600
+        let quota = "anthropic-ratelimit-unified-5h-utilization: 0.1\r\nanthropic-ratelimit-unified-5h-reset: $reset\r\nanthropic-ratelimit-unified-7d-utilization: 0.2\r\nanthropic-ratelimit-unified-7d-reset: $reset\r\n"
+        let o = play(Scenario {
+            peers: [claude_peer("a")], replies: [reply(401, "{}"), reply_with(200, MESSAGES_REPLY, quota)], requests: [post("/v1/messages", MESSAGES_BODY)]
+            vendor: .Some(.Claude), token_replies: [reply(200, RENEWED)]
+        })?
+        assert renewed_once(o)
+        assert o.received[1].starts_with("POST /v1/messages HTTP/1.1\r\n")
+        assert header_of(o.received[1], "anthropic-beta") == "oauth-2025-04-20" && header_of(o.received[1], "x-api-key") == ""
+        assert o.accounts[0].short_quota == .Some(vamp.core.QuotaWindow { used_permille: 100, resets_at_ms: reset * 1_000 })
+        assert o.accounts[0].weekly_quota == .Some(vamp.core.QuotaWindow { used_permille: 200, resets_at_ms: reset * 1_000 })
+        assert o.saved[0] == "new-access new-refresh "
+    }
+}
+
+priv const GEMINI_REPLY: str = "{\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"pong\"}]},\"finishReason\":\"STOP\",\"index\":0}],\"usageMetadata\":{\"promptTokenCount\":3,\"candidatesTokenCount\":2,\"totalTokenCount\":5}},\"traceId\":\"t\"}"
+
+test "a gemini subscription wraps the request, refreshes on 401 and keeps its refresh token" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let body = "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"ping\"}]}]}"
+        let o = play(Scenario {
+            peers: [gemini_peer("a")], replies: [reply(401, "{}"), reply(200, GEMINI_REPLY)], requests: [post("/v1beta/models/test/m1:generateContent", body)]
+            vendor: .Some(.Gemini), token_replies: [reply(200, "{\"access_token\":\"new-access\",\"expires_in\":3599}")]
+        })?
+        assert renewed_once(o)
+        assert o.received[1].starts_with("POST /v1internal:generateContent HTTP/1.1\r\n")
+        let sent = std.json.Value.parse(body_of(o.received[1]))?
+        assert sent.get("model")?.as_str() == .Some("up-a") && sent.get("project")?.as_str() == .Some("project-1")
+        assert sent.get("request")?.get("contents")?.is_array()
+        let answer = std.json.Value.parse(body_of(o.answers[0]))?
+        assert answer.get_view("candidates").is_some() && answer.get_view("response").is_none()
+        assert o.events[0].tokens == vamp.core.TokenUsage { input: 3, output: 2 }
+        assert header_of(o.token_requests[0], "content-type") == "application/x-www-form-urlencoded"
+        assert body_of(o.token_requests[0]) == "grant_type=refresh_token&refresh_token=old-refresh&client_id=dummy-client&client_secret=dummy-secret"
+        assert o.saved[0] == "new-access old-refresh project-1"
+    }
+}
+
+test "a gemini subscription unwraps streams and learns its project once" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let stream = stream_reply("data: $GEMINI_REPLY\n\n")
+        let body = "{\"contents\":[]}"
+        let o = play(Scenario {
+            peers: [Peer { account: "", ..gemini_peer("a") }], replies: [reply(200, "{\"cloudaicompanionProject\":\"found-project\"}"), stream.clone(), stream.clone()]
+            requests: [post("/v1beta/models/test/m1:streamGenerateContent?alt=sse", body), post("/v1/chat/completions", CHAT_STREAM_BODY)], vendor: .Some(.Gemini)
+        })?
+        assert o.received[0].starts_with("POST /v1internal:loadCodeAssist HTTP/1.1\r\n")
+        assert o.received[1].starts_with("POST /v1internal:streamGenerateContent?alt=sse HTTP/1.1\r\n")
+        assert body_of(o.received[2]).contains("\"project\":\"found-project\"")
+        assert body_of(o.answers[0]).starts_with("data: {\"candidates\"")
+        assert body_of(o.answers[1]).contains("pong") && body_of(o.answers[1]).contains("[DONE]")
+        assert o.saved[0] == "old-access old-refresh found-project"
+    }
+}
+
+test "an exhausted gemini quota stops only that account until its reset" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let exhausted = "{\"error\":{\"code\":429,\"message\":\"x\",\"status\":\"RESOURCE_EXHAUSTED\",\"details\":[{\"reason\":\"QUOTA_EXHAUSTED\",\"metadata\":{\"quotaResetDelay\":\"1h0m0s\"}}]}}"
+        let o = play(Scenario {
+            peers: [gemini_peer("a"), gemini_peer("b")], replies: [reply(429, exhausted), reply(200, GEMINI_REPLY), reply(200, GEMINI_REPLY)], vendor: .Some(.Gemini)
+            requests: [post("/v1/chat/completions", CHAT_BODY), post("/v1/chat/completions", CHAT_BODY)]
+        })?
+        assert gists(o.events) == "b 200 1 -; b 200 0 -"
+        assert o.accounts[0].cooldowns.len() == 1 && o.accounts[1].cooldowns.is_empty()
+    }
+}
+
+test "gemini credits use an api key" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let plain = "{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"pong\"}]},\"finishReason\":\"STOP\"}]}"
+        let o = play(Scenario {
+            peers: [Peer { id: "a", protocol: .GoogleGenAi, billing: .Credits, key: "dummy-gemini-key" }], replies: [reply(200, plain)]
+            requests: [post("/v1beta/models/test/m1:generateContent", "{\"contents\":[]}")]
+        })?
+        assert header_of(o.received[0], "x-goog-api-key") == "dummy-gemini-key" && header_of(o.received[0], "authorization") == ""
+        assert gists(o.events) == "a 200 0 -"
+    }
+}
+
+priv fn weekly(at: u64) -> str { "anthropic-ratelimit-unified-7d-utilization: 0.5\r\nanthropic-ratelimit-unified-7d-reset: $at\r\n" }
+
+test "smart routing prefers the subscription whose quota resets first" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        for (mode, wanted) in [(vamp.core.SelectionMode.Smart, "b 200 1 -; b 200 0 -"), (vamp.core.SelectionMode.Order, "b 200 1 -; a 200 0 -")] {
+            let codex = play(Scenario {
+                peers: [codex_peer("a"), codex_peer("b")], mode, vendor: .Some(.Codex)
+                replies: [
+                    reply_with(500, "{}", "x-codex-primary-used-percent: 10\r\nx-codex-primary-reset-after-seconds: 9000\r\n")
+                    codex_reply("x-codex-primary-used-percent: 90\r\nx-codex-primary-reset-after-seconds: 900\r\n"), codex_reply("")
+                ]
+                requests: [post("/v1/responses", RESPONSES_BODY), post("/v1/responses", RESPONSES_BODY)]
+            })?
+            assert gists(codex.events) == wanted && codex.accounts[0].cooldowns.is_empty()
+            let now = vamp.store.now_ms() / 1_000
+            let o = play(Scenario {
+                peers: [claude_peer("a"), claude_peer("b")], mode, vendor: .Some(.Claude)
+                replies: [reply_with(500, "{}", weekly(now + 90_000)), reply_with(200, MESSAGES_REPLY, weekly(now + 9_000)), reply(200, MESSAGES_REPLY)]
+                requests: [post("/v1/messages", MESSAGES_BODY), post("/v1/messages", MESSAGES_BODY)]
+            })?
+            assert gists(o.events) == wanted && o.accounts[0].cooldowns.is_empty()
+        }
+    }
+}
+
+test "an expiring token is refreshed before it is sent" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let soon = vamp.store.now_ms() + 30_000
+        let peer = Peer { expires_at_ms: .Some(soon), ..claude_peer("a") }
+        let ok = reply(200, MESSAGES_REPLY)
+        let o = play(Scenario {
+            peers: [peer.clone()], replies: [ok.clone(), ok.clone()], requests: [post("/v1/messages", MESSAGES_BODY), post("/v1/messages", MESSAGES_BODY)]
+            vendor: .Some(.Claude), token_replies: [reply(200, RENEWED)]
+        })?
+        assert header_of(o.received[0], "authorization") == "Bearer new-access" && o.token_requests.len() == 1
+        // 認証サーバーが落ちていても、期限までは今のトークンを使う。
+        let down = play(Scenario {
+            peers: [peer], replies: [ok.clone()], requests: [post("/v1/messages", MESSAGES_BODY)], vendor: .Some(.Claude), token_replies: [reply(503, "{}")]
+        })?
+        assert header_of(down.received[0], "authorization") == "Bearer old-access" && gists(down.events) == "a 200 0 -"
+    }
+}
+
+test "an expired token that cannot be renewed marks the connection without sending anything" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let o = play(Scenario {
+            peers: [Peer { expires_at_ms: .Some(1), ..claude_peer("a") }], replies: [], requests: [post("/v1/messages", MESSAGES_BODY)]
+            vendor: .Some(.Claude), token_replies: [reply(400, "{\"error\":\"invalid_grant\"}"), reply(200, RENEWED)]
+        })?
+        assert o.received.is_empty() && o.token_requests.len() == 1
+        assert gists(o.events) == "a 502 0 ErrorKind.Unauthorized" && o.accounts[0].auth_error
+        assert o.saved[0] == "old-access old-refresh "
+    }
+}
+
+test "concurrent requests that all get 401 refresh the token once" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // 更新の応答を遅らせ、4 つの更新が重なるようにする。
+        let slow = reply(200, RENEWED).replace("\r\n\r\n", "\r\n\r\nPAUSE")
+        let refused = reply(401, "{}")
+        let ok = reply(200, MESSAGES_REPLY)
+        let request = post("/v1/messages", MESSAGES_BODY)
+        let o = play(Scenario {
+            peers: [claude_peer("a")], replies: [refused.clone(), refused.clone(), refused.clone(), refused.clone(), ok.clone(), ok.clone(), ok.clone(), ok.clone()]
+            requests: [request.clone(), request.clone(), request.clone(), request.clone()], vendor: .Some(.Claude), token_replies: [slow, reply(500, "{}")], at_once: true
+            timeouts: Timeouts { stream_head_ms: 10_000, reply_head_ms: 10_000, ..test_timeouts() }
+        })?
+        assert o.token_requests.len() == 1
+        for a in o.answers { assert status_of(a) == "200" }
+        assert o.saved[0] == "new-access new-refresh " && !o.accounts[0].auth_error
+    }
+}
+
+// ---- claude コマンド ----
+
+/// 受け取った環境変数・引数・標準入力を記録し、用意した出力を返すモック。応答の後も終わらない。
+priv const FAKE_CLI: str = r#"#!/bin/sh
+cd "$CLAUDE_CONFIG_DIR" || exit 1
+echo $$ > pid.txt
+tr '\0' '\n' < /proc/$$/environ > env.txt
+printf '%s\n' "$@" > args.txt
+IFS= read -r a
+IFS= read -r b
+printf '%s\n%s\n' "$a" "$b" > stdin.txt
+if [ -f ask.jsonl ]; then
+    cat ask.jsonl
+    IFS= read -r c
+    printf '%s\n' "$c" > answer.txt
+fi
+cat out.jsonl
+exec sleep 120
+"#
+
+priv struct FakeCli { priv dir: str, priv binary: str }
+
+priv fn write_file(path: str, text: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, mode)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text)?
+}
+
+priv fn fake_cli(root: str, ask: str, out: str) -> FakeCli needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = "$root/config"
+    std.sys.Fs.create_dir_mode(dir, 0o700)?
+    if !ask.is_empty() { write_file("$dir/ask.jsonl", ask, 0o600)? }
+    write_file("$dir/out.jsonl", out, 0o600)?
+    write_file("$root/claude", FAKE_CLI, 0o700)?
+    FakeCli { dir, binary: "$root/claude" }
+}
+
+priv fn cli_peer(c: FakeCli) -> Peer {
+    Peer {
+        id: "a", protocol: .AnthropicMessages, billing: .Subscription, base_url: vamp.core.CLAUDE_CLI_ORIGIN
+        key: "{\"config_dir\":\"${c.dir}\",\"binary\":\"${c.binary}\"}"
+    }
+}
+
+priv fn event_line(event: str) -> str { "{\"type\":\"stream_event\",\"event\":$event,\"parent_tool_use_id\":null,\"session_id\":\"s\"}\n" }
+
+priv fn tool_events() -> str {
+    let out = "{\"type\":\"system\",\"subtype\":\"init\"}\n"
+    out = "$out{\"type\":\"rate_limit_event\",\"rate_limit_info\":{\"status\":\"allowed\",\"resetsAt\":4102444800,\"rateLimitType\":\"five_hour\",\"utilization\":0.25}}\n"
+    for e in [
+        "{\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"up-a\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":7,\"output_tokens\":1}}}"
+        "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}"
+        "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"look\"}}"
+        "{\"type\":\"content_block_stop\",\"index\":0}"
+        "{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"mcp__vamp__weather\",\"input\":{}}}"
+        "{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"city\\\":\"}}"
+        "{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\\\"Kyoto\\\"}\"}}"
+        "{\"type\":\"content_block_stop\",\"index\":1}"
+        "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":9}}"
+        "{\"type\":\"message_stop\"}"
+    ] { out = "$out${event_line(e)}" }
+    out
+}
+
+priv const LIST_TOOLS: str = "{\"type\":\"control_request\",\"request_id\":\"q1\",\"request\":{\"subtype\":\"mcp_message\",\"server_name\":\"vamp\",\"message\":{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}}}\n"
+priv const TOOL_BODY: str = "{\"model\":\"test/m1\",\"max_tokens\":9,\"system\":\"be brief\",\"tools\":[{\"name\":\"weather\",\"description\":\"d\",\"input_schema\":{\"type\":\"object\"}}],\"messages\":[{\"role\":\"user\",\"content\":\"ping\"}]}"
+
+priv fn cli_timeouts() -> Timeouts { Timeouts { stream_head_ms: 20_000, reply_head_ms: 20_000, idle_ms: 20_000, keepalive_ms: 5_000, connect_ms: 2_000 } }
+
+/// ブリッジを通して 1 リクエストを処理する。
+priv fn play_cli(c: FakeCli, request: str) -> Observed
+    needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, std.sys.Unix, std.sys.Process }
+    fails { sql.Error, vamp.store.RepoError, vamp.store.VaultError, vamp.store.TokenConfigError, vamp.store.PathError, BindError, std.sys.IoError, std.os.Errno } {
+    play(Scenario { peers: [cli_peer(c)], replies: [], requests: [request.clone()], timeouts: cli_timeouts() })?
+}
+
+/// モックのプロセスが残っていないか。
+priv fn is_reaped(c: FakeCli) -> bool needs { std.sys.Fs } {
+    let read: Option<str> = try std.sys.Fs.read_text("${c.dir}/pid.txt")
+    let .Some(pid) = read else { return false }
+    let st = try std.sys.Fs.lstat("/proc/${pid.trim_view()}")
+    st.is_err()
+}
+
+test "the claude command answers a non-streaming client and never sees the gateway's secrets" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let root = std.r#test.TempDir.with_prefix("vamp-cli")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let c = fake_cli(root.path(), LIST_TOOLS, tool_events())?
+        let o = play_cli(c, post("/v1/messages", TOOL_BODY))?
+        assert status_of(o.answers[0]) == "200"
+        let answer = std.json.Value.parse(body_of(o.answers[0]))?
+        assert answer.get("content")?.at(0)?.get("text")?.as_str() == .Some("look")
+        assert answer.get("content")?.at(1)?.get("name")?.as_str() == .Some("weather")
+        assert answer.get("content")?.at(1)?.get("input")?.get("city")?.as_str() == .Some("Kyoto")
+        assert answer.get("stop_reason")?.as_str() == .Some("tool_use")
+        assert o.events[0].tokens == vamp.core.TokenUsage { input: 7, output: 9 }
+        assert o.accounts[0].short_quota.map({ move q => q.used_permille }) == .Some(250)
+        // 渡した環境変数は 3 つだけ。
+        assert std.sys.Fs.read_text("${c.dir}/env.txt")? == "PATH=/usr/local/bin:/usr/bin:/bin\nHOME=${c.dir}\nCLAUDE_CONFIG_DIR=${c.dir}\n"
+        let args = std.sys.Fs.read_text("${c.dir}/args.txt")?
+        assert args.contains("--model\nup-a\n") && !args.contains("ping") && !args.contains("be brief") && !args.contains("weather")
+        let stdin = std.sys.Fs.read_text("${c.dir}/stdin.txt")?
+        assert stdin.contains("\"systemPrompt\":[\"be brief\"]") && stdin.contains("ping")
+        assert std.sys.Fs.read_text("${c.dir}/answer.txt")?.contains("\"tools\":[{\"name\":\"weather\"")
+        assert is_reaped(c)
+    }
+}
+
+test "the claude command streams text and tool calls" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let root = std.r#test.TempDir.with_prefix("vamp-cli")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let c = fake_cli(root.path(), "", tool_events())?
+        let o = play_cli(c, post("/v1/messages", TOOL_BODY.replace("\"max_tokens\"", "\"stream\":true,\"max_tokens\"")))?
+        let body = body_of(o.answers[0])
+        assert body.starts_with("event: message_start\n") && body.contains("\"name\":\"weather\"") && !body.contains("mcp__")
+        assert body.ends_with("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+        assert gists(o.events) == "a 200 0 -" && o.events[0].tokens == vamp.core.TokenUsage { input: 7, output: 9 }
+        assert is_reaped(c)
+    }
+}
+
+test "failures of the claude command become ordinary upstream failures" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let cases: Vec<(str, str)> = [
+            ("{\"type\":\"assistant\",\"error\":\"authentication_failed\",\"message\":{}}\n", "a 502 0 ErrorKind.Unauthorized"),
+            ("{\"type\":\"rate_limit_event\",\"rate_limit_info\":{\"status\":\"rejected\",\"resetsAt\":4102444800,\"rateLimitType\":\"five_hour\"}}\n", "a 429 0 ErrorKind.RateLimited"),
+            // 追加料金での継続は許していない。
+            ("{\"type\":\"rate_limit_event\",\"rate_limit_info\":{\"status\":\"allowed\",\"isUsingOverage\":true}}\n", "a 429 0 ErrorKind.RateLimited"),
+            ("{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":true}\n", "a 502 0 ErrorKind.Upstream"),
+        ]
+        for (out, wanted) in cases {
+            let root = std.r#test.TempDir.with_prefix("vamp-cli")?
+            defer std.r#test.TempDir.close_quiet(move root)
+            let c = fake_cli(root.path(), "", out)?
+            let o = play_cli(c, post("/v1/messages", MESSAGES_BODY))?
+            assert gists(o.events) == wanted
+            assert is_reaped(c)
+        }
+    }
+}
+
+test "an unsafe configuration directory is refused without starting the command" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let root = std.r#test.TempDir.with_prefix("vamp-cli")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let c = fake_cli(root.path(), "", tool_events())?
+        std.sys.Fs.symlink(c.dir, "${root.path()}/link")?
+        let o = play_cli(FakeCli { dir: "${root.path()}/link", binary: c.binary.clone() }, post("/v1/messages", MESSAGES_BODY))?
+        assert gists(o.events) == "a 502 0 ErrorKind.Unauthorized"
+        let started = try std.sys.Fs.lstat("${c.dir}/pid.txt")
+        assert started.is_err()
+    }
+}
+
+test "a request the claude command cannot honor goes to another connection" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let cli = Peer { id: "a", protocol: .AnthropicMessages, billing: .Subscription, base_url: vamp.core.CLAUDE_CLI_ORIGIN, key: "{}" }
+        for extra in ["\"stop_sequences\":[\"x\"]", "\"tool_choice\":{\"type\":\"any\"}", "\"tools\":[{\"type\":\"web_search_20250305\",\"name\":\"web_search\"}]"] {
+            let o = play(Scenario {
+                peers: [cli.clone(), Peer { id: "b", protocol: .AnthropicMessages }], replies: [reply(200, MESSAGES_REPLY)]
+                requests: [post("/v1/messages", MESSAGES_BODY.replace("\"max_tokens\"", "$extra,\"max_tokens\""))]
+            })?
+            assert gists(o.events) == "b 200 1 -" && o.accounts[0].cooldowns.is_empty()
+        }
+    }
+}

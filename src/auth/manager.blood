@@ -1,0 +1,311 @@
+/// 認証の窓口。認証情報の登録と取り込み、トークンの更新、上流へ送る認証の用意をまとめる。
+///
+/// CLI・MCP・プロキシは同じ `AuthManager` を共有する。
+namespace vamp.auth
+
+@derive(Eq, Show)
+pub struct AuthConfig {
+    pub codex: OAuthClient
+    pub claude: OAuthClient
+    pub gemini: OAuthClient
+    pub network: Network = Network {}
+    pub cli: CliConfig = CliConfig {}
+}
+
+/// 実際の提供元の設定。Google のクライアントは設定から渡す。
+pub fn default_config(gemini_client_id: str, gemini_client_secret: str) -> AuthConfig {
+    AuthConfig { codex: codex_client(), claude: claude_client(), gemini: gemini_client(gemini_client_id, gemini_client_secret) }
+}
+
+pub fn AuthConfig.client(c: AuthConfig, vendor: Vendor) -> OAuthClient {
+    match vendor {
+        .Codex => c.codex.clone()
+        .Claude => c.claude.clone()
+        .Gemini => c.gemini.clone()
+    }
+}
+
+/// `base_url` に送るトークンの提供元。保存した `origin` は暗号化の AAD に入っているので、DB を書き換えて変えることはできない。
+pub fn AuthConfig.vendor_of(c: AuthConfig, base_url: str) -> Option<Vendor> {
+    let origin = vamp.store.url_origin(base_url) ?? return .None
+    for v in [Vendor.Codex, Vendor.Claude, Vendor.Gemini] { if c.client(v).origin == origin { return .Some(v) } }
+    .None
+}
+
+/// `connections.provider` と `credentials.provider` に使う名前。
+pub fn provider_name(vendor: Vendor) -> str {
+    match vendor {
+        .Codex => "openai"
+        .Claude => "anthropic"
+        .Gemini => "google"
+    }
+}
+
+/// 使い終えたら `close` する。
+pub struct AuthManager {
+    /// API キーの登録など、`vamp.store` の関数に渡すときに使う。
+    pub vault: std.sync.Mutex<vamp.store.Vault>
+    priv config: AuthConfig
+    /// 認証情報の参照 ID ごとに、更新を 1 つにまとめる。
+    priv flights: std.sync.SingleFlight<str, bool, OAuthError>
+    priv logins: std.sync.Mutex<Vec<LoginSession>>
+}
+
+pub fn AuthManager.new(move vault: vamp.store.Vault, config: AuthConfig) -> AuthManager {
+    AuthManager {
+        vault: std.sync.Mutex.new(move vault), config: config.clone(), flights: std.sync.SingleFlight.new()
+        logins: std.sync.Mutex.new(Vec.new_linear<LoginSession>())
+    }
+}
+
+/// 鍵と、終わっていないログインの秘密値を消す。
+pub fn AuthManager.close(move m: AuthManager) {
+    let AuthManager { vault, flights, logins, .. } = move m
+    vamp.store.Vault.close(std.sync.Mutex.into_inner(move vault))
+    std.sync.SingleFlight.release(move flights)
+    Vec.drain_with<LoginSession>(std.sync.Mutex.into_inner(move logins)) { move s => wipe_login(move s) }
+}
+
+pub fn AuthManager.config(m: AuthManager) -> AuthConfig { m.config.clone() }
+
+// ---- 登録 ----
+
+/// 登録したアカウント。秘密値は含まない。
+@derive(Eq, Show)
+pub struct AccountInfo {
+    pub ref_id: str
+    pub vendor: Vendor
+    pub origin: str
+    /// Codex のアカウント ID か、Code Assist の課金先。分からなければ空。
+    pub account_id: str
+    pub expires_at_ms: Option<u64>
+    /// 期限が切れても、自動で更新できる。
+    pub renewable: bool
+}
+
+/// トークンを暗号化して保存する。同じ ID があれば置き換える。
+priv fn save_tokens(m: AuthManager, vendor: Vendor, provider: str, ref_id: str, tokens: TokenSet, by: vamp.store.Stamp) -> AccountInfo needs { sql.Db, std.sys.Random } fails { OAuthError } {
+    let client = m.config.client(vendor)
+    let spec = vamp.store.CredentialSpec { ref_id: ref_id.clone(), provider: provider.clone(), origin: client.origin.clone() }
+    let refresh: Option<[u8]> = if tokens.has_refresh() { .Some(tokens.refresh.expose_bytes()) } else { .None }
+    try { m.vault.with { mut v => vamp.store.save_oauth_tokens(v, spec, tokens.info, tokens.access.expose_bytes(), refresh, by)? } } catch { _ => fail OAuthError.Storage }
+    AccountInfo {
+        ref_id: ref_id.clone(), vendor, origin: client.origin.clone(), account_id: tokens.info.account_id.clone(), expires_at_ms: tokens.info.expires_at_ms
+        renewable: tokens.has_refresh() && !client.client_id.is_empty()
+    }
+}
+
+/// ほかの CLI がホームディレクトリに置く認証情報のファイル。
+@derive(Eq, Show)
+pub struct CredentialFile { pub vendor: Vendor, pub path: str, pub exists: bool }
+
+/// `home` の下にある、取り込める認証情報を探す。中身は読まない。
+pub fn find_credential_files(home: str) -> Vec<CredentialFile> needs { std.sys.Fs } {
+    let out: Vec<CredentialFile> = []
+    for (vendor, name) in [(Vendor.Codex, ".codex/auth.json"), (Vendor.Claude, ".claude/.credentials.json"), (Vendor.Gemini, ".gemini/oauth_creds.json")] {
+        let path = "${vamp.core.without_slashes(home)}/$name"
+        let st = try std.sys.Fs.lstat(path)
+        out.push(CredentialFile { vendor, path, exists: st.is_ok() })
+    }
+    out
+}
+
+/// 認証情報のファイルを取り込む。
+///
+/// 更新用のトークンは元の CLI と共有することになる。片方が更新すると、もう片方のトークンが使えなくなることがある。
+pub fn AuthManager.import_file(m: AuthManager, vendor: Vendor, path: str, ref_id: str, by: vamp.store.Stamp) -> AccountInfo needs { sql.Db, std.sys.Fs, std.sys.Random } fails { ImportError } {
+    let file = read_credential_file(path)?
+    defer std.crypto.Secret.wipe(move file)
+    let tokens = parse_credential_file(vendor, file.expose_bytes())?
+    defer tokens.wipe()
+    save_tokens(m, vendor, provider_name(vendor), ref_id, tokens, by) catch { _ => fail ImportError.Storage }
+}
+
+/// `claude setup-token` で作ったトークンを登録する。更新はできない。
+pub fn AuthManager.register_setup_token(m: AuthManager, ref_id: str, move token: std.crypto.Secret<std.bytes.Bytes>, by: vamp.store.Stamp) -> AccountInfo needs { sql.Db, std.sys.Random } fails { OAuthError } {
+    defer std.crypto.Secret.wipe(move token)
+    if !is_setup_token(token.expose_bytes()) { fail OAuthError.InvalidRequest }
+    let tokens = TokenSet { access: secret_copy(token.expose_bytes()), refresh: secret_copy(b""), info: vamp.store.OAuthInfo { expires_at_ms: .None, account_id: "", scope: "" } }
+    defer tokens.wipe()
+    save_tokens(m, .Claude, provider_name(.Claude), ref_id, tokens, by)?
+}
+
+/// AI Pro/Ultra のクレジットが付く API キーを登録する。
+pub fn AuthManager.register_gemini_key(m: AuthManager, ref_id: str, move key: std.crypto.Secret<std.bytes.Bytes>, by: vamp.store.Stamp) needs { sql.Db, std.sys.Random } fails { OAuthError } {
+    defer std.crypto.Secret.wipe(move key)
+    if !is_gemini_key(key.expose_bytes()) { fail OAuthError.InvalidRequest }
+    let spec = vamp.store.CredentialSpec { ref_id: ref_id.clone(), provider: "google", origin: GEMINI_API_URL }
+    try { m.vault.with { mut v => vamp.store.register_credential(v, spec, key.expose_bytes(), by)? } } catch { _ => fail OAuthError.Storage }
+}
+
+/// `claude` コマンドのアカウントを登録する。設定ディレクトリでのログインは、利用者が公式の手順で済ませておく。
+pub fn AuthManager.register_claude_cli(m: AuthManager, ref_id: str, account: CliAccount, by: vamp.store.Stamp) needs { sql.Db, std.sys.Fs, std.sys.Random } fails { CliAccountError } {
+    check_cli_account(account)?
+    let spec = vamp.store.CredentialSpec { ref_id: ref_id.clone(), provider: "anthropic", origin: vamp.core.CLAUDE_CLI_ORIGIN }
+    try { m.vault.with { mut v => vamp.store.register_credential(v, spec, encode_cli_account(account), by)? } } catch { _ => fail CliAccountError.Storage }
+}
+
+/// サブスクリプションの接続の種類。
+@derive(Copy, Eq, Show)
+pub enum Plan { Codex, ClaudeOAuth, ClaudeCli, GeminiCredits, GeminiOAuth }
+
+/// 登録した認証情報を使う接続の設定。必要なら呼び出し側で変えてから `add_connection` に渡す。
+pub fn plan_connection(plan: Plan, id: str, ref_id: str, mapping_text: str) -> vamp.store.ConnectionSpec {
+    let (provider, protocol, auth, billing, base_url): (str, vamp.core.WireProtocol, vamp.core.AuthKind, vamp.core.BillingKind, str) = match plan {
+        .Codex => ("openai", .OpenAiResponses, .OAuth, .Subscription, CODEX_URL)
+        .ClaudeOAuth => ("anthropic", .AnthropicMessages, .OAuth, .Subscription, CLAUDE_ORIGIN)
+        .ClaudeCli => ("anthropic", .AnthropicMessages, .ApiKey, .Subscription, vamp.core.CLAUDE_CLI_ORIGIN)
+        .GeminiCredits => ("google", .GoogleGenAi, .ApiKey, .Credits, GEMINI_API_URL)
+        .GeminiOAuth => ("google", .GoogleGenAi, .OAuth, .Subscription, CODE_ASSIST_URL)
+    }
+    vamp.store.ConnectionSpec { id: id.clone(), provider, protocol, auth, billing, mapping_text: mapping_text.clone(), base_url, credential_ref: .Some(ref_id.clone()) }
+}
+
+// ---- 更新 ----
+
+/// 期限の前にトークンを更新し始める時間。
+pub const REFRESH_MARGIN_MS: u64 = 60_000
+
+priv fn AuthManager.open_tokens(m: AuthManager, ref_id: str, base_url: str) -> vamp.store.OAuthTokens needs { sql.Db } fails { vamp.proxy.AuthError } {
+    try { m.vault.with { mut v => vamp.store.open_oauth_tokens(v, ref_id, base_url)? } } catch {
+        vamp.store.RepoError.NotFound | vamp.store.RepoError.InvalidUrl => fail vamp.proxy.AuthError.Unusable
+        vamp.store.VaultError.Rejected => fail vamp.proxy.AuthError.Unusable
+        _ => fail vamp.proxy.AuthError.Unavailable
+    }
+}
+
+/// すぐに使えるトークン。期限が近ければ先に更新する。
+priv fn AuthManager.fresh_tokens(m: AuthManager, ref_id: str, base_url: str) -> vamp.store.OAuthTokens
+    needs { sql.Db, http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { vamp.proxy.AuthError } {
+    let t = m.open_tokens(ref_id, base_url)?
+    let now = vamp.store.now_ms()
+    let expires = t.info.expires_at_ms ?? std.u64.MAX
+    if expires > now.saturating_add(REFRESH_MARGIN_MS) { return move t }
+    let version = vamp.proxy.token_version(t.access_token())
+    if t.refresh_token().is_none() {
+        if expires > now { return move t }
+        t.wipe()
+        fail vamp.proxy.AuthError.Unusable
+    }
+    t.wipe()
+    let done = try m.renew(ref_id, base_url, version)
+    // 更新に失敗しても、期限までは今のトークンが使える。
+    if done is .Err(e) && expires <= now { fail if e is .Denied | .NotConfigured { vamp.proxy.AuthError.Unusable } else { vamp.proxy.AuthError.Unavailable } }
+    m.open_tokens(ref_id, base_url)?
+}
+
+/// `version` のトークンを新しいものに替える。同時に呼ばれても、提供元への問い合わせは 1 回にまとまる。
+pub fn AuthManager.renew(m: AuthManager, ref_id: str, base_url: str, version: u64)
+    needs { sql.Db, http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { OAuthError } {
+    let outcome = try m.flights.run_cloned(ref_id.clone()) { => try m.renew_now(ref_id, base_url, version) }
+    match move outcome {
+        .Ok(done) => { let _ = done? }
+        .Err(_) => fail OAuthError.Cancelled
+    }
+}
+
+priv fn AuthManager.renew_now(m: AuthManager, ref_id: str, base_url: str, version: u64) -> bool
+    needs { sql.Db, http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { OAuthError } {
+    let .Some(vendor) = m.config.vendor_of(base_url) else { fail OAuthError.NotConfigured }
+    let client = m.config.client(vendor)
+    let old = m.open_tokens(ref_id, base_url) catch { _ => fail OAuthError.Storage }
+    defer old.wipe()
+    // 待っている間に、ほかのリクエストが更新を終えていた。
+    if vamp.proxy.token_version(old.access_token()) != version { return true }
+    let .Some(refresh) = old.refresh_token() else { fail OAuthError.Denied }
+    if client.client_id.is_empty() { fail OAuthError.NotConfigured }
+    let pairs: Vec<(str, [u8])> = [field("grant_type", "refresh_token"), field("refresh_token", refresh), field("client_id", client.client_id)]
+    if !client.client_secret.is_empty() { pairs.push(field("client_secret", client.client_secret)) }
+    let now = vamp.store.now_ms()
+    let fresh = request_tokens(m.config.network, client.token_url, pairs, client.refresh_as_json, now)?
+    defer fresh.wipe()
+    // 応答で省略された項目は変わっていない。
+    if fresh.info.account_id.is_empty() || vendor is .Gemini { fresh.info.account_id = old.info.account_id.clone() }
+    if fresh.info.scope.is_empty() { fresh.info.scope = old.info.scope.clone() }
+    m.save_renewed(vendor, old.provider, ref_id, fresh)?
+    true
+}
+
+/// 保存を試す回数。
+priv const SAVE_TRIES: u64 = 5
+
+/// 古い更新用のトークンはもう使えないことがある。DB が混んでいても、すぐには諦めない。
+priv fn AuthManager.save_renewed(m: AuthManager, vendor: Vendor, provider: str, ref_id: str, fresh: TokenSet) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { OAuthError } {
+    for i in 0..SAVE_TRIES {
+        if i > 0 { std.sys.Clock.sleep(std.time.millis(100)) }
+        if (try save_tokens(m, vendor, provider, ref_id, fresh, vamp.store.Stamp { actor: .System, now_ms: vamp.store.now_ms() })).is_ok() { return }
+    }
+    fail OAuthError.Storage
+}
+
+// ---- 送信 ----
+
+/// 上流へ送る認証。`jobs` には `run_bridge` が受け取るのと同じものを渡す。
+pub layer Live(m: view AuthManager, jobs: view std.sync.Channel<BridgeJob>): vamp.proxy.AuthProvider
+    needs { sql.Db, http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Unix } {
+    fn grant(target: vamp.store.Target) -> vamp.proxy.Grant fails { vamp.proxy.AuthError } {
+        if vamp.core.backend_of(target.protocol, target.base_url) is .ClaudeCli { m.bridge_grant(target, jobs)? }
+        else if target.auth is .ApiKey || target.credential_ref.is_none() { m.vault.with { mut v => vamp.proxy.stored_grant(v, target)? } }
+        else { m.oauth_grant(target)? }
+    }
+    fn refresh(target: vamp.store.Target, version: u64) -> bool {
+        // 0 は、使えるトークンがなくて送っていないことを表す。
+        if version == 0 { return false }
+        let .Some(ref_id) = target.credential_ref else { return false }
+        (try m.renew(ref_id, target.base_url, version)).is_ok()
+    }
+}
+
+priv fn AuthManager.oauth_grant(m: AuthManager, target: vamp.store.Target) -> vamp.proxy.Grant
+    needs { sql.Db, http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { vamp.proxy.AuthError } {
+    let .Some(ref_id) = target.credential_ref else { fail vamp.proxy.AuthError.Unusable }
+    let tokens = m.fresh_tokens(ref_id, target.base_url)?
+    defer tokens.wipe()
+    let headers: Vec<vamp.core.HeaderField> = []
+    let project = ""
+    match m.config.vendor_of(target.base_url) {
+        .Some(.Codex) => if !tokens.info.account_id.is_empty() { headers.push(vamp.core.HeaderField { name: "chatgpt-account-id", value: tokens.info.account_id.clone() }) }
+        .Some(.Claude) => headers.push(vamp.core.HeaderField { name: "anthropic-beta", value: CLAUDE_OAUTH_BETA })
+        .Some(.Gemini) => project = if tokens.info.account_id.is_empty() { m.learn_project(ref_id, target.base_url, tokens)? } else { tokens.info.account_id.clone() }
+        .None => {}
+    }
+    let g = vamp.proxy.Grant.with_secret(secret_copy(tokens.access_token()), .Bearer, move headers)
+    g.version = vamp.proxy.token_version(tokens.access_token())
+    g.project = project
+    move g
+}
+
+/// 課金先を調べて保存する。最初の 1 回だけ行う。
+priv fn AuthManager.learn_project(m: AuthManager, ref_id: str, base_url: str, tokens: vamp.store.OAuthTokens) -> str
+    needs { sql.Db, http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { vamp.proxy.AuthError } {
+    let project = find_project(m.config.network, base_url, tokens.access_token()) catch {
+        OAuthError.Denied => fail vamp.proxy.AuthError.Unusable
+        _ => fail vamp.proxy.AuthError.Unavailable
+    }
+    let copy = TokenSet { access: secret_copy(tokens.access_token()), refresh: secret_copy(b""), info: vamp.store.OAuthInfo { account_id: project.clone(), ..tokens.info.clone() } }
+    defer copy.wipe()
+    // 保存できなくても、次に調べ直せばよい。
+    let _ = try save_tokens(m, .Gemini, tokens.provider, ref_id, copy, vamp.store.Stamp { actor: .System, now_ms: vamp.store.now_ms() })
+    project
+}
+
+priv fn AuthManager.bridge_grant(m: AuthManager, target: vamp.store.Target, jobs: std.sync.Channel<BridgeJob>) -> vamp.proxy.Grant needs { sql.Db, std.sys.Net, std.sys.Unix } fails { vamp.proxy.AuthError } {
+    let .Some(ref_id) = target.credential_ref else { fail vamp.proxy.AuthError.Unusable }
+    let secret = try { m.vault.with { mut v => vamp.store.open_credential(v, ref_id, target.base_url)? } } catch {
+        vamp.store.RepoError.NotFound | vamp.store.RepoError.InvalidUrl => fail vamp.proxy.AuthError.Unusable
+        vamp.store.VaultError.Rejected => fail vamp.proxy.AuthError.Unusable
+        _ => fail vamp.proxy.AuthError.Unavailable
+    }
+    defer std.crypto.Secret.wipe(move secret)
+    let account = decode_cli_account(secret.expose_bytes()) ?? fail vamp.proxy.AuthError.Unusable
+    let (near, far) = std.sys.Unix.pair() catch { std.sys.IoError { .. } => fail vamp.proxy.AuthError.Unavailable }
+    let sent = jobs.try_send(BridgeJob { socket: move far, account })
+    match move sent {
+        .Ok(_) => vamp.proxy.Grant.over(move near, [])
+        .Err(.Full { item }) | .Err(.Closed { item }) => {
+            item.discard()
+            std.sys.Net.close_quiet(move near)
+            fail vamp.proxy.AuthError.Unavailable
+        }
+    }
+}

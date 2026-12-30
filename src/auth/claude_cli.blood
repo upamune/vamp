@@ -1,0 +1,318 @@
+/// 手元の `claude` コマンドを、Anthropic Messages の上流として動かすブリッジ。
+///
+/// プロキシはソケットペアの片方に普通の HTTP を送り、ブリッジはもう片方で受けてコマンドを起動する。
+/// コマンドにはツールを実行させない。ツールの呼び出しを出力した時点で応答を終え、プロセスを止める。
+///
+/// 起動にシェルを使わず、環境変数は `PATH`・`HOME`・`CLAUDE_CONFIG_DIR` だけを渡す。会話は標準入力で渡し、引数には入れない。
+namespace vamp.auth
+
+/// コマンドのアカウント。設定ディレクトリごとに別の Claude アカウントでログインしておく。
+@derive(Eq, Show)
+pub struct CliAccount { pub config_dir: str, pub binary: str }
+
+@derive(Copy, Eq, Show)
+pub enum CliAccountError {
+    /// 絶対パスでない、または `.`・`..`・制御文字を含む。
+    InvalidPath
+    /// シンボリックリンクか、ディレクトリでない。
+    NotDirectory
+    /// 設定ディレクトリに、所有者以外の権限がある。
+    Permissions { mode: u16 }
+    /// 実行できないか、所有者以外が書き換えられる。
+    NotExecutable
+    Storage
+}
+
+@derive(Eq, Show)
+pub struct CliConfig {
+    /// コマンドが補助のプログラムを探す `PATH`。
+    pub path: str = "/usr/local/bin:/usr/bin:/bin"
+    /// 起動から応答の終わりまで。
+    pub timeout_ms: u64 = 900_000
+}
+
+/// プロキシから渡されたソケットと、使うアカウント。
+pub linear struct BridgeJob { priv socket: std.os.Fd, priv account: CliAccount }
+
+pub fn BridgeJob.discard(move j: BridgeJob) needs { std.sys.Net } {
+    let BridgeJob { socket, .. } = move j
+    std.sys.Net.close_quiet(move socket)
+}
+
+priv fn is_clean_path(path: str) -> bool {
+    if !path.starts_with("/") || path.len() > 1_024 { return false }
+    let bytes: [u8] = path
+    for b in bytes { if b < 0x20 || b == 0x7f { return false } }
+    for part in path.split("/") { if part == "." || part == ".." { return false } }
+    true
+}
+
+/// 登録するときと、起動する直前に確かめる。
+pub fn check_cli_account(a: CliAccount) needs { std.sys.Fs } fails { CliAccountError } {
+    if !is_clean_path(a.config_dir) || !is_clean_path(a.binary) { fail CliAccountError.InvalidPath }
+    let dir = std.sys.Fs.lstat(a.config_dir) catch { std.sys.IoError { .. } => fail CliAccountError.NotDirectory }
+    if !(dir.kind is .Dir) { fail CliAccountError.NotDirectory }
+    if dir.mode & 0o7777 != 0o700 { fail CliAccountError.Permissions(dir.mode & 0o7777) }
+    // 公式の配布物はシンボリックリンクなので、リンク先を調べる。
+    let file = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(a.binary)) catch { std.sys.IoError { .. } => fail CliAccountError.NotExecutable }
+    if !(file.kind is .File) || file.mode & 0o100 == 0 || file.mode & 0o022 != 0 { fail CliAccountError.NotExecutable }
+}
+
+/// 暗号化して保存する形。DB を書き換えて別のプログラムを起動させられないように、パスも認証情報として扱う。
+priv fn encode_cli_account(a: CliAccount) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("config_dir", a.config_dir)
+        w.field_str("binary", a.binary)
+    }
+    w.finish()
+}
+
+priv fn decode_cli_account(text: [u8]) -> Option<CliAccount> {
+    let read: Option<CliAccount> = try read_cli_account(std.json.Cursor.new(text))
+    read
+}
+
+priv fn read_cli_account(c: std.json.Cursor) -> CliAccount fails { std.json.Bad } {
+    CliAccount { config_dir: c.field("config_dir")?.as_str()?, binary: c.field("binary")?.as_str()? }
+}
+
+// ---- ワーカー ----
+
+/// `jobs` が閉じられるまで処理を続ける。サーバーのスコープの中で動かす。
+pub fn run_bridge(jobs: std.sync.Channel<BridgeJob>, config: CliConfig) needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop {
+        let next = try jobs.recv()
+        let .Ok(job) = move next else { break }
+        let BridgeJob { socket: fd, account } = move job
+        let opened = try http.Socket.from_fd(move fd)
+        if move opened is .Ok(socket) {
+            serve_cli(mut socket, account, config)
+            socket.close()
+        }
+    }
+}
+
+priv fn serve_cli(mut socket: http.Socket, account: CliAccount, config: CliConfig) needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let received = vamp.proxy.receive(mut socket, vamp.proxy.ServerConfig { max_body: vamp.proxy.MAX_BODY_LIMIT, receive_ms: 30_000 })
+    let .Ready(req) = received else { return }
+    let input: Option<CliInput> = try cli_input(req.body_bytes())
+    let .Some(i) = input else {
+        refuse(mut socket, 400, "The request could not be passed to the claude command.")
+        return
+    }
+    // 読めない本文は、上で断っている。
+    let model = (try std.json.Cursor.new(req.body_bytes()).str_or("model", "")).ok() ?? ""
+    if !vamp.core.is_model_id(model) {
+        refuse(mut socket, 400, "The model name is invalid.")
+        return
+    }
+    if (try check_cli_account(account)).is_err() {
+        // 設定を直すまで使えないので、認証エラーとして扱わせる。
+        refuse(mut socket, 401, "The claude command is not set up for this connection.")
+        return
+    }
+    let started = try std.sys.spawn_io(cli_command(account, config, model, i.effort), cli_spawn_options())
+    let .Ok(child) = move started else {
+        refuse(mut socket, 502, "The claude command could not be started.")
+        return
+    }
+    let session = CliSession { stream: i.stream, tools: i.tools.clone(), deadline_ns: std.sys.Clock.now() + config.timeout_ms * 1_000_000 }
+    // 書けなくても、先に終了した理由が出力に残っていることがある。
+    if (try child.write_all(i.initialize)).is_ok() { let _ = try child.write_all(i.prompt) }
+    session.pump(mut child, mut socket)
+    // 出力の途中でも、子孫を含めて止めて回収する。
+    child.abort()
+    session.finish(mut socket)
+}
+
+priv fn refuse(mut socket: http.Socket, status: u16, message: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let _ = vamp.proxy.send_error_reply(mut socket, .AnthropicMessages, status, message, vamp.proxy.RouteHeaders {})
+}
+
+priv fn cli_command(account: CliAccount, config: CliConfig, model: str, effort: str) -> std.sys.Command {
+    let argv: Vec<str> = [
+        account.binary.clone(), "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages"
+        "--model", model.clone(), "--tools", "", "--strict-mcp-config", "--setting-sources", "", "--no-session-persistence", "--disable-slash-commands", "--max-turns", "1"
+    ]
+    if !effort.is_empty() {
+        argv.push("--effort")
+        argv.push(effort.clone())
+    }
+    let cmd = std.sys.argv_command(argv)
+    cmd.cwd = account.config_dir.clone()
+    cmd.env = .Some(["PATH=${config.path}", "HOME=${account.config_dir}", "CLAUDE_CONFIG_DIR=${account.config_dir}"])
+    cmd.timeout_ns = config.timeout_ms * 1_000_000
+    cmd
+}
+
+priv fn cli_spawn_options() -> std.sys.SpawnOptions {
+    let o = std.sys.SpawnOptions.piped()
+    // エラー出力には会話の一部が混ざることがある。読まずに捨てる。
+    o.stderr = .Null
+    o
+}
+
+/// 出力を待つ間に、相手の切断を確かめる間隔。
+priv const POLL_NS: u64 = 200_000_000
+
+/// 1 行の長さの上限。
+priv const MAX_CLI_LINE: u64 = 67_108_864
+
+/// 1 回の応答の状態。
+priv struct CliSession {
+    priv stream: bool
+    priv tools: str
+    priv deadline_ns: u64
+    priv lines: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// 改行を探し終えた長さ。
+    priv scanned: u64 = 0
+    priv quota: Vec<vamp.core.HeaderField> = []
+    priv message: MessageCollector = MessageCollector {}
+    /// 応答の最初のイベントを受け取った。
+    priv begun: bool = false
+    /// 応答ヘッダを送った。
+    priv headed: bool = false
+    /// `message_stop` まで届いた。
+    priv complete: bool = false
+    /// 失敗したときの状態コード。
+    priv status: u16 = 502
+    priv over: bool = false
+    priv gone: bool = false
+}
+
+priv fn CliSession.pump(mut s: CliSession, mut child: std.sys.IoChild, mut socket: http.Socket) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    while !s.over && !s.gone {
+        if std.sys.Clock.now() >= s.deadline_ns { return }
+        let got = try child.read_stdout_within(mut s.lines, POLL_NS)
+        match got {
+            .Ok(n) => {
+                if n == 0 { return }
+                s.take_lines(mut child, mut socket)
+                if s.lines.len() > MAX_CLI_LINE { return }
+            }
+            .Err(e) => {
+                if !(e.kind is .TimedOut) { return }
+                if is_closed(mut socket) { s.gone = true }
+            }
+        }
+    }
+}
+
+/// 相手が接続を閉じたか。リクエストの後には何も届かないので、読めるものがあれば閉じたとみなす。
+priv fn is_closed(mut socket: http.Socket) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let scratch = std.bytes.Bytes.new()
+    // 時間切れなら、まだ開いている。リセットは 1 回だけエラーになるが、次に読むと終わりになる。
+    let got: Option<u64> = try socket.read(mut scratch, 1, std.sys.Clock.now())
+    got.is_some()
+}
+
+priv fn CliSession.take_lines(mut s: CliSession, mut child: std.sys.IoChild, mut socket: http.Socket) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let start: u64 = 0
+    while !s.over && !s.gone {
+        let end = s.scanned
+        while end < s.lines.len() && s.lines.view_of()[end] != '\n' { end += 1 }
+        s.scanned = end
+        if end == s.lines.len() { break }
+        let step = read_cli_line(s.lines.view_range(start, end), s.tools)
+        s.scanned = end + 1
+        start = end + 1
+        s.apply(step, mut child, mut socket)
+    }
+    s.lines.consume(start)
+    s.scanned -= start
+}
+
+priv fn CliSession.apply(mut s: CliSession, step: CliStep, mut child: std.sys.IoChild, mut socket: http.Socket) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    match step {
+        .Event { event, data } => s.take_event(event, data, mut socket)
+        .Answer { line } => if (try child.write_all(line)).is_err() { s.over = true }
+        .Quota { info } => {
+            for h in quota_headers(info) { s.quota.push(h.clone()) }
+            // 定額の枠を超えて追加料金で続けることは許可していない。応答を始める前なら止める。
+            if !s.begun && (info.rejected || info.overage) {
+                s.status = 429
+                s.over = true
+            }
+        }
+        .Failed { status } => {
+            s.status = status
+            s.over = true
+        }
+        .Ignored => {}
+    }
+}
+
+priv fn CliSession.take_event(mut s: CliSession, event: str, data: str, mut socket: http.Socket) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if event == "message_start" {
+        // 途中で失敗したコマンドは最初からやり直す。送った分は取り消せない。
+        if s.headed {
+            s.over = true
+            return
+        }
+        s.begun = true
+        s.message = MessageCollector {}
+    }
+    if !s.begun { return }
+    if event == "message_stop" {
+        s.complete = true
+        s.over = true
+    }
+    if !s.stream {
+        if (try collect_event(mut s.message, data)).is_err() {
+            s.complete = false
+            s.over = true
+        }
+        return
+    }
+    let tx = std.bytes.Bytes.with_capacity(data.len() + 512)
+    if !s.headed {
+        s.headed = true
+        let w = http.begin_response(mut tx, 200, vamp.proxy.http_date())
+        for h in s.quota { let _ = w.header(mut tx, h.name, h.value) }
+        w.sse(mut tx).finish()
+    }
+    http.sse_event(mut tx, event, "", data)
+    if !vamp.proxy.write_out(mut socket, tx.view_of()) { s.gone = true }
+}
+
+/// 非ストリームの応答か、失敗を伝える。
+priv fn CliSession.finish(s: CliSession, mut socket: http.Socket) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if s.gone || s.headed && s.complete { return }
+    if s.headed {
+        let tx = std.bytes.Bytes.new()
+        http.sse_event(mut tx, "error", "", vamp.core.error_body(.AnthropicMessages, s.status, "The claude command stopped before finishing."))
+        let _ = vamp.proxy.write_out(mut socket, tx.view_of())
+        return
+    }
+    let status = s.status
+    let body = vamp.core.error_body(.AnthropicMessages, s.status, "The claude command could not answer.")
+    if s.complete {
+        let built: Option<str> = try collected_message(s.message)
+        if built is .Some(text) {
+            status = 200
+            body = text
+        }
+    }
+    let tx = std.bytes.Bytes.with_capacity(body.len() + 512)
+    let w = http.begin_response(mut tx, status, vamp.proxy.http_date())
+    let _ = w.header(mut tx, "content-type", "application/json")
+    let _ = w.header(mut tx, "connection", "close")
+    for h in s.quota { let _ = w.header(mut tx, h.name, h.value) }
+    let b = w.begin_body_sized(mut tx, body.len())
+    tx.push_str(body)
+    b.finish(mut tx)
+    let _ = vamp.proxy.write_out(mut socket, tx.view_of())
+}
+
+/// API の応答ヘッダと同じ形にして、`vamp.core.read_limits` に読ませる。
+priv fn quota_headers(q: CliQuota) -> Vec<vamp.core.HeaderField> {
+    let out: Vec<vamp.core.HeaderField> = []
+    let used: Option<f64> = if q.rejected { .Some(1.0) } else { q.utilization }
+    if !q.window.is_empty() && used is .Some(u) {
+        out.push(vamp.core.HeaderField { name: "anthropic-ratelimit-unified-${q.window}-utilization", value: "$u" })
+        if q.resets_at is .Some(at) { out.push(vamp.core.HeaderField { name: "anthropic-ratelimit-unified-${q.window}-reset", value: "$at" }) }
+    }
+    if q.rejected && q.resets_at is .Some(at) { out.push(vamp.core.HeaderField { name: "anthropic-ratelimit-unified-reset", value: "$at" }) }
+    out
+}

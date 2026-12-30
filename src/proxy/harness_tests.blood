@@ -14,8 +14,13 @@ priv struct Peer {
     priv key: str = ""
     /// `key` を OAuth のアクセストークンとして登録する。
     priv oauth: bool = false
-    /// 空ならモック上流。
+    /// 空ならモック上流。`MOCK` はモック上流のオリジンに置き換わる。
     priv base_url: str = ""
+    /// OAuth の更新用のトークン。空ならない。
+    priv refresh: str = ""
+    priv expires_at_ms: Option<u64> = .None
+    /// OAuth のアカウント ID か課金先。
+    priv account: str = ""
 }
 
 priv struct Scenario {
@@ -24,6 +29,14 @@ priv struct Scenario {
     priv replies: Vec<str>
     /// ゲートウェイへ順に送るリクエスト。
     priv requests: Vec<str>
+    /// モック上流を、このサブスクリプションの送信先とみなす。
+    priv vendor: Option<vamp.auth.Vendor> = .None
+    /// モックのトークンエンドポイントが順に返す応答。
+    priv token_replies: Vec<str> = []
+    priv mode: vamp.core.SelectionMode = .Order
+    priv timeouts: Timeouts = test_timeouts()
+    /// リクエストを順にではなく同時に送る。
+    priv at_once: bool = false
 }
 
 priv struct Observed {
@@ -33,12 +46,25 @@ priv struct Observed {
     priv received: Vec<str>
     priv events: Vec<vamp.store.UsageEvent>
     priv accounts: Vec<vamp.store.AccountView>
+    /// トークンエンドポイントが受け取ったリクエスト。
+    priv token_requests: Vec<str> = []
+    /// 終わったときに保存されていた OAuth のトークン。`アクセス 更新 課金先` の形。
+    priv saved: Vec<str> = []
 }
 
-priv struct Mock {
+pub struct Mock {
     priv listener: std.os.Fd
     priv received: std.sync.Mutex<Vec<str>>
 }
+
+pub fn Mock.open() -> Mock needs { std.sys.Net } fails { std.sys.IoError } {
+    Mock { listener: std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?, received: std.sync.Mutex.new([]) }
+}
+
+pub fn Mock.port(m: Mock) -> u16 needs { std.sys.Net } fails { std.sys.IoError } { std.sys.Net.local_port(m.listener)? }
+
+/// 受け取ったリクエスト。
+pub fn Mock.requests(m: Mock) -> Vec<str> { m.received.with { mut r => r.clone() } }
 
 priv const TEST_WAIT_NS: u64 = 10_000_000_000
 
@@ -65,7 +91,7 @@ priv fn read_to_end(mut s: http.Socket) -> str needs { std.sys.Net, std.sys.Poll
     rx.into_str_lossy()
 }
 
-priv fn run_mock(m: Mock, replies: Vec<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn run_mock(m: Mock, replies: Vec<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     for reply in replies {
         let accepted = try std.sys.Net.accept(m.listener)
         let .Ok(fd) = move accepted else { return }
@@ -96,17 +122,19 @@ priv fn call(port: u16, request: str) -> str needs { std.sys.Net, std.sys.Poll, 
     let _ = write_out(mut socket, request)
     let answer = read_to_end(mut socket)
     socket.close()
-    answer
+    // 本文の長さを偽る応答は、本物のクライアントでは読めない。
+    let length = header_of(answer, "Content-Length")
+    if length.is_empty() || length.trim_view() == "${body_of(answer).len()}" { answer } else { "" }
 }
 
 priv fn seed(peers: [Peer], port: u16, vault: vamp.store.Vault, now: u64) needs { sql.Db, std.sys.Random } fails { sql.Error, vamp.store.RepoError, vamp.store.VaultError } {
     let by = vamp.store.Stamp { actor: .Cli, now_ms: now }
     for p in peers {
-        let base = if p.base_url.is_empty() { "http://127.0.0.1:$port" } else { p.base_url.clone() }
+        let base = if p.base_url.is_empty() { "http://127.0.0.1:$port" } else { p.base_url.replace("MOCK", "http://127.0.0.1:$port") }
         let origin = vamp.store.url_origin(base) ?? ""
         if !p.key.is_empty() {
             let spec = vamp.store.CredentialSpec { ref_id: "key-${p.id}", provider: "test", origin: origin.to_owned() }
-            if p.oauth { vamp.store.save_oauth_tokens(vault, spec, vamp.store.OAuthInfo { expires_at_ms: .None, account_id: "", scope: "" }, p.key, .None, by)? }
+            if p.oauth { vamp.store.save_oauth_tokens(vault, spec, vamp.store.OAuthInfo { expires_at_ms: p.expires_at_ms, account_id: p.account.clone(), scope: "" }, p.key, refresh_of(p), by)? }
             else { vamp.store.register_credential(vault, spec, p.key, by)? }
         }
         vamp.store.add_connection(vamp.store.ConnectionSpec {
@@ -119,49 +147,99 @@ priv fn seed(peers: [Peer], port: u16, vault: vamp.store.Vault, now: u64) needs 
     }
 }
 
+priv fn refresh_of(p: Peer) -> Option<[u8]> from { p } {
+    let bytes: [u8] = p.refresh
+    if bytes.len() == 0 { .None } else { .Some(bytes) }
+}
+
+/// `vendor` の送信先とトークンエンドポイントを、モックに向けた設定。
+priv fn mock_auth_config(vendor: Option<vamp.auth.Vendor>, port: u16, token_port: u16) -> vamp.auth.AuthConfig {
+    let c = vamp.auth.default_config("dummy-client", "dummy-secret")
+    c.network = vamp.auth.Network { allow_private_host: true, timeouts: Timeouts { connect_ms: 2_000, stream_head_ms: 5_000, idle_ms: 2_000 } }
+    let origin = "http://127.0.0.1:$port"
+    let token_url = "http://127.0.0.1:$token_port/token"
+    match vendor {
+        .Some(.Codex) => c.codex = vamp.auth.OAuthClient { origin, token_url, ..c.codex.clone() }
+        .Some(.Claude) => c.claude = vamp.auth.OAuthClient { origin, token_url, ..c.claude.clone() }
+        .Some(.Gemini) => c.gemini = vamp.auth.OAuthClient { origin, token_url, ..c.gemini.clone() }
+        .None => {}
+    }
+    c
+}
+
+priv fn saved_tokens(peers: [Peer], port: u16, auth: vamp.auth.AuthManager) -> Vec<str> needs { sql.Db } fails { sql.Error, vamp.store.RepoError, vamp.store.VaultError } {
+    let out: Vec<str> = []
+    for p in peers {
+        if !p.oauth { continue }
+        let t = auth.vault.with { mut v => vamp.store.open_oauth_tokens(v, "key-${p.id}", "http://127.0.0.1:$port")? }
+        out.push("${std.text.from_utf8_slice(t.access_token()) ?? ""} ${std.text.from_utf8_slice(t.refresh_token() ?? b"") ?? ""} ${t.info.account_id}")
+        t.wipe()
+    }
+    out
+}
+
 priv fn test_timeouts() -> Timeouts { Timeouts { connect_ms: 2_000, stream_head_ms: 1_000, reply_head_ms: 1_000, idle_ms: 400, keepalive_ms: 100 } }
 
 /// ゲートウェイを起動し、リクエストを順に送り、使用量が保存されるまで待つ。
 priv fn play(s: Scenario) -> Observed
-    needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks }
+    needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, std.sys.Unix, std.sys.Process }
     fails { sql.Error, vamp.store.RepoError, vamp.store.VaultError, vamp.store.TokenConfigError, vamp.store.PathError, BindError, std.sys.IoError, std.os.Errno } {
     let dir = std.r#test.TempDir.with_prefix("vamp-proxy")?
     defer std.r#test.TempDir.close_quiet(move dir)
     let path = dir.join("vamp/vamp.db")?
     vamp.store.prepare_database(path)?
-    let mock = Mock { listener: std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?, received: std.sync.Mutex.new([]) }
+    let mock = Mock.open()?
     defer close_mock(move mock)
-    let mock_port = std.sys.Net.local_port(mock.listener)?
+    let mock_port = mock.port()?
+    let issuer = Mock.open()?
+    defer close_mock(move issuer)
+    let issuer_port = issuer.port()?
     let tokens = vamp.store.AuthTokens.new(.Some(CLIENT_TOKEN), .Some(ADMIN_TOKEN))?
     provide { sql.sqlite.Open(path, vamp.store.open_options()), http.DnsLookup, McpEndpoint.Absent } {
         vamp.store.configure_session()?
         let now = vamp.store.now_ms()
-        let vault = std.sync.Mutex.new(vamp.store.Vault.from_text("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")?)
-        defer vamp.store.Vault.close(std.sync.Mutex.into_inner(move vault))
-        vault.with { mut v => seed(s.peers, mock_port, v, now)? }
+        let auth = vamp.auth.AuthManager.new(vamp.store.Vault.from_text("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")?, mock_auth_config(s.vendor, mock_port, issuer_port))
+        defer auth.close()
+        auth.vault.with { mut v => seed(s.peers, mock_port, v, now)? }
+        vamp.store.save_routing_settings(vamp.store.RoutingSettings { mode: s.mode }, vamp.store.Stamp { actor: .Cli, now_ms: now })?
         let hub = vamp.store.Hub.open(now)?
         defer hub.release()
-        let server = Server.bind(ServerConfig { workers: 2, timeouts: test_timeouts() })?
+        let server = Server.bind(ServerConfig { workers: if s.at_once { s.requests.len() } else { 2 }, timeouts: s.timeouts })?
         defer server.close()
         let answers: Vec<str> = []
         scope {
             let writer = fork { hub.run() }
             let upstream = fork { run_mock(mock, s.replies) }
-            let gateway = fork { server.run(hub, vault, tokens) }
-            for r in s.requests { answers.push(call(server.port(), r)) }
+            let tokens_mock = fork { run_mock(issuer, s.token_replies) }
+            let gateway = fork { server.run(hub, auth, tokens) }
+            if s.at_once { answers = call_all(server.port(), s.requests) } else { for r in s.requests { answers.push(call(server.port(), r)) } }
             server.stop()
             std.tasks.Task.join_ok(move gateway)
             std.tasks.Task.cancel(move upstream)
+            std.tasks.Task.cancel(move tokens_mock)
             hub.close()
             std.tasks.Task.join_ok(move writer)
         }
         let events = vamp.store.recent_requests(100)?
         events.reverse()
-        Observed { answers, received: mock.received.with { mut r => r.clone() }, events, accounts: hub.accounts(vamp.store.now_ms()) }
+        Observed {
+            answers, received: mock.requests(), events, accounts: hub.accounts(vamp.store.now_ms())
+            token_requests: issuer.requests(), saved: saved_tokens(s.peers, mock_port, auth)?
+        }
     }
 }
 
-priv fn close_mock(move m: Mock) needs { std.sys.Net } {
+priv fn call_all(port: u16, requests: Vec<str>) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let out: Vec<str> = []
+    scope {
+        let calls = Vec.new_linear<std.tasks.Task<str, std.tasks.NoError>>()
+        for i in 0..requests.len() { calls.push_linear(fork { call(port, requests[i]) }) }
+        Vec.drain_with<std.tasks.Task<str, std.tasks.NoError>>(move calls) { move c => out.push(std.tasks.Task.join_ok(move c)) }
+    }
+    out
+}
+
+pub fn close_mock(move m: Mock) needs { std.sys.Net } {
     let Mock { listener, received } = move m
     std.sys.Net.close_quiet(move listener)
     let _ = std.sync.Mutex.into_inner(move received)
@@ -176,9 +254,9 @@ priv fn post_with(path: str, body: str, extra: str) -> str {
 
 priv fn get(path: str) -> str { "GET $path HTTP/1.1\r\nhost: 127.0.0.1\r\nauthorization: Bearer $CLIENT_TOKEN\r\n\r\n" }
 
-priv fn reply(status: u16, body: str) -> str { reply_with(status, body, "") }
+pub fn reply(status: u16, body: str) -> str { reply_with(status, body, "") }
 
-priv fn reply_with(status: u16, body: str, extra: str) -> str {
+pub fn reply_with(status: u16, body: str, extra: str) -> str {
     "HTTP/1.1 $status X\r\ncontent-type: application/json\r\n${extra}content-length: ${body.len()}\r\n\r\n$body"
 }
 
@@ -186,7 +264,7 @@ priv fn stream_reply(events: str) -> str { "HTTP/1.1 200 OK\r\ncontent-type: tex
 
 priv fn status_of(answer: str) -> str { if answer.len() >= 12 { answer[9..12].clone() } else { "" } }
 
-priv fn body_of(answer: str) -> str {
+pub fn body_of(answer: str) -> str {
     let at = answer.find("\r\n\r\n") ?? return ""
     answer[at + 4..].clone()
 }

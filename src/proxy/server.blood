@@ -63,7 +63,7 @@ pub fn Server.bind(move config: ServerConfig) -> Server needs { std.sys.Net } fa
 }
 
 priv const MAX_WORKERS: u64 = 256
-priv const MAX_BODY_LIMIT: u64 = 268_435_456
+pub const MAX_BODY_LIMIT: u64 = 268_435_456
 
 pub fn Server.port(s: Server) -> u16 { s.addr.port() }
 
@@ -82,17 +82,29 @@ pub fn Server.stop(s: Server) needs { std.sys.Net } {
 
 /// `stop` が呼ばれるか、呼び出し元のスコープが取り消されるまで動かす。取り消しは処理中のリクエストも打ち切る。
 ///
-/// `Vault` は `linear` でそのままでは共有できないので、`Mutex` に入れて渡す。
-pub fn Server.run(s: Server, hub: vamp.store.Hub, vault: std.sync.Mutex<vamp.store.Vault>, tokens: vamp.store.AuthTokens)
-    needs { sql.Db, McpEndpoint, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+/// `claude` コマンドのブリッジもここで動かす。ワーカーと同じ数だけあるので、ブリッジの空きを待つことはない。
+pub fn Server.run(s: Server, hub: vamp.store.Hub, auth: vamp.auth.AuthManager, tokens: vamp.store.AuthTokens)
+    needs {
+        sql.Db, McpEndpoint, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks
+        std.sys.Unix, std.sys.Process, std.sys.Fs
+    } {
     let accepted: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(1)
+    let jobs: std.sync.Channel<vamp.auth.BridgeJob> = std.sync.Channel.new(s.config.workers)
     scope {
         let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        for _ in 0..s.config.workers { workers.push_linear(fork { run_worker(accepted, s.config, hub, vault, tokens) }) }
+        let bridges = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..s.config.workers {
+            workers.push_linear(fork { run_worker(accepted, s.config, hub, auth, jobs, tokens) })
+            bridges.push_linear(fork { vamp.auth.run_bridge(jobs, auth.config().cli) })
+        }
         s.accept_until_stopped(accepted)
         std.sync.Channel.close(accepted)
         Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(move workers) { move worker => std.tasks.Task.join_ok(move worker) }
+        // 仕事を渡すワーカーがいなくなってから止める。
+        std.sync.Channel.close(jobs)
+        Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(move bridges) { move bridge => std.tasks.Task.join_ok(move bridge) }
     }
+    std.sync.Channel.close_drain(move jobs) { move job => job.discard() }
     std.sync.Channel.close_drain(move accepted) { move fd => std.sys.Net.close_quiet(move fd) }
 }
 
@@ -119,9 +131,9 @@ priv fn Server.accept_until_stopped(s: Server, accepted: std.sync.Channel<std.os
     }
 }
 
-priv fn run_worker(accepted: std.sync.Channel<std.os.Fd>, config: ServerConfig, hub: vamp.store.Hub, vault: std.sync.Mutex<vamp.store.Vault>, tokens: vamp.store.AuthTokens)
-    needs { sql.Db, McpEndpoint, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
-    provide { http.tls.Live, AuthProvider.Stored(vault) } {
+priv fn run_worker(accepted: std.sync.Channel<std.os.Fd>, config: ServerConfig, hub: vamp.store.Hub, auth: vamp.auth.AuthManager, jobs: std.sync.Channel<vamp.auth.BridgeJob>, tokens: vamp.store.AuthTokens)
+    needs { sql.Db, McpEndpoint, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Unix } {
+    provide { http.tls.Live, vamp.auth.Live(auth, jobs) } {
         loop {
             let next = try accepted.recv()
             let .Ok(fd) = move next else { break }
@@ -135,7 +147,7 @@ priv fn run_worker(accepted: std.sync.Channel<std.os.Fd>, config: ServerConfig, 
 }
 
 /// 受け取ったリクエスト。
-priv enum Received {
+pub enum Received {
     Ready { req: http.Request }
     Refused { status: u16 }
     Gone
@@ -143,7 +155,7 @@ priv enum Received {
 
 priv const READ_CHUNK: u64 = 65_536
 
-priv fn receive(mut socket: http.Socket, config: ServerConfig) -> Received needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn receive(mut socket: http.Socket, config: ServerConfig) -> Received needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let deadline = std.sys.Clock.now() + config.receive_ms * 1_000_000
     // Claude Code や Codex は多くのヘッダを送る。
     let limits = http.ConnLimits { max_head: 65_536, max_headers: 100, max_body: config.max_body }

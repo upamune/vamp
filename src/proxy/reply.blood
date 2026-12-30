@@ -17,12 +17,12 @@ priv fn RouteHeaders.write(h: RouteHeaders, w: http.ResponseWriter, mut tx: std.
 }
 
 /// 書き込めなければ `false`。クライアントが切断したとみなす。
-priv fn write_out(mut socket: http.Socket, bytes: [u8]) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn write_out(mut socket: http.Socket, bytes: [u8]) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let sent: Option<()> = try socket.write_all(bytes, std.sys.Clock.now() + WRITE_TIMEOUT_NS)
     sent.is_some()
 }
 
-priv fn http_date() -> str needs { std.sys.Clock } { http.format_date(std.sys.Clock.wall()) }
+pub fn http_date() -> str needs { std.sys.Clock } { http.format_date(std.sys.Clock.wall()) }
 
 /// 本文が揃っている応答を送る。
 pub fn send_body(mut socket: http.Socket, status: u16, content_type: str, body: [u8], route: RouteHeaders) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
@@ -32,8 +32,8 @@ pub fn send_body(mut socket: http.Socket, status: u16, content_type: str, body: 
     let _ = w.header(mut tx, "connection", "close")
     route.write(w, mut tx)
     let b = w.begin_body_sized(mut tx, body.len())
-    b.finish(mut tx)
     tx.push_bytes(body)
+    b.finish(mut tx)
     write_out(mut socket, tx.view_of())
 }
 

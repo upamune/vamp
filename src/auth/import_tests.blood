@@ -1,0 +1,149 @@
+/// 認証情報の取り込みのテスト。一時ディレクトリの作り物のファイルだけを使い、実際のホームディレクトリには触れない。
+namespace vamp.auth
+
+priv const TEST_KEY: str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+priv const BY: vamp.store.Stamp = vamp.store.Stamp { actor: .Cli, now_ms: 1_000 }
+
+priv fn put_file(path: str, text: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, mode)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, mode)?
+    std.sys.Fs.write_all(fd, text)?
+}
+
+/// `access refresh account` の形で、保存されたトークンを読み戻す。
+priv fn stored_text(m: AuthManager, ref_id: str, base_url: str) -> str needs { sql.Db } fails { sql.Error, vamp.store.RepoError, vamp.store.VaultError } {
+    let t = m.vault.with { mut v => vamp.store.open_oauth_tokens(v, ref_id, base_url)? }
+    let out = "${std.text.from_utf8_slice(t.access_token()) ?? ""} ${std.text.from_utf8_slice(t.refresh_token() ?? b"") ?? ""} ${t.info.account_id}"
+    t.wipe()
+    out
+}
+
+test "credentials of all three clis are imported and stored encrypted" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.with_prefix("vamp-home")?
+        defer std.r#test.TempDir.close_quiet(move home)
+        for name in [".codex", ".claude", ".gemini"] { std.sys.Fs.create_dir_mode("${home.path()}/$name", 0o700)? }
+        let id_token = fake_jwt("{\"https://api.openai.com/auth\":{\"chatgpt_account_id\":\"acct-9\"}}")
+        let access = fake_jwt("{\"exp\":4102444800}")
+        put_file("${home.path()}/.codex/auth.json", "{\"OPENAI_API_KEY\":null,\"tokens\":{\"id_token\":\"$id_token\",\"access_token\":\"$access\",\"refresh_token\":\"dummy-r1\"},\"last_refresh\":\"2026-01-01T00:00:00Z\"}", 0o600)?
+        put_file("${home.path()}/.claude/.credentials.json", "{\"claudeAiOauth\":{\"accessToken\":\"dummy-a2\",\"refreshToken\":\"dummy-r2\",\"expiresAt\":4102444800000,\"scopes\":[\"user:inference\",\"user:profile\"],\"subscriptionType\":\"max\"}}", 0o600)?
+        put_file("${home.path()}/.gemini/oauth_creds.json", "{\"access_token\":\"dummy-a3\",\"refresh_token\":\"dummy-r3\",\"scope\":\"s\",\"token_type\":\"Bearer\",\"expiry_date\":4102444800000.5}", 0o600)?
+        provide { sql.sqlite.MemoryWith(vamp.store.memory_options()) } {
+            let _ = vamp.store.migrate()?
+            let m = AuthManager.new(vamp.store.Vault.from_text(TEST_KEY)?, default_config("dummy-client", "dummy-secret"))
+            defer m.close()
+            for f in find_credential_files(home.path()) {
+                assert f.exists
+                let info = m.import_file(f.vendor, f.path, "ref-${provider_name(f.vendor)}", BY)?
+                assert info.expires_at_ms == .Some(4_102_444_800_000) && info.renewable
+                assert !"$info".contains("dummy-")
+                vamp.store.add_connection(plan_connection(match f.vendor {
+                    .Codex => .Codex
+                    .Claude => .ClaudeOAuth
+                    .Gemini => .GeminiOAuth
+                }, provider_name(f.vendor), info.ref_id, "test/*"), .None, BY)?
+            }
+            assert stored_text(m, "ref-openai", CODEX_URL)? == "$access dummy-r1 acct-9"
+            assert stored_text(m, "ref-anthropic", CLAUDE_ORIGIN)? == "dummy-a2 dummy-r2 "
+            assert stored_text(m, "ref-google", CODE_ASSIST_URL)? == "dummy-a3 dummy-r3 "
+            // 別の送信先では復号できない。
+            let elsewhere: Option<str> = try stored_text(m, "ref-openai", CLAUDE_ORIGIN)
+            assert elsewhere.is_none()
+            for c in vamp.store.list_credentials()? { assert !"$c".contains("dummy-") }
+        }
+    }
+}
+
+test "missing credential files are reported without reading anything" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.with_prefix("vamp-home")?
+        defer std.r#test.TempDir.close_quiet(move home)
+        for f in find_credential_files(home.path()) { assert !f.exists }
+        assert read_error("${home.path()}/.codex/auth.json") == .Some(.NotFound)
+    }
+}
+
+priv fn read_error(path: str) -> Option<ImportError> needs { std.sys.Fs } {
+    match move (try read_credential_file(path)) {
+        .Ok(s) => {
+            std.crypto.Secret.wipe(move s)
+            .None
+        }
+        .Err(e) => .Some(e)
+    }
+}
+
+test "links, directories, open permissions and large files are refused" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("vamp-home")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        put_file("${dir.path()}/good", "{}", 0o600)?
+        put_file("${dir.path()}/open", "{}", 0o644)?
+        put_file("${dir.path()}/big", " ".repeat(MAX_IMPORT_FILE + 1), 0o600)?
+        std.sys.Fs.symlink("${dir.path()}/good", "${dir.path()}/link")?
+        assert read_error("${dir.path()}/good").is_none()
+        assert read_error("${dir.path()}/link") == .Some(.NotRegularFile)
+        assert read_error(dir.path()) == .Some(.NotRegularFile)
+        assert read_error("${dir.path()}/open") == .Some(.Permissions(0o644))
+        assert read_error("${dir.path()}/big") == .Some(.TooLarge)
+    }
+}
+
+priv fn parse_error(vendor: Vendor, body: str) -> Option<ImportError> {
+    match move (try parse_credential_file(vendor, body)) {
+        .Ok(t) => {
+            t.wipe()
+            .None
+        }
+        .Err(e) => .Some(e)
+    }
+}
+
+test "broken or incomplete credential files are refused" {
+    for vendor in [Vendor.Codex, Vendor.Claude, Vendor.Gemini] {
+        for bad in ["", "{", "[]", "null", "{} {}"] { assert parse_error(vendor, bad) == .Some(.Malformed) }
+        assert parse_error(vendor, "{}") == .Some(.NoToken)
+    }
+    // API キーだけでログインしている。
+    assert parse_error(.Codex, "{\"OPENAI_API_KEY\":\"dummy\"}") == .Some(.NoToken)
+    assert parse_error(.Codex, "{\"tokens\":{\"access_token\":\"a\",\"account_id\":\"x\\r\\ny\"}}") == .Some(.Malformed)
+    assert parse_error(.Claude, "{\"claudeAiOauth\":{\"accessToken\":5}}") == .Some(.Malformed)
+    assert parse_error(.Claude, "{\"claudeAiOauth\":{\"accessToken\":\"a b\"}}") == .Some(.Malformed)
+    assert parse_error(.Gemini, "{\"access_token\":\"a\",\"expiry_date\":\"soon\"}") == .Some(.Malformed)
+}
+
+test "setup tokens, gemini keys and cli accounts are checked before they are stored" {
+    provide { std.sys.Host, sql.sqlite.MemoryWith(vamp.store.memory_options()) } {
+        let _ = vamp.store.migrate()?
+        let m = AuthManager.new(vamp.store.Vault.from_text(TEST_KEY)?, default_config("", ""))
+        defer m.close()
+        let info = m.register_setup_token("setup", secret_copy("sk-ant-oat01-dummy"), BY)?
+        assert !info.renewable && info.expires_at_ms.is_none()
+        assert (try m.register_setup_token("setup2", secret_copy("sk-ant-api03-dummy"), BY)) == .Err(.InvalidRequest)
+        m.register_gemini_key("gem", secret_copy("AIzadummydummydummydummy"), BY)?
+        assert (try m.register_gemini_key("gem2", secret_copy("sk-dummydummydummydummy"), BY)) == .Err(.InvalidRequest)
+        vamp.store.add_connection(plan_connection(.GeminiCredits, "credits", "gem", "google/*"), .None, BY)?
+
+        let dir = std.r#test.TempDir.with_prefix("vamp-cli")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (home, open, bin) = ("${dir.path()}/home", "${dir.path()}/open", "${dir.path()}/claude")
+        std.sys.Fs.create_dir_mode(home, 0o700)?
+        std.sys.Fs.create_dir_mode(open, 0o755)?
+        put_file(bin, "", 0o700)?
+        put_file("${dir.path()}/plain", "", 0o600)?
+        std.sys.Fs.symlink(home, "${dir.path()}/link")?
+        m.register_claude_cli("cli", CliAccount { config_dir: home.clone(), binary: bin.clone() }, BY)?
+        vamp.store.add_connection(plan_connection(.ClaudeCli, "cli", "cli", "anthropic/*"), .None, BY)?
+        let root = dir.path().clone()
+        // 設定ディレクトリの指定が悪いものと、実行ファイルの指定が悪いもの。
+        let bad_dirs: Vec<(str, CliAccountError)> = [
+            ("home", .InvalidPath), ("$root/x/../home", .InvalidPath), ("$root/link", .NotDirectory), ("$root/none", .NotDirectory), ("$root/claude", .NotDirectory)
+        ]
+        for (config_dir, why) in bad_dirs { assert (try check_cli_account(CliAccount { config_dir: config_dir.clone(), binary: bin.clone() })) == .Err(why) }
+        for (binary, why) in [("claude", CliAccountError.InvalidPath), ("$root/plain", CliAccountError.NotExecutable), ("$root/none", CliAccountError.NotExecutable)] {
+            assert (try check_cli_account(CliAccount { config_dir: home.clone(), binary: binary.clone() })) == .Err(why)
+        }
+        assert (try check_cli_account(CliAccount { config_dir: open, binary: bin })) is .Err(.Permissions(_))
+    }
+}

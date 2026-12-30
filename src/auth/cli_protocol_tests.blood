@@ -1,0 +1,87 @@
+/// `claude` コマンドとの行のやり取りのテスト。
+namespace vamp.auth
+
+/// コマンドに渡す会話の内容。
+priv fn prompt_of(body: str) -> std.json.Value fails { std.json.Bad, std.NotFound } {
+    std.json.Value.parse(cli_input(body)?.prompt)?.get("message")?.get("content")?
+}
+
+test "a single message is passed to the command unchanged" {
+    assert prompt_of("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}")?.encode() == "[{\"type\":\"text\",\"text\":\"hi\"}]"
+    let image = "[{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"AA\"}}]"
+    assert prompt_of("{\"messages\":[{\"role\":\"user\",\"content\":$image}]}")?.encode() == image
+}
+
+test "a longer conversation becomes a transcript in order" {
+    let body = r#"{"messages":[{"role":"user","content":"q1"},{"role":"assistant","content":[{"type":"thinking","thinking":"secret","signature":"s"},{"type":"tool_use","id":"t1","name":"f","input":{"a":1}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"r1","is_error":true}]}]}"#
+    let content = prompt_of(body)?
+    let text = ""
+    for i in 1..content.len() { text = "$text${content.at(i)?.get("text")?.as_str() ?? "?"}" }
+    assert text == r#"<message role="user">q1</message><message role="assistant"><tool_use id="t1" name="f">{"a":1}</tool_use></message><message role="user"><tool_result tool_use_id="t1" is_error="true">r1</tool_result></message>"#
+}
+
+test "the system prompt and tools are sent in the control messages" {
+    let i = cli_input(r#"{"stream":true,"system":[{"type":"text","text":"s1"},{"type":"text","text":"s2"}],"output_config":{"effort":"high"},"tools":[{"name":"f"}],"messages":[]}"#)?
+    assert i.stream && i.effort == "high" && i.tools == r#"[{"name":"f","description":"","inputSchema":{"type":"object"}}]"#
+    let request = std.json.Value.parse(i.initialize)?.get("request")?
+    assert request.get("systemPrompt")?.encode() == "[\"s1\",\"s2\"]" && request.get("sdkMcpServers")?.encode() == "[\"vamp\"]"
+    let bare = cli_input(r#"{"output_config":{"effort":"--x"},"tool_choice":{"type":"none"},"tools":[{"name":"f"}],"messages":[]}"#)?
+    assert bare.effort == "" && bare.tools == "[]" && bare.initialize.contains("\"systemPrompt\":[\"\"]") && !bare.initialize.contains("sdkMcpServers")
+}
+
+priv fn answer_to(request: str) -> str {
+    match read_cli_line("{\"type\":\"control_request\",\"request_id\":\"q\",\"request\":$request}", "[7]") {
+        .Answer { line } => line
+        _ => ""
+    }
+}
+
+priv fn mcp(message: str) -> str { "{\"subtype\":\"mcp_message\",\"server_name\":\"vamp\",\"message\":$message}" }
+
+test "the command can list tools but never run them" {
+    assert answer_to(mcp("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}")).contains("\"mcp_response\":{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"tools\":[7]}}")
+    assert answer_to(mcp("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\"}}")).contains("\"protocolVersion\":\"2025-11-25\"")
+    assert answer_to(mcp("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\"}")).contains("-32601")
+    assert answer_to(mcp("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")).contains("\"result\":{}")
+    for other in ["{\"subtype\":\"can_use_tool\"}", "{\"subtype\":\"mcp_message\",\"server_name\":\"x\",\"message\":{}}", "{}"] { assert answer_to(other).contains("\"subtype\":\"error\"") }
+}
+
+test "message events become one message" {
+    let c = MessageCollector {}
+    for data in [
+        r#"{"type":"message_start","message":{"id":"m","type":"message","role":"assistant","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":3,"output_tokens":1}}}"#
+        r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"a\"b"}}"#
+        r#"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"t","name":"f","input":{}}}"#
+        r#"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"x\":"}}"#
+        r#"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"1}"}}"#
+        r#"{"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"input_tokens":null,"output_tokens":9}}"#
+    ] { collect_event(mut c, data)? }
+    assert collected_message(c)? == r#"{"id":"m","type":"message","role":"assistant","stop_sequence":null,"stop_reason":"tool_use","content":[{"type":"text","text":"a\"b"},{"type":"tool_use","id":"t","name":"f","input":{"x":1}}],"usage":{"input_tokens":3,"output_tokens":9}}"#
+}
+
+/// どんな行でも止まらない。
+priv fn lines_are_total(mut t: std.Tape) -> bool {
+    let kinds = ["stream_event", "assistant", "result", "rate_limit_event", "control_request", "x"]
+    let part = [
+        "\"event\":{\"type\":\"content_block_start\",\"content_block\":{\"type\":\"tool_use\",\"name\":\"mcp__vamp__\"}}", "\"event\":5", "\"error\":\"overloaded\""
+        "\"rate_limit_info\":{\"utilization\":1e300,\"resetsAt\":18446744073709551615}", "\"request\":{\"subtype\":\"mcp_message\",\"server_name\":\"vamp\",\"message\":{\"id\":null}}", "\"is_error\":1"
+    ][t.pick(6)].clone()
+    let line = if t.pick(4) == 0 { t.utf8(40) } else { "{\"type\":\"${kinds[t.pick(kinds.len())]}\",$part}" }
+    let c = MessageCollector {}
+    match read_cli_line(line, "[]") {
+        .Quota { info } => { let _ = vamp.core.read_limits(quota_headers(info), t.draw<u32>().to_u64()) }
+        .Event { data, .. } => { let _ = try collect_event(mut c, data) }
+        _ => {}
+    }
+    let _ = try collected_message(c)
+    let _ = try cli_input(line)
+    let _ = decode_cli_account(line)
+    true
+}
+
+test "arbitrary command output never traps" (seed: u64, mut t: std.Tape) { assert lines_are_total(mut t) }
+
+test "arbitrary command output never traps (200 trials)" {
+    verify.property(seed: 45, trials: 200) { mut t => lines_are_total(mut t) }
+}

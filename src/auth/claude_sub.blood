@@ -1,0 +1,32 @@
+/// Claude のサブスクリプション。API へ直接送る `claude-oauth` の部分。`claude` コマンドを使う方法は `claude_cli` にある。
+///
+/// 公式クライアントを装うためのヘッダやシステムプロンプトは付けない。そのため提供元に断られることがある。
+namespace vamp.auth
+
+pub const CLAUDE_ORIGIN: str = "https://api.anthropic.com"
+
+/// OAuth のトークンで Messages API を呼ぶときに必要なヘッダ。
+priv const CLAUDE_OAUTH_BETA: str = "oauth-2025-04-20"
+
+/// 更新だけに使う。ログインは `claude setup-token` か、公式 CLI でのログインの取り込みで行う。
+pub fn claude_client() -> OAuthClient { claude_client_at(CLAUDE_ORIGIN, "https://console.anthropic.com/v1/oauth/token") }
+
+pub fn claude_client_at(origin: str, token_url: str) -> OAuthClient {
+    OAuthClient { origin: origin.clone(), token_url: token_url.clone(), client_id: "9d1c250a-e61b-44d9-88ed-5944d1962f5e", refresh_as_json: true }
+}
+
+/// `~/.claude/.credentials.json`。
+priv fn read_claude_credentials(body: [u8]) -> TokenSet fails { std.json.Bad, OAuthError } {
+    let root = whole_object(body)?
+    let .Some(oauth) = root.opt_field("claudeAiOauth")? else { fail OAuthError.Denied }
+    let scope = ""
+    if oauth.opt_field("scopes")? is .Some(found) {
+        let list = found
+        while list.next_elem()? is .Some(s) { scope = if scope.is_empty() { s.as_str()? } else { "$scope ${s.as_str()?}" } }
+    }
+    let expires_at_ms = oauth.opt_u64("expiresAt")?
+    imported(oauth, "accessToken", "refreshToken", vamp.store.OAuthInfo { expires_at_ms, account_id: "", scope: clipped(scope) })?
+}
+
+/// `claude setup-token` が表示する、更新できない長期のトークンか。
+priv fn is_setup_token(token: [u8]) -> bool { std.bytes.starts_with(token, b"sk-ant-oat") && is_token(token) }

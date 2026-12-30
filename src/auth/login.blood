@@ -1,0 +1,274 @@
+/// ログインの手順。始めてから終わるまでの秘密値をメモリーだけに置き、終わったトークンを暗号化して保存する。
+///
+/// CLI の `vamp login` と MCP のログイン用ツールは、どちらもここの関数を順に呼ぶ。
+namespace vamp.auth
+
+/// 同時に進められるログインの数。
+pub const MAX_LOGINS: u64 = 16
+
+/// ログインを終えるまでの時間。
+pub const LOGIN_TTL_MS: u64 = 900_000
+
+/// 進行中のログイン。値が linear なので `std.SecureMap` には入れられない。数が少ないので `Vec` を順に調べる。
+priv linear struct LoginSession {
+    priv id: str
+    priv vendor: Vendor
+    priv ref_id: str
+    priv expires_at_ms: u64
+    /// これより前には問い合わせない。ブラウザーでのログインでは使わない。
+    priv next_poll_ms: u64 = 0
+    priv flow: LoginFlow
+}
+
+priv enum LoginFlow {
+    Browser { verifier: std.crypto.Secret<std.bytes.Bytes>, state: std.crypto.Secret<std.bytes.Bytes>, redirect_uri: str }
+    Device { handle: std.crypto.Secret<std.bytes.Bytes>, user_code: str, interval_ms: u64 }
+}
+
+priv fn wipe_login(move s: LoginSession) {
+    let LoginSession { flow, .. } = move s
+    match move flow {
+        .Browser { verifier, state, .. } => {
+            std.crypto.Secret.wipe(move verifier)
+            std.crypto.Secret.wipe(move state)
+        }
+        .Device { handle, .. } => std.crypto.Secret.wipe(move handle)
+    }
+}
+
+/// 利用者に見せる内容。
+@derive(Eq, Show)
+pub struct LoginPrompt {
+    pub session_id: str
+    pub vendor: Vendor
+    /// ブラウザーで開く URL。
+    pub url: str
+    /// `url` で入力するコード。ブラウザーでのログインでは空。
+    pub user_code: str
+    pub expires_at_ms: u64
+    /// `poll_device_login` を呼ぶ間隔。ブラウザーでのログインでは 0。
+    pub poll_interval_ms: u64
+}
+
+@derive(Eq, Show)
+pub enum LoginProgress {
+    /// まだ承認されていない。この時刻より前に呼んでも問い合わせない。
+    Pending { next_poll_ms: u64 }
+    Done { account: AccountInfo }
+}
+
+/// 期限切れを片付けてから加える。
+priv fn AuthManager.add_login(m: AuthManager, move s: LoginSession, now_ms: u64) fails { OAuthError } {
+    let refused = m.logins.with { mut all =>
+        drop_expired(mut all, now_ms)
+        if all.len() >= MAX_LOGINS { Option<LoginSession>.Some(move s) } else {
+            all.push_linear(move s)
+            Option<LoginSession>.None
+        }
+    }
+    if move refused is .Some(extra) {
+        wipe_login(move extra)
+        fail OAuthError.TooManySessions
+    }
+}
+
+priv fn drop_expired(mut all: Vec<LoginSession>, now_ms: u64) {
+    let i: u64 = 0
+    while i < all.len() {
+        if all[i].expires_at_ms > now_ms {
+            i += 1
+            continue
+        }
+        if move (try all.swap_remove(i)) is .Ok(old) { wipe_login(move old) }
+    }
+}
+
+/// 進行中のログインの数。
+pub fn AuthManager.login_count(m: AuthManager, now_ms: u64) -> u64 {
+    m.logins.with { mut all =>
+        drop_expired(mut all, now_ms)
+        all.len()
+    }
+}
+
+/// ログインをやめる。なければ `false`。
+pub fn AuthManager.cancel_login(m: AuthManager, session_id: str) -> bool {
+    let found = m.logins.with { mut all => take_login(mut all, session_id) }
+    let .Some(s) = move found else { return false }
+    wipe_login(move s)
+    true
+}
+
+priv fn take_login(mut all: Vec<LoginSession>, session_id: str) -> Option<LoginSession> {
+    let at = all.find_index({ s => std.crypto.ct_eq(s.id, session_id) }) ?? return .None
+    let taken: Option<LoginSession> = try all.swap_remove(at)
+    move taken
+}
+
+priv fn new_session_id() -> str needs { std.sys.Random } fails { OAuthError } {
+    let random = random_secret()?
+    defer std.crypto.Secret.wipe(move random)
+    std.text.from_utf8_slice(random.expose_bytes()) ?? ""
+}
+
+/// 認可コードを受け取ってよいリダイレクト先。手元で待ち受けるアドレスだけを許す。
+priv fn is_loopback_redirect(uri: str) -> bool {
+    let origin = vamp.store.url_origin(uri) ?? return false
+    for host in ["http://127.0.0.1:", "http://localhost:"] { if origin.starts_with(host) { return true } }
+    false
+}
+
+/// ブラウザーでのログイン（認可コードと PKCE）を始める。
+///
+/// `redirect_uri` が空なら提供元の既定のものを使う。待ち受けは呼び出し側が行い、受け取った URL を `parse_callback` に渡す。
+pub fn AuthManager.start_browser_login(m: AuthManager, vendor: Vendor, ref_id: str, redirect_uri: str) -> LoginPrompt needs { std.sys.Clock, std.sys.Random } fails { OAuthError } {
+    let client = m.config.client(vendor)
+    if client.authorize_url.is_empty() || client.client_id.is_empty() { fail OAuthError.NotConfigured }
+    let redirect = if redirect_uri.is_empty() { client.redirect_uri.clone() } else { redirect_uri.clone() }
+    if !vamp.store.is_ref_id(ref_id) || !is_loopback_redirect(redirect) { fail OAuthError.InvalidRequest }
+    let now = vamp.store.now_ms()
+    let id = new_session_id()?
+    let verifier = random_secret()?
+    let made = try random_secret()
+    let state = match move made {
+        .Ok(s) => move s
+        .Err(e) => {
+            std.crypto.Secret.wipe(move verifier)
+            fail e
+        }
+    }
+    let url = authorize_url(client, redirect, code_challenge(verifier.expose_bytes()), state.expose_bytes())
+    let expires_at_ms = now + LOGIN_TTL_MS
+    let session = LoginSession { id: id.clone(), vendor, ref_id: ref_id.clone(), expires_at_ms, flow: .Browser { verifier: move verifier, state: move state, redirect_uri: redirect } }
+    m.add_login(move session, now)?
+    LoginPrompt { session_id: id, vendor, url, user_code: "", expires_at_ms, poll_interval_ms: 0 }
+}
+
+/// 受け取った認可コードをトークンに替えて保存する。
+///
+/// `state` が合えば、結果によらずセッションは終わる。合わなければ残す。偽のコールバックで正しいログインを妨げられないようにするため。
+pub fn AuthManager.complete_browser_login(m: AuthManager, session_id: str, move callback: Callback, by: vamp.store.Stamp) -> AccountInfo
+    needs { sql.Db, http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { OAuthError } {
+    defer callback.wipe()
+    let now = vamp.store.now_ms()
+    let taken: Result<LoginSession, OAuthError> = m.logins.with { mut all =>
+        drop_expired(mut all, now)
+        let at = all.find_index({ s => std.crypto.ct_eq(s.id, session_id) }) ?? return Result<LoginSession, OAuthError>.Err(OAuthError.UnknownSession)
+        let matches = match all[at].flow {
+            .Browser { state, .. } => std.crypto.ct_eq(state.expose_bytes(), callback.state.expose_bytes())
+            .Device { .. } => return Result<LoginSession, OAuthError>.Err(OAuthError.UnknownSession)
+        }
+        if !matches { return Result<LoginSession, OAuthError>.Err(OAuthError.StateMismatch) }
+        let removed = try all.swap_remove(at)
+        match move removed {
+            .Ok(s) => .Ok(move s)
+            .Err(_) => .Err(OAuthError.UnknownSession)
+        }
+    }
+    let session = move taken?
+    let LoginSession { vendor, ref_id, flow, .. } = move session
+    match move flow {
+        .Browser { verifier, state, redirect_uri } => {
+            defer std.crypto.Secret.wipe(move verifier)
+            std.crypto.Secret.wipe(move state)
+            m.exchange(vendor, ref_id, callback.code.expose_bytes(), verifier.expose_bytes(), redirect_uri, by)?
+        }
+        .Device { handle, .. } => {
+            std.crypto.Secret.wipe(move handle)
+            fail OAuthError.UnknownSession
+        }
+    }
+}
+
+/// 認可コードは 1 回しか使えない。失敗しても再送しない。
+priv fn AuthManager.exchange(m: AuthManager, vendor: Vendor, ref_id: str, code: [u8], verifier: [u8], redirect_uri: str, by: vamp.store.Stamp) -> AccountInfo
+    needs { sql.Db, http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { OAuthError } {
+    let client = m.config.client(vendor)
+    let pairs: Vec<(str, [u8])> = [
+        field("grant_type", "authorization_code"), field("code", code), field("redirect_uri", redirect_uri), field("client_id", client.client_id), field("code_verifier", verifier)
+    ]
+    if !client.client_secret.is_empty() { pairs.push(field("client_secret", client.client_secret)) }
+    let tokens = request_tokens(m.config.network, client.token_url, pairs, false, vamp.store.now_ms())?
+    defer tokens.wipe()
+    save_tokens(m, vendor, provider_name(vendor), ref_id, tokens, by)?
+}
+
+/// Device Code でのログインを始める。ブラウザーのない環境で使う。
+pub fn AuthManager.start_device_login(m: AuthManager, vendor: Vendor, ref_id: str) -> LoginPrompt
+    needs { http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { OAuthError } {
+    let client = m.config.client(vendor)
+    if client.device_url.is_empty() || client.client_id.is_empty() { fail OAuthError.NotConfigured }
+    if !vamp.store.is_ref_id(ref_id) { fail OAuthError.InvalidRequest }
+    if m.login_count(vamp.store.now_ms()) >= MAX_LOGINS { fail OAuthError.TooManySessions }
+    let id = new_session_id()?
+    let started = start_device(m.config.network, client)?
+    let DeviceStart { handle, user_code, interval_ms } = move started
+    let now = vamp.store.now_ms()
+    let expires_at_ms = now + LOGIN_TTL_MS
+    let session = LoginSession {
+        id: id.clone(), vendor, ref_id: ref_id.clone(), expires_at_ms, next_poll_ms: now + interval_ms
+        flow: .Device { handle: move handle, user_code: user_code.clone(), interval_ms }
+    }
+    m.add_login(move session, now)?
+    LoginPrompt { session_id: id, vendor, url: device_verification_url(client), user_code, expires_at_ms, poll_interval_ms: interval_ms }
+}
+
+/// 問い合わせの準備。
+priv enum DevicePoll {
+    Early { next_poll_ms: u64 }
+    Ready { vendor: Vendor, handle: std.crypto.Secret<std.bytes.Bytes>, user_code: str, next_poll_ms: u64 }
+    Unknown
+}
+
+/// 承認されたかを 1 回だけ問い合わせ、承認されていればトークンを保存する。`Done` を返すとセッションは終わる。
+pub fn AuthManager.poll_device_login(m: AuthManager, session_id: str, by: vamp.store.Stamp) -> LoginProgress
+    needs { sql.Db, http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { OAuthError } {
+    let now = vamp.store.now_ms()
+    let next = m.logins.with { mut all =>
+        drop_expired(mut all, now)
+        prepare_poll(mut all, session_id, now)
+    }
+    match move next {
+        .Unknown => fail OAuthError.UnknownSession
+        .Early { next_poll_ms } => .Pending(next_poll_ms)
+        .Ready { vendor, handle, user_code, next_poll_ms } => {
+            defer std.crypto.Secret.wipe(move handle)
+            let client = m.config.client(vendor)
+            let polled = try poll_device(m.config.network, client, handle.expose_bytes(), user_code)
+            let answer = match move polled {
+                .Ok(a) => move a
+                .Err(e) => {
+                    // 断られたら、同じコードを続けて使うことはできない。
+                    if e is .Denied { let _ = m.cancel_login(session_id) }
+                    fail e
+                }
+            }
+            let .Some(code) = move answer else { return .Pending(next_poll_ms) }
+            let DeviceCode { code: secret_code, verifier } = move code
+            defer std.crypto.Secret.wipe(move secret_code)
+            defer std.crypto.Secret.wipe(move verifier)
+            let taken = m.logins.with { mut all => take_login(mut all, session_id) }
+            // 問い合わせている間に取り消された。
+            let .Some(session) = move taken else { fail OAuthError.UnknownSession }
+            let ref_id = session.ref_id.clone()
+            wipe_login(move session)
+            .Done(m.exchange(vendor, ref_id, secret_code.expose_bytes(), verifier.expose_bytes(), device_redirect_uri(client), by)?)
+        }
+    }
+}
+
+/// 次の時刻を先に進めるので、同時に呼ばれても問い合わせは重ならない。
+priv fn prepare_poll(mut all: Vec<LoginSession>, session_id: str, now_ms: u64) -> DevicePoll {
+    let at = all.find_index({ s => std.crypto.ct_eq(s.id, session_id) }) ?? return .Unknown
+    let vendor = all[at].vendor
+    let due = all[at].next_poll_ms
+    let (handle, user_code, interval_ms) = match all[at].flow {
+        .Browser { .. } => return .Unknown
+        .Device { handle, user_code, interval_ms } => {
+            if now_ms < due { return .Early(due) }
+            (secret_copy(handle.expose_bytes()), user_code.clone(), interval_ms)
+        }
+    }
+    all[at].next_poll_ms = now_ms + interval_ms
+    .Ready { vendor, handle: move handle, user_code, next_poll_ms: now_ms + interval_ms }
+}

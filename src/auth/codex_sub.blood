@@ -1,0 +1,99 @@
+/// ChatGPT のサブスクリプション（Codex）。
+///
+/// エンドポイントと形式は、公開されている Codex CLI のソースに合わせた。公式に文書化された API ではない。
+namespace vamp.auth
+
+pub const CODEX_ORIGIN: str = "https://chatgpt.com"
+/// Responses API の形式で受け付ける、完全なエンドポイント。
+pub const CODEX_URL: str = "https://chatgpt.com/backend-api/codex/responses"
+
+pub fn codex_client() -> OAuthClient { codex_client_at(CODEX_ORIGIN, "https://auth.openai.com") }
+
+/// `issuer` は末尾に `/` のない認証サーバーの URL。
+pub fn codex_client_at(origin: str, issuer: str) -> OAuthClient {
+    OAuthClient {
+        origin: origin.clone(), authorize_url: "$issuer/oauth/authorize", token_url: "$issuer/oauth/token", device_url: issuer.clone()
+        client_id: "app_EMoamEEZ73f0CkXaXp7hrann", redirect_uri: "http://localhost:1455/auth/callback"
+        scope: "openid profile email offline_access"
+        extra: [("id_token_add_organizations", "true"), ("codex_cli_simplified_flow", "true")]
+        refresh_as_json: true
+    }
+}
+
+/// `~/.codex/auth.json`。
+priv fn read_codex_auth(body: [u8]) -> TokenSet fails { std.json.Bad, OAuthError } {
+    let root = whole_object(body)?
+    let .Some(tokens) = root.opt_field("tokens")? else { fail OAuthError.Denied }
+    let id_token = secret_field(tokens, "id_token")?
+    defer std.crypto.Secret.wipe(move id_token)
+    let account = tokens.str_or("account_id", "")?
+    if account.is_empty() { account = read_jwt(id_token.expose_bytes()).account_id }
+    if !account.is_empty() && !is_account_id(account) { fail OAuthError.BadReply }
+    let claims = read_jwt(tokens.opt_str_raw("access_token")? ?? b"")
+    if account.is_empty() { account = claims.account_id }
+    imported(tokens, "access_token", "refresh_token", vamp.store.OAuthInfo { expires_at_ms: claims.expires_at_ms, account_id: account, scope: "" })?
+}
+
+// ---- Device Code ----
+
+/// 開始の応答。利用者は `url` を開いて `user_code` を入力する。
+priv linear struct DeviceStart { priv handle: std.crypto.Secret<std.bytes.Bytes>, priv user_code: str, priv interval_ms: u64 }
+
+priv fn device_verification_url(client: OAuthClient) -> str { "${client.device_url}/codex/device" }
+
+priv fn device_redirect_uri(client: OAuthClient) -> str { "${client.device_url}/deviceauth/callback" }
+
+priv fn start_device(net: Network, client: OAuthClient) -> DeviceStart
+    needs { http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { OAuthError } {
+    let reply = post_pairs(net, "${client.device_url}/api/accounts/deviceauth/usercode", [("client_id", std.bytes.of_str(client.client_id))], true)?
+    let status = reply.status
+    let body = reply.into_body()
+    defer std.crypto.Secret.wipe(move body)
+    check_status(status)?
+    let read: Option<DeviceStart> = try read_device_start(body.expose_bytes())
+    let .Some(d) = move read else { fail OAuthError.BadReply }
+    move d
+}
+
+priv fn read_device_start(body: [u8]) -> DeviceStart fails { std.json.Bad, OAuthError } {
+    let root = whole_object(body)?
+    let user_code = root.opt_str("user_code")? ?? root.str_or("usercode", "")?
+    if !is_account_id(user_code) { fail OAuthError.BadReply }
+    let interval: u64 = 5
+    if root.opt_field("interval")? is .Some(c) {
+        // 実際の応答では文字列になっている。
+        let text = if c.kind()? is .Str { c.as_str()? } else { "${c.as_u64()?}" }
+        interval = text.trim_view().to_owned().parse_u64() ?? 5
+    }
+    let handle = secret_field(root, "device_auth_id")?
+    errdefer std.crypto.Secret.wipe(move handle)
+    if !is_token(handle.expose_bytes()) { fail OAuthError.BadReply }
+    DeviceStart { handle: move handle, user_code, interval_ms: std.num.clamp(interval, 1, 60) * 1_000 }
+}
+
+/// 利用者が承認した後に受け取る認可コード。`code_verifier` は認証サーバーが作る。
+priv linear struct DeviceCode { priv code: std.crypto.Secret<std.bytes.Bytes>, priv verifier: std.crypto.Secret<std.bytes.Bytes> }
+
+/// まだ承認されていなければ `.None`。
+priv fn poll_device(net: Network, client: OAuthClient, handle: [u8], user_code: str) -> Option<DeviceCode>
+    needs { http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { OAuthError } {
+    let reply = post_pairs(net, "${client.device_url}/api/accounts/deviceauth/token", [("device_auth_id", handle), ("user_code", std.bytes.of_str(user_code))], true)?
+    let status = reply.status
+    let body = reply.into_body()
+    defer std.crypto.Secret.wipe(move body)
+    if status == 403 || status == 404 { return .None }
+    check_status(status)?
+    let read: Option<DeviceCode> = try read_device_code(body.expose_bytes())
+    let .Some(d) = move read else { fail OAuthError.BadReply }
+    .Some(move d)
+}
+
+priv fn read_device_code(body: [u8]) -> DeviceCode fails { std.json.Bad, OAuthError } {
+    let root = whole_object(body)?
+    let verifier = secret_field(root, "code_verifier")?
+    errdefer std.crypto.Secret.wipe(move verifier)
+    let code = secret_field(root, "authorization_code")?
+    errdefer std.crypto.Secret.wipe(move code)
+    if !is_token(code.expose_bytes()) || !is_token(verifier.expose_bytes()) { fail OAuthError.BadReply }
+    DeviceCode { code: move code, verifier: move verifier }
+}

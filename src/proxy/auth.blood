@@ -1,7 +1,6 @@
 /// 上流の認証。接続の種類ごとの違いを `AuthProvider` の後ろに隠す。
 ///
-/// 既定の `AuthProvider.Stored` は、保存済みの API キーと OAuth トークンを復号して渡す。
-/// トークンの更新やサブスクリプションの CLI を使う認証は、別の layer として追加する。
+/// サーバーは、トークンの更新と `claude` コマンドのブリッジを備えた `vamp.auth.Live` を使う。
 namespace vamp.proxy
 
 @derive(Copy, Eq, Show)
@@ -28,6 +27,18 @@ pub linear struct Grant {
     pub headers: Vec<vamp.core.HeaderField>
     /// 上流のプロトコルを話す接続済みのソケット。あれば DNS と TLS を通さずにここへ送る。
     priv channel: Option<std.os.Fd>
+    /// 渡したトークンの `token_version`。更新できない認証なら 0。
+    pub version: u64 = 0
+    /// Code Assist の課金先。ほかの上流では空。
+    pub project: str = ""
+}
+
+/// トークンの世代を表す値。同じトークンなら同じ値になり、0 にはならない。元のトークンは分からない。
+pub fn token_version(token: [u8]) -> u64 {
+    let digest = std.crypto.sha256(token)
+    let v: u64 = 0
+    for i in 0..8 { v = v << 8 | digest[i].to_u64() }
+    if v == 0 { 1 } else { v }
 }
 
 pub fn Grant.none() -> Grant { Grant { secret: .None, scheme: .Bearer, headers: [], channel: .None } }
@@ -54,15 +65,12 @@ pub service AuthProvider {
     /// 送信のたびに呼ばれる。
     fn grant(target: vamp.store.Target) -> Grant fails { AuthError };
     /// 上流に 401 で断られた OAuth の接続について、トークンを更新する。更新できたら `true`。
-    fn refresh(target: vamp.store.Target) -> bool;
+    ///
+    /// `version` は断られた `Grant` の値。ほかのリクエストがすでに更新していれば、更新せずに `true` を返す。
+    fn refresh(target: vamp.store.Target, version: u64) -> bool;
 }
 
-/// 保存済みの認証情報を使う。OAuth の更新はできない。
-pub layer AuthProvider.Stored(vault: view std.sync.Mutex<vamp.store.Vault>): AuthProvider needs { sql.Db } {
-    fn grant(target: vamp.store.Target) -> Grant fails { AuthError } { vault.with { mut v => stored_grant(v, target)? } }
-    fn refresh(_target: vamp.store.Target) -> bool { false }
-}
-
+/// 保存済みの認証情報をそのまま使う。更新はしない。
 pub fn stored_grant(vault: vamp.store.Vault, target: vamp.store.Target) -> Grant needs { sql.Db } fails { AuthError } {
     let .Some(ref_id) = target.credential_ref else { return Grant.none() }
     try {

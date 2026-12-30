@@ -71,7 +71,7 @@ priv layer AuthProvider.Renewing(renewable: bool): AuthProvider {
         let token = if is_new { "new-token" } else { "old-token" }
         Grant.with_secret(std.crypto.Secret.new(token.into_bytes()), .Bearer, [vamp.core.HeaderField { name: "chatgpt-account-id", value: "acct" }])
     }
-    fn refresh(_target: vamp.store.Target) -> bool {
+    fn refresh(_target: vamp.store.Target, _version: u64) -> bool {
         std.sync.Shared.with_mutex(renewed) { mut r => r = true }
         renewable
     }
@@ -83,7 +83,7 @@ priv layer AuthProvider.Bridge: AuthProvider needs { std.sys.Net, MockAddress } 
         let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(MockAddress.port()), .None) catch { std.sys.IoError { .. } => fail AuthError.Unavailable }
         Grant.over(move fd, [])
     }
-    fn refresh(_target: vamp.store.Target) -> bool { false }
+    fn refresh(_target: vamp.store.Target, _version: u64) -> bool { false }
 }
 
 priv fn oauth_peer() -> Peer { Peer { id: "a", protocol: .OpenAiChat, key: "stored-token", oauth: true } }

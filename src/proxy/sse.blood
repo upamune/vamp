@@ -23,10 +23,31 @@ pub struct Relay {
     priv seen: u64 = 0
     /// 上流のエラーイベントを、そのまま `out` に入れた。
     priv passed_error: bool = false
+    /// イベントが Code Assist の `response` で包まれている。
+    priv wrapped: bool = false
+    /// 出力せずに、1 つの応答にまとめる。
+    priv collecting: bool = false
+    priv collector: vamp.core.ResponseCollector
 }
 
-pub fn Relay.new(move converter: vamp.core.StreamConverter) -> Relay {
-    Relay { parser: http.SseParser.new(), converter, pending: std.bytes.Bytes.new(), out: std.bytes.Bytes.new() }
+pub fn Relay.new(move converter: vamp.core.StreamConverter, backend: vamp.core.Backend = .Standard) -> Relay {
+    Relay {
+        parser: http.SseParser.new(), converter, pending: std.bytes.Bytes.new(), out: std.bytes.Bytes.new()
+        wrapped: backend is .CodeAssist, collector: vamp.core.ResponseCollector.new()
+    }
+}
+
+/// Responses のストリームを、非ストリームの応答にまとめる。終わったら `collected` で取り出す。
+pub fn Relay.collecting(now_ms: u64) -> Relay {
+    Relay {
+        parser: http.SseParser.new(), converter: vamp.core.StreamConverter.new(.OpenAiResponses, .OpenAiResponses, "", false, now_ms)
+        pending: std.bytes.Bytes.new(), out: std.bytes.Bytes.new(), collecting: true, collector: vamp.core.ResponseCollector.new()
+    }
+}
+
+pub fn Relay.collected(r: Relay) -> std.bytes.Bytes fails { vamp.core.StreamFault } {
+    if r.fault() is .Some(f) { fail f }
+    r.collector.finish()?
 }
 
 /// 上流から届いたバイト列を読む。どこで切れていてもよい。
@@ -121,24 +142,36 @@ priv fn Relay.take_event(mut r: Relay, from: u64, to: u64) {
         let step = try r.parser.step(r.pending.view_range(from, to), mut at)
         match move step {
             .Ok(.Some(e)) => {
-                r.seen += 1
-                r.converter.feed(e.event, e.data, mut r.events)
+                r.feed(e.event, e.data)
             }
             .Ok(.None) => break
             .Err(_) => {
                 // 行長の上限を超えたイベント。すでに全体が手元にあるので、自分で読む。
                 r.parser = http.SseParser.new()
-                r.seen += 1
-                if data_lines(r.pending.view_range(from, to)) is .Some(data) { r.converter.feed("", data, mut r.events) }
+                if data_lines(r.pending.view_range(from, to)) is .Some(data) { r.feed("", data) }
                 else if !r.converter.is_passthrough() { r.converter.break_off(.Malformed) }
                 break
             }
         }
     }
     if r.converter.is_passthrough() {
-        r.out.push_bytes(r.pending.view_range(from, to))
+        // 包みを外したイベントは `feed` が書いている。
+        if !r.wrapped && !r.collecting { r.out.push_bytes(r.pending.view_range(from, to)) }
         if r.fault().is_some() { r.passed_error = true }
     } else { r.write_events() }
+}
+
+priv fn Relay.feed(mut r: Relay, event: str, data: str) {
+    r.seen += 1
+    if r.collecting { r.collector.feed(data) }
+    if !r.wrapped {
+        r.converter.feed(event, data, mut r.events)
+        return
+    }
+    let inner = std.text.from_utf8_slice(vamp.core.unwrap_code_assist(data)) ?? ""
+    r.converter.feed(event, inner, mut r.events)
+    // Code Assist のイベントには名前がない。
+    if r.converter.is_passthrough() { http.sse_event(mut r.out, "", "", inner) }
 }
 
 /// 1 イベントの `data` を改行でつないだもの。UTF-8 でなければ `.None`。

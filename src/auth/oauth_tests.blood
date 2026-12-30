@@ -1,0 +1,171 @@
+/// PKCE・エンコード・応答の読み取りのテスト。トークンはすべて作り物。
+namespace vamp.auth
+
+test "the s256 challenge matches the rfc 7636 example" {
+    assert code_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk") == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+}
+
+test "random secrets are unique and only use unreserved characters" {
+    provide { std.sys.Host } {
+        let a = random_secret()?
+        defer std.crypto.Secret.wipe(move a)
+        let b = random_secret()?
+        defer std.crypto.Secret.wipe(move b)
+        assert a.expose_bytes().len() == 43 && !std.crypto.ct_eq(a.expose_bytes(), b.expose_bytes())
+        for c in a.expose_bytes() { assert is_unreserved(c) }
+    }
+}
+
+test "an authorization url carries the challenge but not the verifier" {
+    let url = authorize_url(codex_client(), "http://localhost:1455/auth/callback", code_challenge("v"), "s+1")
+    assert url.starts_with("https://auth.openai.com/oauth/authorize?response_type=code&client_id=app_")
+    let query = url[url.find("?")? + 1..].clone()
+    assert std.url.query_param(query, "redirect_uri")? == "http://localhost:1455/auth/callback"
+    assert std.url.query_param(query, "code_challenge_method")? == "S256" && std.url.query_param(query, "code_challenge")? == code_challenge("v")
+    assert std.url.query_param(query, "scope")? == "openid profile email offline_access" && std.url.query_param(query, "state")? == "s+1"
+}
+
+/// `code state` の形。読めなければ空。
+priv fn callback_text(text: str) -> str {
+    let .Some(c) = parse_callback(text) else { return "" }
+    let out = "${std.text.from_utf8_slice(c.code.expose_bytes()) ?? ""} ${std.text.from_utf8_slice(c.state.expose_bytes()) ?? ""}"
+    c.wipe()
+    out
+}
+
+test "callbacks need exactly one code and one state" {
+    assert callback_text("http://localhost:1455/auth/callback?code=a%2Fb&state=s1&scope=x#frag") == "a/b s1"
+    assert callback_text(" code=a&state=s1\n") == "a s1"
+    for bad in ["", "code=a", "state=s", "code=a&code=b&state=s", "code=a&state=s&state=t", "error=access_denied&state=s&code=a", "code=%zz&state=s"] { assert callback_text(bad) == "" }
+}
+
+/// エンコードした結果は非予約文字と `%XX` だけで、標準の実装で元に戻る。
+priv fn encoding_round_trips(mut t: std.Tape) -> bool {
+    let name = t.ascii(16)
+    let value = t.utf8(24)
+    let body = form_body([field(name, value), field("k", "v")])
+    defer std.crypto.Secret.wipe(move body)
+    let bytes = body.expose_bytes()
+    for c in bytes { if !(is_unreserved(c) || c == '%' || c == '&' || c == '=') { return false } }
+    let text = std.text.from_utf8_slice(bytes) ?? return false
+    let at: u64 = 0
+    let first = std.url.next_param(text, mut at) catch { std.NotFound | std.Malformed { .. } => return false }
+    let second = std.url.next_param(text, mut at) catch { std.NotFound | std.Malformed { .. } => return false }
+    first.key == name && first.value == value && second.key == "k" && second.value == "v"
+}
+
+test "form encoding round trips" (seed: u64, mut t: std.Tape) { assert encoding_round_trips(mut t) }
+
+test "form encoding round trips (200 trials)" {
+    verify.property(seed: 41, trials: 200) { mut t => encoding_round_trips(mut t) }
+}
+
+/// JSON の本文も、標準の実装で元に戻る。
+priv fn json_round_trips(mut t: std.Tape) -> bool {
+    let value = t.utf8(24)
+    let body = json_body([field("a", value), field("b", "\"\\\n")])
+    defer std.crypto.Secret.wipe(move body)
+    let v = std.json.Value.parse_bytes(body.expose_bytes()) catch { std.json.Bad { .. } => return false }
+    (try v.get("a")).ok().and_then({ move x => x.as_str() }) == .Some(value) && (try v.get("b")).ok().and_then({ move x => x.as_str() }) == .Some("\"\\\n")
+}
+
+test "json bodies round trip (200 trials)" {
+    verify.property(seed: 42, trials: 200) { mut t => json_round_trips(mut t) }
+}
+
+/// 署名のない JWT。
+priv fn fake_jwt(claims: str) -> str { "e30.${std.enc.base64_str(claims, .UrlNoPad)}.sig" }
+
+test "token replies are read with defaults for what is missing" {
+    let jwt = fake_jwt("{\"exp\":1000,\"https://api.openai.com/auth\":{\"chatgpt_account_id\":\"acct-1\"}}")
+    let t = parse_token_reply("{\"access_token\":\"$jwt\",\"id_token\":\"$jwt\"}", 5)?
+    defer t.wipe()
+    assert t.info == vamp.store.OAuthInfo { expires_at_ms: .Some(1_000_000), account_id: "acct-1", scope: "" } && !t.has_refresh()
+    let u = parse_token_reply("{\"access_token\":\"a\",\"refresh_token\":\"r\",\"expires_in\":10,\"scope\":\"s\"}", 5)?
+    defer u.wipe()
+    assert u.info == vamp.store.OAuthInfo { expires_at_ms: .Some(10_005), account_id: "", scope: "s" } && u.has_refresh()
+}
+
+priv fn reply_error(body: str) -> Option<OAuthError> {
+    match move (try parse_token_reply(body, 0)) {
+        .Ok(t) => {
+            t.wipe()
+            .None
+        }
+        .Err(e) => .Some(e)
+    }
+}
+
+test "malformed token replies are refused" {
+    for bad in ["", "[]", "{}", "{\"access_token\":\"\"}", "{\"access_token\":1}", "{\"access_token\":\"a b\"}", "{\"access_token\":\"a\\r\\nx: y\"}", "{\"access_token\":\"a\"} x", "{\"access_token\":\"a\",\"refresh_token\":\"b c\"}"] {
+        assert reply_error(bad) == .Some(.BadReply)
+    }
+}
+
+priv fn draw_document(mut t: std.Tape) -> str {
+    let keys = ["access_token", "refresh_token", "id_token", "expires_in", "account_id", "tokens", "claudeAiOauth", "accessToken", "refreshToken", "expiresAt", "expiry_date", "scopes", "scope"]
+    let out = "{"
+    for i in 0..t.uint_span(0, 6) {
+        if i > 0 { out = "$out," }
+        let value = match t.pick(6) {
+            0 => "\"${t.ascii(12).replace("\\", "").replace("\"", "")}\""
+            1 => "${t.draw<u64>()}"
+            2 => "{\"accessToken\":\"a\",\"access_token\":\"a.b.c\",\"expiresAt\":${t.draw<u32>()}}"
+            3 => "null"
+            4 => "[\"a\",1]"
+            _ => t.ascii(6)
+        }
+        out = "$out\"${keys[t.pick(keys.len())]}\":$value"
+    }
+    "$out}"
+}
+
+/// どんな入力でも止まらず、受け付けたトークンはヘッダに入れられる。
+priv fn parsers_are_total(mut t: std.Tape) -> bool {
+    let body = if t.pick(3) == 0 { t.utf8(40) } else { draw_document(mut t) }
+    let _ = read_jwt(body)
+    let ok = true
+    for vendor in [Vendor.Codex, Vendor.Claude, Vendor.Gemini] {
+        if move (try parse_credential_file(vendor, body)) is .Ok(s) {
+            if !is_token(s.access.expose_bytes()) { ok = false }
+            s.wipe()
+        }
+    }
+    if move (try parse_token_reply(body, t.draw<u64>())) is .Ok(s) {
+        if !is_token(s.access.expose_bytes()) { ok = false }
+        s.wipe()
+    }
+    let _ = callback_text(body)
+    ok
+}
+
+test "credential parsers never trap" (seed: u64, mut t: std.Tape) { assert parsers_are_total(mut t) }
+
+test "credential parsers never trap (200 trials)" {
+    verify.property(seed: 43, trials: 200) { mut t => parsers_are_total(mut t) }
+}
+
+test "token endpoints pass the same egress checks as upstreams" {
+    provide { std.sys.Host } {
+        provide { std.sys.Dns.Memory } {
+            std.sys.DnsTable.set("rebind.test", ["169.254.169.254"])
+            std.sys.DnsTable.set("local.test", ["10.0.0.1"])
+            provide { http.DnsLookup, http.TlsNone } {
+                let cases: Vec<(str, bool, vamp.proxy.EgressError)> = [
+                    ("https://rebind.test/token", false, .Forbidden), ("https://rebind.test/token", true, .Forbidden), ("https://local.test/token", false, .Forbidden)
+                    ("http://127.0.0.1:9/token", false, .Insecure), ("http://169.254.169.254/token", true, .Forbidden)
+                ]
+                for (url, allow_private_host, why) in cases {
+                    let sent = try request_tokens(Network { allow_private_host }, url, [field("a", "b")], false, 0)
+                    match move sent {
+                        .Ok(t) => {
+                            t.wipe()
+                            assert false
+                        }
+                        .Err(e) => assert e == .Refused(why)
+                    }
+                }
+            }
+        }
+    }
+}

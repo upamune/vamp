@@ -1,0 +1,379 @@
+/// OAuth の共通部品。PKCE、URL とフォームの組み立て、トークン応答の読み取り、トークンエンドポイントとの通信。
+///
+/// トークン・認可コード・`code_verifier` は `std.crypto.Secret` で持つ。組み立てに使うバッファは先に容量を確保し、
+/// 伸長で写しが残らないようにする。
+namespace vamp.auth
+
+/// 失敗の理由。提供元の応答や秘密値は含めない。
+@derive(Copy, Eq, Show)
+pub enum OAuthError {
+    /// この提供元では使えないログイン方法か、クライアント ID が設定されていない。
+    NotConfigured
+    InvalidRequest
+    /// ない・期限切れ・使用済みのセッション。
+    UnknownSession
+    TooManySessions
+    /// コールバックの `state` が違う。
+    StateMismatch
+    /// 提供元が断った。もう一度ログインするまで直らない。
+    Denied
+    /// 接続できないか、提供元の一時的な障害。
+    Unreachable
+    /// 送信先の検査に通らない。送信していない。
+    Refused { why: vamp.proxy.EgressError }
+    BadReply
+    /// 認証情報の読み書きに失敗した。
+    Storage
+    RandomUnavailable
+    Cancelled
+}
+
+/// サブスクリプションの種類。
+@derive(Copy, Eq, Hash, Show)
+pub enum Vendor { Codex, Claude, Gemini }
+
+/// 提供元の設定。テストでは URL を差し替える。
+@derive(Eq, Show)
+pub struct OAuthClient {
+    /// 認証情報を送ってよい上流。保存したトークンはここに束縛される。
+    pub origin: str
+    /// 空なら、ブラウザーでのログインは使えない。
+    pub authorize_url: str = ""
+    pub token_url: str
+    /// Device Code の開始とポーリングを受け付ける URL。空なら使えない。
+    pub device_url: str = ""
+    pub client_id: str = ""
+    /// 配布されるアプリの「シークレット」。秘密ではないが、リポジトリには置かない。
+    pub client_secret: str = ""
+    pub redirect_uri: str = ""
+    pub scope: str = ""
+    /// 認可 URL に加えるパラメータ。
+    pub extra: Vec<(str, str)> = []
+    /// 更新のリクエストを JSON で送る。`false` ならフォーム。
+    pub refresh_as_json: bool = false
+}
+
+// ---- PKCE ----
+
+/// 256 ビットの乱数を base64url で表した 43 文字。`code_verifier` と `state` に使う。
+pub fn random_secret() -> std.crypto.Secret<std.bytes.Bytes> needs { std.sys.Random } fails { OAuthError } {
+    let random = std.sys.Random.bytes(32) catch { _ => fail OAuthError.RandomUnavailable }
+    if random.len() != 32 { fail OAuthError.RandomUnavailable }
+    let raw = std.crypto.Secret.from_mut(mut random)
+    defer std.crypto.Secret.wipe(move raw)
+    let text: Vec<u8> = Vec.filled(43, 0)
+    let _ = std.enc.base64_encode_into(raw.expose_bytes(), .UrlNoPad, mut text)
+    let bytes = std.bytes.Bytes.from_vec(move text)
+    std.crypto.Secret.from_mut(mut bytes)
+}
+
+/// RFC 7636 の `S256`。
+pub fn code_challenge(verifier: [u8]) -> str { std.enc.base64_str(std.crypto.sha256(verifier), .UrlNoPad) }
+
+// ---- エンコード ----
+
+/// RFC 3986 の非予約文字か。
+priv fn is_unreserved(c: u8) -> bool {
+    c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-' || c == '.' || c == '_' || c == '~'
+}
+
+/// 非予約文字以外を `%XX` にする。フォームの値にもこのまま使える。
+pub fn push_encoded(mut out: std.bytes.Bytes, data: [u8]) {
+    for c in data {
+        if is_unreserved(c) {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_upper(c >> 4))
+            out.push_byte(hex_upper(c & 15))
+        }
+    }
+}
+
+priv fn hex_upper(n: u8) -> u8 { if n < 10 { '0' + n } else { 'A' + (n - 10) } }
+
+/// 送信する項目。文字列も秘密値もバイト列として扱う。
+priv fn field(name: str, value: [u8]) -> (str, [u8]) from { value } { (name.clone(), value) }
+
+/// `application/x-www-form-urlencoded` の本文。秘密値を含むので `Secret` で返す。
+pub fn form_body(pairs: [(str, [u8])]) -> std.crypto.Secret<std.bytes.Bytes> {
+    let room: u64 = 0
+    for (name, value) in pairs { room += (name.len() + value.len()) * 3 + 2 }
+    let out = std.bytes.Bytes.with_capacity(room)
+    for (name, value) in pairs {
+        if out.len() > 0 { out.push_byte('&') }
+        push_encoded(mut out, name)
+        out.push_byte('=')
+        push_encoded(mut out, value)
+    }
+    std.crypto.Secret.from_mut(mut out)
+}
+
+/// 文字列だけの JSON オブジェクト。値は UTF-8 であること。
+pub fn json_body(pairs: [(str, [u8])]) -> std.crypto.Secret<std.bytes.Bytes> {
+    let room: u64 = 2
+    for (name, value) in pairs { room += (name.len() + value.len()) * 6 + 6 }
+    let out = std.bytes.Bytes.with_capacity(room)
+    out.push_byte('{')
+    for (name, value) in pairs {
+        if out.len() > 1 { out.push_byte(',') }
+        push_quoted(mut out, name)
+        out.push_byte(':')
+        push_quoted(mut out, value)
+    }
+    out.push_byte('}')
+    std.crypto.Secret.from_mut(mut out)
+}
+
+priv fn push_quoted(mut out: std.bytes.Bytes, text: [u8]) {
+    out.push_byte('"')
+    for c in text {
+        if c == '"' || c == '\\' {
+            out.push_byte('\\')
+            out.push_byte(c)
+        } else if c < 0x20 {
+            out.push_str("\\u00")
+            out.push_byte(hex_upper(c >> 4))
+            out.push_byte(hex_upper(c & 15))
+        } else { out.push_byte(c) }
+    }
+    out.push_byte('"')
+}
+
+/// ブラウザーで開く認可 URL。`code_verifier` は含まない。
+pub fn authorize_url(client: OAuthClient, redirect_uri: str, challenge: str, state: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(client.authorize_url)
+    let mark: u8 = if client.authorize_url.contains("?") { '&' } else { '?' }
+    let pairs: Vec<(str, Vec<u8>)> = [
+        ("response_type", std.bytes.of_str("code")), ("client_id", std.bytes.of_str(client.client_id)), ("redirect_uri", std.bytes.of_str(redirect_uri))
+        ("scope", std.bytes.of_str(client.scope)), ("code_challenge", std.bytes.of_str(challenge)), ("code_challenge_method", std.bytes.of_str("S256"))
+    ]
+    for (name, value) in client.extra { pairs.push((name.clone(), std.bytes.of_str(value))) }
+    for (name, value) in pairs {
+        out.push_byte(mark)
+        mark = '&'
+        push_encoded(mut out, name)
+        out.push_byte('=')
+        push_encoded(mut out, value)
+    }
+    out.push_str("&state=")
+    push_encoded(mut out, state)
+    out.into_str_lossy()
+}
+
+/// 認可の後にブラウザーが受け取った値。
+pub linear struct Callback { pub code: std.crypto.Secret<std.bytes.Bytes>, pub state: std.crypto.Secret<std.bytes.Bytes> }
+
+pub fn Callback.new(code: [u8], state: [u8]) -> Callback { Callback { code: secret_copy(code), state: secret_copy(state) } }
+
+pub fn Callback.wipe(move c: Callback) {
+    let Callback { code, state } = move c
+    std.crypto.Secret.wipe(move code)
+    std.crypto.Secret.wipe(move state)
+}
+
+priv const MAX_CALLBACK: u64 = 16_384
+
+/// リダイレクト先の URL（`http://127.0.0.1:1455/auth/callback?code=…&state=…`）か、そのクエリだけを読む。
+///
+/// 同じ名前が 2 つあるもの、`error` があるもの、`code` か `state` がないものは断る。
+pub fn parse_callback(text: str) -> Option<Callback> {
+    if text.len() > MAX_CALLBACK { return .None }
+    let query = text.trim_view().to_owned()
+    let start = query.find("?") ?? std.u64.MAX
+    if start < query.len() { query = query[start + 1..].clone() }
+    query = query[..query.find("#") ?? query.len()].clone()
+    let code = ""
+    let state = ""
+    let at: u64 = 0
+    loop {
+        let p = std.url.next_param(query, mut at) catch {
+            std.NotFound { .. } => break
+            std.Malformed { .. } => return .None
+        }
+        match p.key {
+            "code" => {
+                if !code.is_empty() { return .None }
+                code = p.value.clone()
+            }
+            "state" => {
+                if !state.is_empty() { return .None }
+                state = p.value.clone()
+            }
+            "error" => return .None
+            _ => {}
+        }
+    }
+    if code.is_empty() || state.is_empty() { return .None }
+    .Some(Callback { code: secret_of(move code), state: secret_of(move state) })
+}
+
+priv fn secret_copy(bytes: [u8]) -> std.crypto.Secret<std.bytes.Bytes> {
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    out.push_bytes(bytes)
+    std.crypto.Secret.from_mut(mut out)
+}
+
+/// 写しを作らずに `Secret` へ移す。
+priv fn secret_of(move text: str) -> std.crypto.Secret<std.bytes.Bytes> {
+    let bytes = text.into_bytes()
+    std.crypto.Secret.from_mut(mut bytes)
+}
+
+// ---- 応答の読み取り ----
+
+/// 提供元かほかの CLI から受け取ったトークン。使い終えたら `wipe` する。
+pub linear struct TokenSet {
+    pub access: std.crypto.Secret<std.bytes.Bytes>
+    /// なければ空。
+    pub refresh: std.crypto.Secret<std.bytes.Bytes>
+    pub info: vamp.store.OAuthInfo
+}
+
+pub fn TokenSet.wipe(move t: TokenSet) {
+    let TokenSet { access, refresh, .. } = move t
+    std.crypto.Secret.wipe(move access)
+    std.crypto.Secret.wipe(move refresh)
+}
+
+pub fn TokenSet.has_refresh(t: TokenSet) -> bool { t.refresh.expose_bytes().len() > 0 }
+
+/// 文字列の項目を `Secret` で取り出す。ない・`null`・空なら空の `Secret`。
+priv fn secret_field(c: std.json.Cursor, key: str) -> std.crypto.Secret<std.bytes.Bytes> fails { std.json.Bad } {
+    let .Some(raw) = c.opt_str_raw(key)? else { return secret_copy(b"") }
+    for b in raw { if b == '\\' { return secret_of(c.str_or(key, "")?) } }
+    secret_copy(raw)
+}
+
+/// ヘッダに入れられる文字だけか。
+priv fn is_token(bytes: [u8]) -> bool {
+    if bytes.len() == 0 || bytes.len() > MAX_TOKEN_BYTES { return false }
+    for b in bytes { if b <= 0x20 || b >= 0x7f { return false } }
+    true
+}
+
+priv const MAX_TOKEN_BYTES: u64 = 16_384
+
+/// トークンエンドポイントの応答を読む。
+///
+/// `expires_in` がなければアクセストークンの JWT から期限を読む。アカウント ID は ID トークンから読む。
+pub fn parse_token_reply(body: [u8], now_ms: u64) -> TokenSet fails { OAuthError } {
+    let read: Option<TokenSet> = try read_token_reply(body, now_ms)
+    let .Some(t) = move read else { fail OAuthError.BadReply }
+    move t
+}
+
+priv fn read_token_reply(body: [u8], now_ms: u64) -> TokenSet fails { std.json.Bad, OAuthError } {
+    let root = whole_object(body)?
+    let expires_in = root.opt_f64("expires_in")?
+    let scope = root.str_or("scope", "")?
+    let id_token = secret_field(root, "id_token")?
+    defer std.crypto.Secret.wipe(move id_token)
+    let refresh = secret_field(root, "refresh_token")?
+    errdefer std.crypto.Secret.wipe(move refresh)
+    let access = secret_field(root, "access_token")?
+    errdefer std.crypto.Secret.wipe(move access)
+    if !is_token(access.expose_bytes()) { fail OAuthError.BadReply }
+    if refresh.expose_bytes().len() > 0 && !is_token(refresh.expose_bytes()) { fail OAuthError.BadReply }
+    let claims = read_jwt(access.expose_bytes())
+    let account = read_jwt(id_token.expose_bytes()).account_id
+    let expires_at_ms: Option<u64> = if expires_in is .Some(s) { .Some(now_ms.saturating_add(seconds_ms(s))) } else { claims.expires_at_ms }
+    TokenSet {
+        access: move access, refresh: move refresh
+        info: vamp.store.OAuthInfo { expires_at_ms, account_id: if account.is_empty() { claims.account_id } else { account }, scope: clipped(scope) }
+    }
+}
+
+/// 後ろに余分なもののない JSON オブジェクト。
+priv fn whole_object(body: [u8]) -> std.json.Cursor from { body } fails { std.json.Bad, OAuthError } {
+    let root = std.json.Cursor.new(body)
+    if !(root.kind()? is .Object) { fail OAuthError.BadReply }
+    let rest = root
+    rest.skip_value()?
+    if !rest.at_end() { fail OAuthError.BadReply }
+    root
+}
+
+/// 1 年を上限とする。
+priv fn seconds_ms(s: f64) -> u64 { if s > 0.0 && s < 31_536_000.0 { (s * 1_000.0).to_u64() } else if s >= 31_536_000.0 { 31_536_000_000 } else { 0 } }
+
+/// 保存できる長さに収まらない範囲の一覧は、参考の情報なので捨てる。
+priv fn clipped(scope: str) -> str { if scope.len() <= 4_096 { scope.clone() } else { "" } }
+
+/// JWT から読む値。署名は確かめないので、期限の目安と送信先に知らせる ID にだけ使う。
+@derive(Eq, Show)
+pub struct JwtInfo { pub expires_at_ms: Option<u64> = .None, pub account_id: str = "" }
+
+/// JWT でなければ空の値を返す。
+pub fn read_jwt(token: [u8]) -> JwtInfo {
+    let first: Option<u64> = .None
+    let second: Option<u64> = .None
+    for i in 0..token.len() {
+        if token[i] != '.' { continue }
+        if first.is_none() { first = .Some(i) } else if second.is_none() { second = .Some(i) } else { return JwtInfo {} }
+    }
+    let .Some(from) = first else { return JwtInfo {} }
+    let .Some(to) = second else { return JwtInfo {} }
+    let decoded = std.enc.base64_decode_vec_with(token[from + 1..to], .UrlNoPad, .Lenient) catch { std.Malformed { .. } => return JwtInfo {} }
+    try { read_claims(std.json.Cursor.new(decoded))? } catch { std.json.Bad { .. } => JwtInfo {} }
+}
+
+priv const OPENAI_CLAIMS: str = "https://api.openai.com/auth"
+
+priv fn read_claims(root: std.json.Cursor) -> JwtInfo fails { std.json.Bad } {
+    let expires_at_ms: Option<u64> = if root.opt_u64("exp")? is .Some(s) && s < 100_000_000_000 { .Some(s * 1_000) } else { .None }
+    let account = if root.opt_field(OPENAI_CLAIMS)? is .Some(c) { c.str_or("chatgpt_account_id", "")? } else { "" }
+    JwtInfo { expires_at_ms, account_id: if is_account_id(account) { account } else { "" } }
+}
+
+/// ヘッダや本文に入れてよい短い ID か。
+pub fn is_account_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 128 { return false }
+    let bytes: [u8] = id
+    for c in bytes { if !(is_unreserved(c) || c == ':') { return false } }
+    true
+}
+
+// ---- 通信 ----
+
+/// 認証サーバーとの通信の設定。
+@derive(Copy, Eq, Show)
+pub struct Network {
+    /// ループバックのモックへの平文の接続を許す。テストのほかでは `false`。
+    pub allow_private_host: bool = false
+    pub timeouts: vamp.proxy.Timeouts = vamp.proxy.Timeouts { connect_ms: 10_000, stream_head_ms: 30_000, idle_ms: 30_000 }
+}
+
+/// トークンエンドポイントに 1 回だけ POST する。応答が分からなくても再送しない。更新用のトークンは 1 回しか使えないことがあるため。
+priv fn request_tokens(net: Network, url: str, pairs: [(str, [u8])], as_json: bool, now_ms: u64) -> TokenSet
+    needs { http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { OAuthError } {
+    let reply = post_pairs(net, url, pairs, as_json)?
+    let status = reply.status
+    let body = reply.into_body()
+    defer std.crypto.Secret.wipe(move body)
+    check_status(status)?
+    parse_token_reply(body.expose_bytes(), now_ms)?
+}
+
+priv fn post_pairs(net: Network, url: str, pairs: [(str, [u8])], as_json: bool) -> vamp.proxy.SecretReply
+    needs { http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { OAuthError } {
+    let body = if as_json { json_body(pairs) } else { form_body(pairs) }
+    let kind = if as_json { "application/json" } else { "application/x-www-form-urlencoded" }
+    vamp.proxy.post_secret(url, kind, move body, .None, net.allow_private_host, net.timeouts) catch { e => fail oauth_error_of(e) }
+}
+
+priv fn oauth_error_of(e: vamp.proxy.SendError) -> OAuthError {
+    match e {
+        .Refused(why) => .Refused(why)
+        .BadCredential => .BadReply
+        .Unreachable | .TimedOut => .Unreachable
+    }
+}
+
+/// 4xx のうち、待てば直るものを区別する。
+priv fn check_status(status: u16) fails { OAuthError } {
+    if status >= 200 && status < 300 { return }
+    if status >= 400 && status < 500 && status != 408 && status != 429 { fail OAuthError.Denied }
+    fail OAuthError.Unreachable
+}
