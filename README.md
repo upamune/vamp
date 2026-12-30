@@ -45,20 +45,39 @@
 
 ## Quick Start
 
-**Requirements:** Linux x86\_64, [Blood v0.0.26](https://github.com/anomalyco/blood/tree/v0.0.26) and `wasm-ld` (LLVM lld).
+On Linux x86_64 with glibc, install the [signed release](https://github.com/upamune/vamp/releases/latest) with [packslip](https://packslip.dev/docs/install/). The command verifies the signing repository and installs the Web UI alongside the executable.
+
+```sh
+packslip install github.com/upamune/vamp --pin ps1_byflrnh6ixtnvddhdptp5vos5m
+export PATH="$HOME/.local/bin:$PATH"
+vamp --version
+```
+
+<details>
+<summary>Build from source instead</summary>
+
+Install [Blood v0.0.26](https://github.com/anomalyco/blood/tree/v0.0.26) and `wasm-ld` (LLVM lld).
 
 ```sh
 git clone https://github.com/upamune/vamp.git
 cd vamp
+blood pkg fetch
 make build
 install -Dm755 build/vamp ~/.local/bin/vamp
 install -Dm644 -t ~/.local/bin/assets build/assets/*
+export PATH="$HOME/.local/bin:$PATH"
+```
 
+</details>
+
+On first use, initialize vamp and connect a Codex account.
+
+```sh
 # 1. Create the 0600 master key and SQLite database under ~/.config/vamp
 vamp init
 
 # 2. Generate separate client (inference) and admin (MCP) tokens
-(umask 077; printf 'VAMP_CLIENT_TOKEN=%s\nVAMP_ADMIN_TOKEN=%s\n' \
+(set -C; umask 077; printf 'VAMP_CLIENT_TOKEN=%s\nVAMP_ADMIN_TOKEN=%s\n' \
   "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" > ~/.config/vamp/env)
 set -a; . ~/.config/vamp/env; set +a
 
@@ -75,6 +94,7 @@ vamp serve
 Send a test request from another terminal:
 
 ```sh
+. ~/.config/vamp/env
 curl http://127.0.0.1:8787/v1/chat/completions \
   -H "Authorization: Bearer $VAMP_CLIENT_TOKEN" \
   -H "Content-Type: application/json" \
@@ -87,7 +107,10 @@ Every inference response includes `x-vamp-connection`, `x-vamp-model`, and `x-va
 <summary><strong>Run as a background systemd user service</strong></summary>
 
 ```sh
-install -Dm644 deploy/vamp.service ~/.config/systemd/user/vamp.service
+# Stop the foreground server first. Run from the checkout for a source build.
+unit="$(dirname "$(readlink -f "$HOME/.local/bin/vamp")")/vamp.service"
+test -f "$unit" || unit=deploy/vamp.service
+install -Dm644 "$unit" ~/.config/systemd/user/vamp.service
 systemctl --user daemon-reload
 systemctl --user enable --now vamp
 loginctl enable-linger   # optional: keep running after logout
