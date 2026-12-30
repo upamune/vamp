@@ -9,5 +9,6 @@ test "$(gh api "repos/{owner}/{repo}/commits/$tag" --jq .sha)" = "$(git rev-pars
 archive="vamp-$tag-linux-amd64.tar.gz"
 cd dist
 test "$(sha256sum "$archive")" = "$(cat "$archive.sha256")"
-gh release create "$tag" "$archive" "$archive.sha256" --verify-tag --title "$tag" --generate-notes
+test -s packslip.sigstore.json
+gh release create "$tag" "$archive" "$archive.sha256" packslip.sigstore.json --verify-tag --title "$tag" --generate-notes
 '''
