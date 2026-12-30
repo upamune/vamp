@@ -1,0 +1,13 @@
+[tasks.publish]
+description = "Publish the Linux AMD64 archive in dist for an existing tag"
+usage = 'arg "<tag>"'
+run = '''
+set -eu
+tag="$usage_tag"
+printf '%s\n' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'
+test "$(gh api "repos/{owner}/{repo}/commits/$tag" --jq .sha)" = "$(git rev-parse HEAD)"
+archive="vamp-$tag-linux-amd64.tar.gz"
+cd dist
+test "$(sha256sum "$archive")" = "$(cat "$archive.sha256")"
+gh release create "$tag" "$archive" "$archive.sha256" --verify-tag --title "$tag" --generate-notes
+'''

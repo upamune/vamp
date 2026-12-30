@@ -1,0 +1,12 @@
+changelog:
+  exclude:
+    labels: [tagpr, dependencies]
+  categories:
+    - title: Breaking Changes
+      labels: [major, breaking]
+    - title: Features
+      labels: [minor, enhancement, feature]
+    - title: Bug Fixes
+      labels: [bug]
+    - title: Other Changes
+      labels: ["*"]

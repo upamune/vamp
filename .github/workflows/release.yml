@@ -1,0 +1,103 @@
+name: Release
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to publish (vX.Y.Z)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  build:
+    if: github.repository == 'upamune/vamp' && (github.event_name == 'push' || github.ref == 'refs/heads/main')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    outputs:
+      commit: ${{ steps.source.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Resolve the tag on main
+        id: source
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          git checkout --detach "refs/tags/$TAG"
+          git merge-base --is-ancestor HEAD origin/main
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          fi
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Install the pinned Blood toolchain
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends clang lld
+          version=$(awk -F'"' '/toolchain:/ {print $2}' workspace.blood)
+          test "$version" = 0.0.26
+          archive="blood-$version-linux-x86_64.tar.gz"
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o "$archive" "https://github.com/anomalyco/blood/releases/download/v$version/$archive"
+          echo "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6  $archive" | sha256sum -c -
+          mkdir blood-sdk
+          tar -xzf "$archive" -C blood-sdk
+          echo "$RUNNER_TEMP/blood-sdk" >> "$GITHUB_PATH"
+      - name: Test and package Linux AMD64
+        run: |
+          set -euo pipefail
+          blood pkg fetch
+          git diff --exit-code -- package.lock
+          make build
+          test "v$(build/vamp --version)" = "$TAG"
+          test -s build/assets/vamp_ui.wasm
+          make test
+          name="vamp-$TAG-linux-amd64"
+          mkdir -p "dist/$name"
+          cp -R build/vamp build/assets deploy/vamp.service README.md "dist/$name/"
+          cp ui/runtime/LICENSE "dist/$name/assets/LICENSE"
+          cd dist
+          tar -czf "$name.tar.gz" "$name"
+          sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: linux-amd64
+          path: dist/*.tar.gz*
+          if-no-files-found: error
+          retention-days: 5
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ needs.build.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: linux-amd64
+          path: dist
+      - uses: jdx/mise-action@v5.8.0
+        with:
+          install: false
+      - name: Publish the verified archive and checksum
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: mise run publish -- "$TAG"
