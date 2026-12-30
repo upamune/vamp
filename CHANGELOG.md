@@ -1,3 +1,12 @@
 # Changelog
 
 ## [v0.1.0](https://github.com/upamune/vamp/commits/v0.1.0) - 2026-12-30
+
+Initial release of vamp, a personal LLM gateway written in Blood for Linux x86-64.
+
+- Route requests across API keys and subscriptions with per-connection CEL rules and custom model aliases.
+- Translate OpenAI Chat Completions, Responses, Anthropic Messages and Gemini requests, including streaming and tool calls.
+- Keep subscriptions from falling back to paid API keys unless explicitly allowed.
+- Manage connections and inspect usage from the CLI, local dashboard or MCP.
+
+Experimental. Keep vamp on loopback. The dashboard has no login, and the Blood TLS and cryptography implementations are unaudited.
