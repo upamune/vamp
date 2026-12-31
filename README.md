@@ -10,7 +10,7 @@
 <h3 align="center">One local endpoint for all your LLM API keys and subscriptions.</h3>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/language-Blood%20v0.0.26-F43B38?style=flat-square" alt="Blood v0.0.26">
+  <img src="https://img.shields.io/badge/language-Blood%20v0.0.28-F43B38?style=flat-square" alt="Blood v0.0.28">
   <img src="https://img.shields.io/badge/FFI-zero-19171D?style=flat-square" alt="Zero FFI">
   <img src="https://img.shields.io/badge/platform-Linux%20x86__64-19171D?style=flat-square" alt="Linux x86_64">
   <img src="https://img.shields.io/badge/MCP-2026--07--28%20%7C%202025--11--25-19171D?style=flat-square" alt="MCP Streamable HTTP">
@@ -56,7 +56,7 @@ vamp --version
 <details>
 <summary>Build from source instead</summary>
 
-Install [Blood v0.0.26](https://github.com/anomalyco/blood/tree/v0.0.26) and `wasm-ld` (LLVM lld).
+Install [Blood v0.0.28](https://github.com/anomalyco/blood/tree/v0.0.28) and `wasm-ld` (LLVM lld).
 
 ```sh
 git clone https://github.com/upamune/vamp.git
