@@ -56,21 +56,8 @@ jobs:
           archive="vamp-$TAG-linux-amd64.tar.gz"
           gh release download "$TAG" --pattern "$archive" --dir dist
           echo "$EXPECTED  dist/$archive" | sha256sum -c -
-      - name: Install the pinned Blood toolchain
+      - uses: ./.github/actions/blood
         if: inputs.archive_sha256 == ''
-        run: |
-          set -euo pipefail
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends clang lld
-          version=$(awk -F'"' '/toolchain:/ {print $2}' workspace.blood)
-          test "$version" = 0.0.28
-          archive="blood-$version-linux-x86_64.tar.gz"
-          cd "$RUNNER_TEMP"
-          curl -fsSL --retry 3 -o "$archive" "https://github.com/anomalyco/blood/releases/download/v$version/$archive"
-          echo "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b  $archive" | sha256sum -c -
-          mkdir blood-sdk
-          tar -xzf "$archive" -C blood-sdk
-          echo "$RUNNER_TEMP/blood-sdk" >> "$GITHUB_PATH"
       - name: Test and package Linux AMD64
         if: inputs.archive_sha256 == ''
         run: |
@@ -80,10 +67,10 @@ jobs:
           make build
           test "v$(build/vamp --version)" = "$TAG"
           test -s build/assets/vamp_ui.wasm
-          make test
+          make test test-release
           name="vamp-$TAG-linux-amd64"
           mkdir -p "dist/$name"
-          cp -R build/vamp build/assets deploy/vamp.service README.md "dist/$name/"
+          cp -R build/vamp build/assets deploy/vamp.service README.md LICENSE SECURITY.md "dist/$name/"
           cp ui/runtime/LICENSE "dist/$name/assets/LICENSE"
           cd dist
           tar -czf "$name.tar.gz" "$name"

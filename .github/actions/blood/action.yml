@@ -1,0 +1,19 @@
+name: Set up Blood
+description: Install the pinned Linux AMD64 compiler and WASM linker
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        set -euo pipefail
+        sudo apt-get update -qq
+        sudo apt-get install -y --no-install-recommends clang lld
+        version=$(awk -F'"' '/toolchain:/ {print $2}' workspace.blood)
+        test "$version" = 0.0.28
+        archive="blood-$version-linux-x86_64.tar.gz"
+        cd "$RUNNER_TEMP"
+        curl -fsSL --retry 3 -o "$archive" "https://github.com/anomalyco/blood/releases/download/v$version/$archive"
+        echo "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b  $archive" | sha256sum -c -
+        mkdir blood-sdk
+        tar -xzf "$archive" -C blood-sdk
+        echo "$RUNNER_TEMP/blood-sdk" >> "$GITHUB_PATH"

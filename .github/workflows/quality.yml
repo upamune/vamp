@@ -1,0 +1,41 @@
+name: Quality
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: quality-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/blood
+      - name: Fetch dependencies without lockfile drift
+        run: |
+          blood pkg fetch
+          git diff --exit-code -- package.lock
+      - run: make check lint
+      - name: Run tests including exhaustive models and guard mutations
+        run: make test
+      - name: Repeat tests with release optimizations
+        run: make test-release
+      - name: Exercise seeded properties
+        run: make fuzz FUZZ=200
+      - name: Build gateway and Web UI
+        run: |
+          make build
+          test -s build/assets/vamp_ui.wasm
+          test "$(build/vamp --version)" = "$(awk -F'"' '/^    version:/ {print $2}' package.blood)"
+      - name: Assemble English and Japanese sites
+        run: make website

@@ -32,7 +32,7 @@
 **vamp** is a personal LLM gateway for Linux x86\_64 written entirely in pure [Blood](https://github.com/anomalyco/blood) with zero native FFI. Point Claude Code, Codex CLI, T3 Code, or any OpenAI / Anthropic / Google SDK at `http://127.0.0.1:8787`, and route across your API keys and ChatGPT / Claude / Gemini subscriptions with automatic protocol translation, smart failover, flat-rate cost guardrails, and a built-in Streamable HTTP MCP server.
 
 > [!WARNING]
-> **Experimental project.** vamp was built to push Blood v0.0.26 on a real systems workload. Both upstream TLS 1.3 and at-rest AES-256-GCM encryption use unaudited pure-Blood implementations, and all verification so far has run against mock upstreams and dummy credentials. Keep it strictly on loopback, do not expose it behind a reverse proxy, and verify live provider behavior and subscription terms before relying on it.
+> **Experimental project.** vamp uses Blood v0.0.28 on a real systems workload. Both upstream TLS 1.3 and at-rest AES-256-GCM encryption use unaudited pure-Blood implementations, and all verification so far has run against mock upstreams and dummy credentials. Keep it strictly on loopback, do not expose it behind a reverse proxy, and verify live provider behavior and subscription terms before relying on it.
 
 ## Highlights
 
@@ -420,3 +420,13 @@ Allocation and copy counts are per iteration. Peak RSS is for the benchmark proc
 - **Crash window:** An ungraceful kill can drop up to ~1 second of buffered usage events.
 - **Static pricing snapshot:** Built-in model rates reflect public pricing as of 2026-12-30 and exclude batch, regional, or priority multipliers.
 - **Missing admin ops:** Deleting stored credentials and querying the audit log are not yet exposed via CLI or MCP.
+
+## Security and license
+
+Read the [security policy](SECURITY.md) before using real credentials.
+[Report security issues privately](https://github.com/upamune/vamp/security/advisories/new).
+
+vamp's original code and documentation are [MIT licensed](LICENSE). The logo,
+mascot and brand artwork, including their rendered and pixel versions, are
+excluded from this grant. The [Blood web runtime](ui/runtime/LICENSE) and
+third-party tools and skills retain their own licenses.
