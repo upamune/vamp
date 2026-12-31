@@ -44,7 +44,7 @@ pub fn open_options() -> sql.sqlite.OpenOptions {
 /// DB ファイルを所有者専用で用意し、スキーマを適用する。
 ///
 /// 並行リーダーは、開いた時点で WAL の DB ファイルがなければ作られない。そのため、`open_options` で開く前にここで作っておく。
-pub fn prepare_database(path: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, PathError, sql.Error } {
+pub fn prepare_database(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, PathError, sql.Error } {
     make_private_parent(path)?
     restrict_file(path, .ReadWriteCreateNoFollow)?
     // 以前の異常終了で残ったファイル。新しく作られるときは本体のモードを引き継ぐ。

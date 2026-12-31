@@ -3,7 +3,7 @@ namespace vamp.proxy
 
 /// 認証の実装を差し替えて、1 リクエストだけを処理する。
 priv fn play_with_auth(peer: Peer, replies: Vec<str>, request: str) -> Observed
-    needs { AuthProvider, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, MockAddress }
+    needs { AuthProvider, tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, MockAddress }
     fails { sql.Error, vamp.store.RepoError, vamp.store.VaultError, vamp.store.TokenConfigError, std.sys.IoError, std.os.Errno } {
     let mock = Mock { listener: std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?, received: std.sync.Mutex.new([]) }
     defer close_mock(move mock)
@@ -36,7 +36,7 @@ priv fn play_with_auth(peer: Peer, replies: Vec<str>, request: str) -> Observed
 }
 
 priv fn serve_one(front: std.os.Fd, timeouts: Timeouts, hub: vamp.store.Hub, tokens: vamp.store.AuthTokens)
-    needs { AuthProvider, http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    needs { AuthProvider, http.HostLookup, http.Tls, tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let accepted = try std.sys.Net.accept(front)
     let .Ok(fd) = move accepted else { return }
     let opened = try http.Socket.from_fd(move fd)
@@ -89,7 +89,7 @@ priv layer AuthProvider.Bridge: AuthProvider needs { std.sys.Net, MockAddress } 
 priv fn oauth_peer() -> Peer { Peer { id: "a", protocol: .OpenAiChat, key: "stored-token", oauth: true } }
 
 test "an expired oauth token is refreshed once and the same connection is used again" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, MockAddress.Cell } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited, MockAddress.Cell } {
         provide { AuthProvider.Renewing(true) } {
             let o = play_with_auth(oauth_peer(), [reply(401, "{}"), reply(200, CHAT_REPLY)], post("/v1/chat/completions", CHAT_BODY))?
             assert status_of(o.answers[0]) == "200"
@@ -114,7 +114,7 @@ test "an expired oauth token is refreshed once and the same connection is used a
 }
 
 test "a bridge socket is used without resolving the configured host" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, MockAddress.Cell } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited, MockAddress.Cell } {
         provide { AuthProvider.Bridge } {
             let peer = Peer { id: "a", protocol: .AnthropicMessages, base_url: "https://unresolvable.invalid", key: "dummy-upstream-key" }
             let o = play_with_auth(peer, [stream_reply("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")], post("/v1/messages", r#"{"model":"test/m1","stream":true,"max_tokens":1,"messages":[]}"#))?
@@ -126,7 +126,7 @@ test "a bridge socket is used without resolving the configured host" {
 }
 
 test "stored oauth tokens are sent as bearer tokens" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         let o = play(Scenario { peers: [oauth_peer()], replies: [reply(401, "{}")], requests: [post("/v1/chat/completions", CHAT_BODY)] })?
         assert header_of(o.received[0], "authorization") == "Bearer stored-token"
         assert gists(o.events) == "a 502 0 ErrorKind.Unauthorized"
@@ -134,7 +134,7 @@ test "stored oauth tokens are sent as bearer tokens" {
 }
 
 test "a conversation stays on the connection that answered it" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         for name in ["x-amp-thread-id", "x-session-id"] {
             let tied = post_with("/v1/chat/completions", CHAT_BODY, "$name: thread-1\r\n")
             let ok = reply(200, CHAT_REPLY)
@@ -148,7 +148,7 @@ test "a conversation stays on the connection that answered it" {
 }
 
 test "a request that one protocol cannot express goes to a connection that can" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         let body = CHAT_BODY.replace("\"messages\"", "\"n\":2,\"messages\"")
         let messages = Peer { id: "a", protocol: .AnthropicMessages }
         let o = play(Scenario {
@@ -162,7 +162,7 @@ test "a request that one protocol cannot express goes to a connection that can" 
 }
 
 test "quota headers update the connection even when the request fails" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         let reset = vamp.store.now_ms() / 1_000 + 600
         let headers = "anthropic-ratelimit-unified-5h-utilization: 0.5\r\nanthropic-ratelimit-unified-5h-reset: $reset\r\nanthropic-ratelimit-unified-7d-utilization: 0.25\r\nanthropic-ratelimit-unified-7d-reset: $reset\r\n"
         let o = play(Scenario {
@@ -175,7 +175,7 @@ test "quota headers update the connection even when the request fails" {
 }
 
 test "redirects are not followed" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         let o = play(Scenario {
             peers: [Peer { id: "a", protocol: .OpenAiChat, key: "dummy-upstream-key" }], replies: [reply_with(307, "", "location: http://127.0.0.1:1/x\r\n"), reply(200, CHAT_REPLY)]
             requests: [post("/v1/chat/completions", CHAT_BODY)]
@@ -186,7 +186,7 @@ test "redirects are not followed" {
 }
 
 test "a silent stream keeps the client informed" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         let first = "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"po\"}}]}\n\n"
         let o = play(Scenario { peers: chat_peers(["a"]), replies: [stream_reply("${first}HANG")], requests: [post("/v1/chat/completions", CHAT_STREAM_BODY)] })?
         assert body_of(o.answers[0]).contains(": keepalive\n\n")
@@ -195,7 +195,7 @@ test "a silent stream keeps the client informed" {
 }
 
 test "a client that leaves is recorded and does not count against the connection" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, MockAddress.Cell } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited, MockAddress.Cell } {
         let mock = Mock { listener: std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?, received: std.sync.Mutex.new([]) }
         defer close_mock(move mock)
         let port = std.sys.Net.local_port(mock.listener)?
@@ -227,7 +227,7 @@ test "a client that leaves is recorded and does not count against the connection
 }
 
 /// 最初の一部だけを読んで切断する。
-priv fn leave_early(port: u16) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn leave_early(port: u16) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let dialed = try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)
     let .Ok(fd) = move dialed else { return }
     let opened = try http.Socket.from_fd(move fd)
@@ -250,16 +250,17 @@ priv layer TestRoots(ca: Vec<u8>): std.sys.TlsRoots {
 }
 
 /// `leaf` で 1 接続だけ受け、届いたリクエストを返す。
-priv fn serve_tls_once(listener: std.os.Fd, leaf: Vec<u8>) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn serve_tls_once(listener: std.os.Fd, leaf: Vec<u8>) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let key: Option<tls.ServerKey> = try tls.ServerKey.p256(PROXY_LEAF_KEY)
     let .Some(key) = move key else { return "no key" }
     let identity = tls.ServerIdentity { chain: [leaf.clone()], key, names: ["upstream.test"] }
-    let built: Option<tls.TlsServer> = try tls.TlsServer.from_config(tls.ServerConfig { identities: [identity], fallback: .Some(0) })
+    let built: Option<tls.Server> = try tls.Tls.open_server(tls.ServerConfig { identities: [identity], fallback: .Some(0) })
     let .Some(server) = move built else { return "no server" }
-    defer server.close()
+    defer tls.Tls.close_server(move server)
     let accepted = try std.sys.Net.accept(listener)
     let .Ok(fd) = move accepted else { return "no connection" }
-    let hs = tls.io.Handshake.server_manual(server, move fd, [4; 32])
+    let hs: Option<tls.io.Handshake> = try tls.io.Handshake.server_manual(server, move fd, [4; 32])
+    let .Some(hs) = move hs else { return "handshake failed" }
     let secured: Option<http.Socket> = try http.Socket.handshake(move hs, std.sys.Clock.now() + TEST_WAIT_NS)
     let .Some(socket) = move secured else { return "handshake failed" }
     let request = read_whole(mut socket)
@@ -269,7 +270,7 @@ priv fn serve_tls_once(listener: std.os.Fd, leaf: Vec<u8>) -> str needs { std.sy
 }
 
 test "https upstreams are authenticated and a wrong certificate sends nothing" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         let now = std.sys.Clock.wall().ns
         let validity = tls.CertValidity { not_before: std.time.Timestamp { ns: now - 60_000_000_000 }, not_after: std.time.Timestamp { ns: now + 3_600_000_000_000 } }
         let ca = tls.cert_ca_p256(tls.CertAuthority { common_name: "vamp test root", key: PROXY_CA_KEY, serial: [1; 16], validity })?

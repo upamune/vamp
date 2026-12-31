@@ -10,7 +10,7 @@ priv fn change_mode(path: str, how: std.sys.OpenHow, mode: u32) needs { std.sys.
 }
 
 /// 開けずに断られたか、その理由。
-priv fn prepare_error(path: str) -> Option<PathError> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, sql.Error } {
+priv fn prepare_error(path: str) -> Option<PathError> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, sql.Error } {
     try { prepare_database(path)?; .None } catch {
         PathError.InsecureDirectory(mode) => .Some(.InsecureDirectory(mode))
         PathError.NotRegularFile => .Some(.NotRegularFile)

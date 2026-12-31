@@ -34,7 +34,7 @@ priv fn renewed_once(o: Observed) -> bool {
 }
 
 test "a codex subscription refreshes on 401 and answers a non-streaming client" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         let quota = "x-codex-primary-used-percent: 25\r\nx-codex-primary-window-minutes: 300\r\nx-codex-primary-reset-after-seconds: 600\r\nx-codex-secondary-used-percent: 50\r\nx-codex-secondary-window-minutes: 10080\r\nx-codex-secondary-reset-after-seconds: 6000\r\n"
         let o = play(Scenario {
             peers: [codex_peer("a")], replies: [reply(401, "{}"), codex_reply(quota)], requests: [post("/v1/responses", RESPONSES_BODY)]
@@ -58,7 +58,7 @@ test "a codex subscription refreshes on 401 and answers a non-streaming client" 
 }
 
 test "a codex stream passes through and converts to other protocols" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         let o = play(Scenario {
             peers: [codex_peer("a")], replies: [codex_reply(""), codex_reply("")], vendor: .Some(.Codex)
             requests: [post("/v1/responses", RESPONSES_BODY.replace("\"input\"", "\"stream\":true,\"input\"")), post("/v1/messages", MESSAGES_BODY)]
@@ -70,7 +70,7 @@ test "a codex stream passes through and converts to other protocols" {
 }
 
 test "a codex stream that fails or stops early is not returned as an answer" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         let failed = stream_reply("event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"x\"}}}\n\n")
         let cut = stream_reply("event: response.created\ndata: {\"type\":\"response.created\",\"response\":{}}\n\n")
         let o = play(Scenario {
@@ -81,7 +81,7 @@ test "a codex stream that fails or stops early is not returned as an answer" {
 }
 
 test "a claude subscription refreshes on 401 and reports both quota windows" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         let reset = vamp.store.now_ms() / 1_000 + 600
         let quota = "anthropic-ratelimit-unified-5h-utilization: 0.1\r\nanthropic-ratelimit-unified-5h-reset: $reset\r\nanthropic-ratelimit-unified-7d-utilization: 0.2\r\nanthropic-ratelimit-unified-7d-reset: $reset\r\n"
         let o = play(Scenario {
@@ -100,7 +100,7 @@ test "a claude subscription refreshes on 401 and reports both quota windows" {
 priv const GEMINI_REPLY: str = "{\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"pong\"}]},\"finishReason\":\"STOP\",\"index\":0}],\"usageMetadata\":{\"promptTokenCount\":3,\"candidatesTokenCount\":2,\"totalTokenCount\":5}},\"traceId\":\"t\"}"
 
 test "a gemini subscription wraps the request, refreshes on 401 and keeps its refresh token" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         let body = "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"ping\"}]}]}"
         let o = play(Scenario {
             peers: [gemini_peer("a")], replies: [reply(401, "{}"), reply(200, GEMINI_REPLY)], requests: [post("/v1beta/models/test/m1:generateContent", body)]
@@ -121,7 +121,7 @@ test "a gemini subscription wraps the request, refreshes on 401 and keeps its re
 }
 
 test "a gemini subscription unwraps streams and learns its project once" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         let stream = stream_reply("data: $GEMINI_REPLY\n\n")
         let body = "{\"contents\":[]}"
         let o = play(Scenario {
@@ -138,7 +138,7 @@ test "a gemini subscription unwraps streams and learns its project once" {
 }
 
 test "an exhausted gemini quota stops only that account until its reset" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         let exhausted = "{\"error\":{\"code\":429,\"message\":\"x\",\"status\":\"RESOURCE_EXHAUSTED\",\"details\":[{\"reason\":\"QUOTA_EXHAUSTED\",\"metadata\":{\"quotaResetDelay\":\"1h0m0s\"}}]}}"
         let o = play(Scenario {
             peers: [gemini_peer("a"), gemini_peer("b")], replies: [reply(429, exhausted), reply(200, GEMINI_REPLY), reply(200, GEMINI_REPLY)], vendor: .Some(.Gemini)
@@ -150,7 +150,7 @@ test "an exhausted gemini quota stops only that account until its reset" {
 }
 
 test "gemini credits use an api key" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         let plain = "{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"pong\"}]},\"finishReason\":\"STOP\"}]}"
         let o = play(Scenario {
             peers: [Peer { id: "a", protocol: .GoogleGenAi, billing: .Credits, key: "dummy-gemini-key" }], replies: [reply(200, plain)]
@@ -164,7 +164,7 @@ test "gemini credits use an api key" {
 priv fn weekly(at: u64) -> str { "anthropic-ratelimit-unified-7d-utilization: 0.5\r\nanthropic-ratelimit-unified-7d-reset: $at\r\n" }
 
 test "smart routing prefers the subscription whose quota resets first" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         for (mode, wanted) in [(vamp.core.SelectionMode.Smart, "b 200 1 -; b 200 0 -"), (vamp.core.SelectionMode.Order, "b 200 1 -; a 200 0 -")] {
             let codex = play(Scenario {
                 peers: [codex_peer("a"), codex_peer("b")], mode, vendor: .Some(.Codex)
@@ -187,7 +187,7 @@ test "smart routing prefers the subscription whose quota resets first" {
 }
 
 test "an expiring token is refreshed before it is sent" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         let soon = vamp.store.now_ms() + 30_000
         let peer = Peer { expires_at_ms: .Some(soon), ..claude_peer("a") }
         let ok = reply(200, MESSAGES_REPLY)
@@ -205,7 +205,7 @@ test "an expiring token is refreshed before it is sent" {
 }
 
 test "an expired token that cannot be renewed marks the connection without sending anything" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         let o = play(Scenario {
             peers: [Peer { expires_at_ms: .Some(1), ..claude_peer("a") }], replies: [], requests: [post("/v1/messages", MESSAGES_BODY)]
             vendor: .Some(.Claude), token_replies: [reply(400, "{\"error\":\"invalid_grant\"}"), reply(200, RENEWED)]
@@ -217,7 +217,7 @@ test "an expired token that cannot be renewed marks the connection without sendi
 }
 
 test "concurrent requests that all get 401 refresh the token once" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         // 更新の応答を遅らせ、4 つの更新が重なるようにする。
         let slow = reply(200, RENEWED).replace("\r\n\r\n", "\r\n\r\nPAUSE")
         let refused = reply(401, "{}")
@@ -305,7 +305,7 @@ priv fn cli_timeouts() -> Timeouts { Timeouts { stream_head_ms: 20_000, reply_he
 
 /// ブリッジを通して 1 リクエストを処理する。
 priv fn play_cli(c: FakeCli, request: str) -> Observed
-    needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, std.sys.Unix, std.sys.Process }
+    needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, std.sys.Unix, std.sys.Process, tls.Tls }
     fails { sql.Error, vamp.store.RepoError, vamp.store.VaultError, vamp.store.TokenConfigError, vamp.store.PathError, BindError, std.sys.IoError, std.os.Errno } {
     play(Scenario { peers: [cli_peer(c)], replies: [], requests: [request.clone()], timeouts: cli_timeouts() })?
 }
@@ -319,7 +319,7 @@ priv fn is_reaped(c: FakeCli) -> bool needs { std.sys.Fs } {
 }
 
 test "the claude command answers a non-streaming client and never sees the gateway's secrets" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         let root = std.r#test.TempDir.with_prefix("vamp-cli")?
         defer std.r#test.TempDir.close_quiet(move root)
         let c = fake_cli(root.path(), LIST_TOOLS, tool_events())?
@@ -344,7 +344,7 @@ test "the claude command answers a non-streaming client and never sees the gatew
 }
 
 test "the claude command streams text and tool calls" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         let root = std.r#test.TempDir.with_prefix("vamp-cli")?
         defer std.r#test.TempDir.close_quiet(move root)
         let c = fake_cli(root.path(), "", tool_events())?
@@ -358,7 +358,7 @@ test "the claude command streams text and tool calls" {
 }
 
 test "failures of the claude command become ordinary upstream failures" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         let cases: Vec<(str, str)> = [
             ("{\"type\":\"assistant\",\"error\":\"authentication_failed\",\"message\":{}}\n", "a 502 0 ErrorKind.Unauthorized"),
             ("{\"type\":\"rate_limit_event\",\"rate_limit_info\":{\"status\":\"rejected\",\"resetsAt\":4102444800,\"rateLimitType\":\"five_hour\"}}\n", "a 429 0 ErrorKind.RateLimited"),
@@ -378,7 +378,7 @@ test "failures of the claude command become ordinary upstream failures" {
 }
 
 test "an unsafe configuration directory is refused without starting the command" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         let root = std.r#test.TempDir.with_prefix("vamp-cli")?
         defer std.r#test.TempDir.close_quiet(move root)
         let c = fake_cli(root.path(), "", tool_events())?
@@ -391,7 +391,7 @@ test "an unsafe configuration directory is refused without starting the command"
 }
 
 test "a request the claude command cannot honor goes to another connection" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         let cli = Peer { id: "a", protocol: .AnthropicMessages, billing: .Subscription, base_url: vamp.core.CLAUDE_CLI_ORIGIN, key: "{}" }
         for extra in ["\"stop_sequences\":[\"x\"]", "\"tool_choice\":{\"type\":\"any\"}", "\"tools\":[{\"type\":\"web_search_20250305\",\"name\":\"web_search\"}]"] {
             let o = play(Scenario {

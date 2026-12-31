@@ -3,7 +3,7 @@ namespace vamp.mcp
 priv const LOCAL_UI: str = "host: 127.0.0.1:8787\r\norigin: http://127.0.0.1:8787\r\n"
 priv const JSON_UI: str = "content-type: application/json\r\nx-vamp-ui: 1\r\n"
 
-priv fn ui_call(s: Site, method: str, path: str, headers: str, body: str = "") -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn ui_call(s: Site, method: str, path: str, headers: str, body: str = "") -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let reply = vamp.proxy.call(s.port, "$method $path HTTP/1.1\r\n${headers}content-length: ${body.len()}\r\n\r\n$body")
     for private in [ADMIN, CLIENT, DUMMY_SECRET, VAULT_KEY, "private-answer", "private-prompt", "dummy-oauth-access", "dummy-oauth-refresh"] {
         assert !reply.contains(private)
@@ -11,14 +11,14 @@ priv fn ui_call(s: Site, method: str, path: str, headers: str, body: str = "") -
     reply
 }
 
-priv fn ui_action(s: Site, action: str, args: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn ui_action(s: Site, action: str, args: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let reply = ui_call(s, "POST", "/api/ui/$action", "$LOCAL_UI$JSON_UI", args)
     assert status(reply) == "200"
     vamp.proxy.body_of(reply)
 }
 
 test "local management serves an SSR island without bearer auth and reloads inference" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         with_site([vamp.proxy.reply(200, PONG) for _ in 0..4]) { s =>
             assert who_answers(s) == "a"
             let added = ui_action(s, "add_connection", "{\"id\":\"third\",\"provider\":\"openai\",\"protocol\":\"openai-chat\",\"billing\":\"paid\",\"base_url\":\"https://api.example.test\",\"routing_rule\":\"model == 'openai/test'\",\"credential_ref\":\"key-1\"}")
@@ -46,7 +46,7 @@ test "local management serves an SSR island without bearer auth and reloads infe
 }
 
 test "UI rejects non-local and ambiguous sources, simple writes and secret fields" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         with_site([]) { s =>
             for path in ["/", "/api/ui/overview", "/assets/vamp.css"] {
                 for headers in ["host: evil.test\r\n", "host: localhost\r\norigin: http://evil.test\r\n", "host: localhost\r\norigin: null\r\n", "${LOCAL_UI}origin: http://localhost\r\n"] {
@@ -101,7 +101,7 @@ test "overview and single connection views agree with the full list across clock
 }
 
 test "local UI manages aliases through the same origin guard without an admin token" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         with_site([]) { s =>
             let args = r#"{"alias":"My model","target_model":"test/m1"}"#
             assert status(ui_call(s, "POST", "/api/ui/set_model_alias", LOCAL_UI, args)) == "403"

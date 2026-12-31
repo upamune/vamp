@@ -20,7 +20,7 @@ priv fn callback_of(code: str, state: str) -> Callback { Callback { code: secret
 /// 認証サーバーが `replies` を順に返す間に `body` を実行し、届いたリクエストを返す。
 @inline
 priv fn with_issuer(replies: Vec<str>, body: (AuthManager) -> () fails E) -> Vec<str>
-    needs { sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, sql.Error, vamp.store.VaultError, E } {
+    needs { sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, tls.Tls } fails { std.sys.IoError, sql.Error, vamp.store.VaultError, E } {
     let mock = vamp.proxy.Mock.open()?
     defer vamp.proxy.close_mock(move mock)
     let _ = vamp.store.migrate()?
@@ -35,7 +35,7 @@ priv fn with_issuer(replies: Vec<str>, body: (AuthManager) -> () fails E) -> Vec
 }
 
 test "a browser login exchanges its code once and stores encrypted tokens" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         provide { sql.sqlite.MemoryWith(vamp.store.memory_options()), http.DnsLookup, http.TlsNone } {
             let challenge = ""
             let seen = with_issuer([vamp.proxy.reply(200, TOKENS)]) { m =>
@@ -62,7 +62,7 @@ test "a browser login exchanges its code once and stores encrypted tokens" {
 }
 
 test "a refused code ends the login" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         provide { sql.sqlite.MemoryWith(vamp.store.memory_options()), http.DnsLookup, http.TlsNone } {
             let seen = with_issuer([vamp.proxy.reply(400, "{\"error\":\"invalid_grant\"}")]) { m =>
                 let p = m.start_browser_login(.Gemini, "g", "http://127.0.0.1:40000/oauth2callback")?
@@ -94,7 +94,7 @@ test "logins expire, are limited and can be cancelled" {
 }
 
 test "a device login waits for approval and stores encrypted tokens" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         provide { std.sys.Clock.Test, sql.sqlite.MemoryWith(vamp.store.memory_options()), http.DnsLookup, http.TlsNone } {
             let replies: Vec<str> = [
                 vamp.proxy.reply(200, "{\"device_auth_id\":\"dev-1\",\"user_code\":\"ABCD-1234\",\"interval\":\"1\"}"), vamp.proxy.reply(403, "{}")
@@ -142,7 +142,7 @@ priv fn renew_together(m: AuthManager, version: u64, count: u64) -> u64 needs { 
 }
 
 test "simultaneous renewals reach the token endpoint once and all succeed" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         let dir = std.r#test.TempDir.with_prefix("vamp-auth")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = dir.join("vamp/vamp.db")?
@@ -167,7 +167,7 @@ test "simultaneous renewals reach the token endpoint once and all succeed" {
 }
 
 test "a failed renewal keeps the stored tokens" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         provide { sql.sqlite.MemoryWith(vamp.store.memory_options()), http.DnsLookup, http.TlsNone } {
             let seen = with_issuer([vamp.proxy.reply(400, "{}"), vamp.proxy.reply(503, "{}"), vamp.proxy.reply(200, "{}"), vamp.proxy.reply_with(307, "", "location: http://127.0.0.1:1/\r\n")]) { m =>
                 save_dummy(m, "old", "old-refresh", .None)?

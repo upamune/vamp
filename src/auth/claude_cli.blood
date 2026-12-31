@@ -80,7 +80,7 @@ priv fn read_cli_account(c: std.json.Cursor) -> CliAccount fails { std.json.Bad 
 // ---- ワーカー ----
 
 /// `jobs` が閉じられるまで処理を続ける。サーバーのスコープの中で動かす。
-pub fn run_bridge(jobs: std.sync.Channel<BridgeJob>, config: CliConfig) needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn run_bridge(jobs: std.sync.Channel<BridgeJob>, config: CliConfig) needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     loop {
         let next = try jobs.recv()
         let .Ok(job) = move next else { break }
@@ -93,7 +93,7 @@ pub fn run_bridge(jobs: std.sync.Channel<BridgeJob>, config: CliConfig) needs { 
     }
 }
 
-priv fn serve_cli(mut socket: http.Socket, account: CliAccount, config: CliConfig) needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn serve_cli(mut socket: http.Socket, account: CliAccount, config: CliConfig) needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let received = vamp.proxy.receive(mut socket, vamp.proxy.ServerConfig { max_body: vamp.proxy.MAX_BODY_LIMIT, receive_ms: 30_000 })
     let .Ready(req) = received else { return }
     let input: Option<CliInput> = try cli_input(req.body_bytes())
@@ -126,7 +126,7 @@ priv fn serve_cli(mut socket: http.Socket, account: CliAccount, config: CliConfi
     session.finish(mut socket)
 }
 
-priv fn refuse(mut socket: http.Socket, status: u16, message: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn refuse(mut socket: http.Socket, status: u16, message: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let _ = vamp.proxy.send_error_reply(mut socket, .AnthropicMessages, status, message, vamp.proxy.RouteHeaders {})
 }
 
@@ -181,7 +181,7 @@ priv struct CliSession {
     priv gone: bool = false
 }
 
-priv fn CliSession.pump(mut s: CliSession, mut child: std.sys.IoChild, mut socket: http.Socket) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn CliSession.pump(mut s: CliSession, mut child: std.sys.IoChild, mut socket: http.Socket) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     while !s.over && !s.gone {
         if std.sys.Clock.now() >= s.deadline_ns { return }
         let got = try child.read_stdout_within(mut s.lines, POLL_NS)
@@ -200,14 +200,14 @@ priv fn CliSession.pump(mut s: CliSession, mut child: std.sys.IoChild, mut socke
 }
 
 /// 相手が接続を閉じたか。リクエストの後には何も届かないので、読めるものがあれば閉じたとみなす。
-priv fn is_closed(mut socket: http.Socket) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn is_closed(mut socket: http.Socket) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let scratch = std.bytes.Bytes.new()
     // 時間切れなら、まだ開いている。リセットは 1 回だけエラーになるが、次に読むと終わりになる。
     let got: Option<u64> = try socket.read(mut scratch, 1, std.sys.Clock.now())
     got.is_some()
 }
 
-priv fn CliSession.take_lines(mut s: CliSession, mut child: std.sys.IoChild, mut socket: http.Socket) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn CliSession.take_lines(mut s: CliSession, mut child: std.sys.IoChild, mut socket: http.Socket) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let start: u64 = 0
     while !s.over && !s.gone {
         let end = s.scanned
@@ -223,7 +223,7 @@ priv fn CliSession.take_lines(mut s: CliSession, mut child: std.sys.IoChild, mut
     s.scanned -= start
 }
 
-priv fn CliSession.apply(mut s: CliSession, step: CliStep, mut child: std.sys.IoChild, mut socket: http.Socket) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn CliSession.apply(mut s: CliSession, step: CliStep, mut child: std.sys.IoChild, mut socket: http.Socket) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     match step {
         .Event { event, data } => s.take_event(event, data, mut socket)
         .Answer { line } => if (try child.write_all(line)).is_err() { s.over = true }
@@ -243,7 +243,7 @@ priv fn CliSession.apply(mut s: CliSession, step: CliStep, mut child: std.sys.Io
     }
 }
 
-priv fn CliSession.take_event(mut s: CliSession, event: str, data: str, mut socket: http.Socket) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn CliSession.take_event(mut s: CliSession, event: str, data: str, mut socket: http.Socket) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     if event == "message_start" {
         // 途中で失敗したコマンドは最初からやり直す。送った分は取り消せない。
         if s.headed {
@@ -277,7 +277,7 @@ priv fn CliSession.take_event(mut s: CliSession, event: str, data: str, mut sock
 }
 
 /// 非ストリームの応答か、失敗を伝える。
-priv fn CliSession.finish(s: CliSession, mut socket: http.Socket) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn CliSession.finish(s: CliSession, mut socket: http.Socket) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     if s.gone || s.headed && s.complete { return }
     if s.headed {
         let tx = std.bytes.Bytes.new()

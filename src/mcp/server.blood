@@ -10,7 +10,7 @@ priv const HEARTBEAT_NS: u64 = 1_000_000_000
 ///
 /// レイヤーの操作の中では `fork` できず、進捗を送りながら取り消しを待てないので、サービスにはしていない。
 pub fn serve(state: ToolState, hub: vamp.store.Hub, auth: vamp.auth.AuthManager, jobs: std.sync.Channel<vamp.auth.BridgeJob>, req: http.Request, mut socket: http.Socket)
-    needs { sql.Db, vamp.proxy.AuthProvider, http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, std.sys.Unix, std.tasks.Tasks } {
+    needs { sql.Db, vamp.proxy.AuthProvider, http.HostLookup, http.Tls, tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, std.sys.Unix, std.tasks.Tasks } {
     let h = read_headers(header_lines(req))
     if !is_local_source(h) {
         send_fault(mut socket, Fault { status: 403, code: -32600, message: "The Origin or Host header is not a loopback address." })
@@ -48,7 +48,7 @@ priv fn header_lines(req: http.Request) -> [u8] from { req } {
     if to > all.len() { b"" } else { all[from..to] }
 }
 
-priv fn end_session(state: ToolState, h: McpHeaders, mut socket: http.Socket) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn end_session(state: ToolState, h: McpHeaders, mut socket: http.Socket) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let .One(id) = h.session else {
         send_fault(mut socket, no_session())
         return
@@ -62,7 +62,7 @@ priv fn no_session() -> Fault { Fault { status: 400, code: -32600, message: "The
 priv fn unknown_session(id: Option<str>) -> Fault { Fault { status: 404, code: -32001, message: "The session does not exist or has expired.", id: id.clone() } }
 
 priv fn answer(state: ToolState, hub: vamp.store.Hub, auth: vamp.auth.AuthManager, jobs: std.sync.Channel<vamp.auth.BridgeJob>, h: McpHeaders, body: [u8], mut socket: http.Socket)
-    needs { sql.Db, vamp.proxy.AuthProvider, http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, std.sys.Unix, std.tasks.Tasks }
+    needs { sql.Db, vamp.proxy.AuthProvider, http.HostLookup, http.Tls, tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, std.sys.Unix, std.tasks.Tasks }
     fails { Fault, mcp.Error, std.os.Errno } {
     let m = read_message(body)?
     let era = check_message(h, m)?
@@ -95,7 +95,7 @@ priv fn answer(state: ToolState, hub: vamp.store.Hub, auth: vamp.auth.AuthManage
             let _ = s.reply_tool(call.id, result)
         }
         .Some(.ReadResource(r)) => match try resource_body(state, hub, r.uri) {
-            .Ok(text) => { let _ = s.reply_resource_contents(r.id, [mcp.Resource.Contents.Text { uri: r.uri.clone(), mime_type: .Some("application/json"), text: text.clone() }]) }
+            .Ok(text) => { let _ = s.reply_resource_contents(r.id, [mcp.Resource.Contents.Text { uri: r.uri.clone(), mime_type: .Some("application/json"), text: text.clone() }])? }
             .Err(ResourceError.Missing) => { let _ = s.reply_error(r.id, mcp.resource_not_found(r.uri)) }
             .Err(ResourceError.Unreadable) => fail Fault { status: 500, code: -32603, message: "The database could not be read.", id: m.id.clone() }
         }
@@ -108,7 +108,7 @@ priv fn answer(state: ToolState, hub: vamp.store.Hub, auth: vamp.auth.AuthManage
 }
 
 /// `initialize` に応答し、推測できない ID のセッションを始める。
-priv fn open_session(state: ToolState, mut s: mcp.Session, body: [u8], mut socket: http.Socket) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.os.Errno } {
+priv fn open_session(state: ToolState, mut s: mcp.Session, body: [u8], mut socket: http.Socket) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { std.os.Errno } {
     let _ = s.feed(body)
     let headers: Vec<(str, str)> = []
     if s.phase() is .Initializing { version, .. } { headers.push(("mcp-session-id", state.sessions.start(version, vamp.store.now_ms())?)) }
@@ -154,7 +154,7 @@ priv fn resource_body(state: ToolState, hub: vamp.store.Hub, uri: str) -> str ne
 
 /// 確認を別のタスクで進め、1 回送るたびに進捗を知らせる。書けなくなったら、クライアントが取り消したものとして打ち切る。
 priv fn stream_check(state: ToolState, hub: vamp.store.Hub, auth: vamp.auth.AuthManager, jobs: std.sync.Channel<vamp.auth.BridgeJob>, mut s: mcp.Session, call: mcp.Tool.Call, mut socket: http.Socket)
-    needs { sql.Db, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Unix, std.tasks.Tasks } {
+    needs { sql.Db, http.HostLookup, tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Unix, std.tasks.Tasks } {
     let tx = std.bytes.Bytes.new()
     http.begin_response(mut tx, 200, vamp.proxy.http_date()).sse(mut tx).finish()
     let steps: std.sync.Channel<AttemptOut> = std.sync.Channel.new(vamp.core.MAX_ATTEMPTS)
@@ -187,7 +187,7 @@ priv fn stream_check(state: ToolState, hub: vamp.store.Hub, auth: vamp.auth.Auth
 }
 
 priv fn run_check(hub: vamp.store.Hub, auth: vamp.auth.AuthManager, jobs: std.sync.Channel<vamp.auth.BridgeJob>, args: str, timeouts: vamp.proxy.Timeouts, steps: std.sync.Channel<AttemptOut>) -> Result<CheckOut, Refusal>
-    needs { sql.Db, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Unix } {
+    needs { sql.Db, http.HostLookup, tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Unix } {
     defer steps.close()
     let decoded: Option<CheckArgs> = try std.json.decode<CheckArgs>(args)
     let a = decoded ?? return .Err(refuse("The arguments are invalid."))
@@ -202,7 +202,7 @@ priv fn run_check(hub: vamp.store.Hub, auth: vamp.auth.AuthManager, jobs: std.sy
     }
 }
 
-priv fn flush_events(mut s: mcp.Session, mut tx: std.bytes.Bytes, mut socket: http.Socket) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn flush_events(mut s: mcp.Session, mut tx: std.bytes.Bytes, mut socket: http.Socket) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     for o in s.take_outbound() { http.sse_event(mut tx, "", "", std.text.from_utf8_lossy(o.bytes.view_of())) }
     let sent = tx.len() == 0 || vamp.proxy.write_out(mut socket, tx.view_of())
     tx.clear()

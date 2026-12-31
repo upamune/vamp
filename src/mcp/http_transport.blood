@@ -295,7 +295,7 @@ pub fn Fault.body(f: Fault) -> str {
 }
 
 /// 本文が揃っている応答。`headers` は追加のヘッダ。
-priv fn send(mut socket: http.Socket, status: u16, headers: [(str, str)], body: [u8]) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn send(mut socket: http.Socket, status: u16, headers: [(str, str)], body: [u8]) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let tx = std.bytes.Bytes.with_capacity(body.len() + 512)
     let w = http.begin_response(mut tx, status, vamp.proxy.http_date())
     if body.len() > 0 { let _ = w.header(mut tx, "content-type", "application/json") }
@@ -308,4 +308,4 @@ priv fn send(mut socket: http.Socket, status: u16, headers: [(str, str)], body: 
     vamp.proxy.write_out(mut socket, tx.view_of())
 }
 
-priv fn send_fault(mut socket: http.Socket, f: Fault) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } { let _ = send(mut socket, f.status, [], f.body()) }
+priv fn send_fault(mut socket: http.Socket, f: Fault) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } { let _ = send(mut socket, f.status, [], f.body()) }

@@ -10,7 +10,7 @@ priv const SIGNAL_POLL_NS: u64 = 1_000_000_000
 pub fn serve_until_signal(a: ServeArgs)
     needs {
         std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Unix, std.sys.Process
-        std.sys.Stdio, std.sys.Signals, std.tasks.Tasks
+        std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, tls.Tls
     } fails { Problem } {
     // 起動の途中で届いた合図も受け取れるように、最初に開く。
     let opened = try std.sys.Signals.open([.Int, .Term])
@@ -33,7 +33,7 @@ pub fn serve_until_signal(a: ServeArgs)
 @inline
 priv fn serve(a: ServeArgs, body: str -> ()) -> u64
     needs {
-        std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Unix, std.sys.Process, std.tasks.Tasks
+        std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Unix, std.sys.Process, std.tasks.Tasks, tls.Tls
     } fails { Problem } {
     let p = paths_of(a.db, a.key_file)?
     let tokens = vamp.store.AuthTokens.from_env(a.no_mcp) catch { e => fail problem(token_problem(e)) }

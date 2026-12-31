@@ -13,7 +13,7 @@ priv fn note_migrations() -> Vec<sql.Migration> {
 }
 
 test "migrations apply once and parameters stay data" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.Random.Live } {
         assert sql.migrate(note_migrations())? == 1
         assert sql.migrate(note_migrations())? == 0
 
@@ -25,7 +25,7 @@ test "migrations apply once and parameters stay data" {
 }
 
 test "a failed transaction rolls back" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.Random.Live } {
         let _ = sql.migrate(note_migrations())?
         let result = try {
             sql.tx_write { mut tx: sql.Tx =>

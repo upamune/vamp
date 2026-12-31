@@ -38,7 +38,7 @@ priv fn overview(state: ToolState, hub: vamp.store.Hub) -> str
     })
 }
 
-priv fn ui_reply(mut socket: http.Socket, status: u16, mime: str, bytes: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn ui_reply(mut socket: http.Socket, status: u16, mime: str, bytes: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let tx = std.bytes.Bytes.with_capacity(bytes.len() + 512)
     let w = http.begin_response(mut tx, status, vamp.proxy.http_date())
     let _ = w.header(mut tx, "content-type", mime)
@@ -54,14 +54,14 @@ priv fn ui_reply(mut socket: http.Socket, status: u16, mime: str, bytes: [u8]) n
     let _ = vamp.proxy.write_out(mut socket, tx.view_of())
 }
 
-priv fn ui_error(mut socket: http.Socket, status: u16, message: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn ui_error(mut socket: http.Socket, status: u16, message: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let w = std.json.Writer.new()
     w.object { mut w => w.field_str("error", message) }
     ui_reply(mut socket, status, "application/json", w.finish())
 }
 
 /// ビルドした実行ファイルの隣の assets だけを使う。任意の作業ディレクトリから起動できる。
-priv fn asset(path: str, mut socket: http.Socket) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn asset(path: str, mut socket: http.Socket) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let mime = match path {
         "/assets/blood-boot.min.js" | "/assets/blood-net.min.js" | "/assets/blood-motion.min.js" => "text/javascript"
         "/assets/vamp_ui.wasm" => "application/wasm"
@@ -92,7 +92,7 @@ priv fn allowed_action(name: str, args: str) -> bool {
 }
 
 pub fn serve_ui(state: ToolState, hub: vamp.store.Hub, auth: vamp.auth.AuthManager, req: http.Request, mut socket: http.Socket)
-    needs { sql.Db, vamp.proxy.AuthProvider, http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    needs { sql.Db, vamp.proxy.AuthProvider, http.HostLookup, http.Tls, tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
     let lines = header_lines(req)
     let h = read_headers(lines)
     if !is_local_source(h) { return ui_error(mut socket, 403, "Local requests only.") }
