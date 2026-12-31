@@ -1,5 +1,10 @@
 # Changelog
 
+## [v0.1.1](https://github.com/upamune/vamp/compare/v0.1.0...v0.1.1) - 2026-12-31
+
+### Other Changes
+- chore: upgrade Blood toolchain from 0.0.26 to 0.0.28 by @upamune in https://github.com/upamune/vamp/pull/3
+
 ## [v0.1.0](https://github.com/upamune/vamp/commits/v0.1.0) - 2026-12-30
 
 Initial release of vamp, a personal LLM gateway written in Blood for Linux x86-64.

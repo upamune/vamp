@@ -3,7 +3,7 @@
 /// `ffi` / `allow_ffi` / `allow_callbacks` は宣言しない。FFI を要する依存は `blood pkg lock` が拒否する。
 Package {
     name: "vamp"
-    version: "0.1.0"
+    version: "0.1.1"
     src: "src"
     entry: "vamp.main"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
