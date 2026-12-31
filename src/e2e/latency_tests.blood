@@ -1,0 +1,55 @@
+/// Measure the first complete data event, including TCP setup. The fixture
+/// sends content in its first event. Always drain and verify the whole stream.
+namespace vamp.e2e
+
+priv const CHUNK: str = "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"model\":\"up\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"}}]}\n\n"
+priv const STREAM: str = "${CHUNK}data: [DONE]\n\n"
+
+priv fn first_event(port: u16, request: str) -> (u64, str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let start = std.sys.Clock.now()
+    let .Ok(fd) = try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 5, nsec: 0 })) else { return (0, "") }
+    let .Ok(socket) = try http.Socket.from_fd(move fd) else { return (0, "") }
+    defer socket.close()
+    if !vamp.proxy.write_out(mut socket, request) { return (0, "") }
+    let elapsed: u64 = 0
+    let response = ""
+    loop {
+        let buf = std.bytes.Bytes.new()
+        let n: Option<u64> = try socket.read(mut buf, 8192, start + 5_000_000_000)
+        if (n ?? 0) == 0 { break }
+        let at = std.sys.Clock.now()
+        response = "$response${buf.into_str_lossy()}"
+        if elapsed == 0 && response.contains(CHUNK) { elapsed = at - start }
+    }
+    (elapsed, response)
+}
+
+test "loopback first event and complete stream" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
+        let measure = std.sys.Env.var("VAMP_BENCH_LOOPBACK") == .Some("1")
+        let warm = if measure { 20u64 } else { 0u64 }
+        let samples = if measure { 1000u64 } else { 1u64 }
+        let count = 2 * (warm + samples)
+        let reply = vamp.proxy.bearer_only(key_of(0), vamp.proxy.stream_reply(STREAM))
+        with_gateway(Plan { upstreams: [[reply.clone() for _ in 0..count]] }) { s, mocks, _ =>
+            assert connect(s, "a", 0, "openai-chat", "subscription", "")
+            let req = vamp.proxy.post(CHAT, CHAT_ASK_STREAM)
+            let direct = req.replace(CLIENT, key_of(0))
+            let base: Vec<u64> = []
+            let via: Vec<u64> = []
+            for i in 0..(warm + samples) {
+                let (a, raw) = first_event(s.ports[0], direct)
+                let (b, routed) = first_event(s.mcp.port, req)
+                assert a > 0 && b > 0 && vamp.proxy.status_of(raw) == "200" && route_of(routed) == "200 a test/m1 0"
+                assert vamp.proxy.body_of(raw) == STREAM && vamp.proxy.body_of(routed) == STREAM
+                if i >= warm { base.push(a); via.push(b) }
+            }
+            assert mocks[0].requests().len() == count
+            if measure {
+                base.sort_by { a, b => a.cmp(b) }
+                via.sort_by { a, b => a.cmp(b) }
+                std.sys.Stdio.eprintln("loopback_ns direct=${base[499]},${base[949]} gateway=${via[499]},${via[949]} pairs=$samples bytes=${CHAT_ASK_STREAM.len()}")
+            }
+        }?
+    }
+}

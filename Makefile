@@ -4,7 +4,7 @@ FUZZ ?= 30s
 
 .NOTPARALLEL:
 
-.PHONY: ui all check lint test test-release fuzz build bench clean
+.PHONY: ui all check lint test test-release fuzz build bench bench-loopback clean
 
 all: check lint test test-release build
 
@@ -34,6 +34,12 @@ build: ui
 
 bench:
 	$(BLOOD) bench
+
+bench-loopback:
+	@set -e; for run in 1 2 3 4 5; do \
+		echo "Loopback $$run/5"; \
+		BLOOD_NO_VERDICT_CACHE=1 VAMP_BENCH_LOOPBACK=1 $(BLOOD) test --release --timeout 120 --show-output -k 'loopback first event'; \
+	done
 
 clean:
 	rm -rf build

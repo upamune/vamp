@@ -1,3 +1,4 @@
 /.github/workflows/ @upamune
+/.github/actions/ @upamune
 /.tagpr @upamune
 /mise.toml @upamune
