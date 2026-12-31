@@ -8,7 +8,7 @@ priv fn audit_text() -> str needs { sql.Db } fails { sql.Error } {
 }
 
 test "changes made with tools route the next request" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         with_site([vamp.proxy.reply(200, PONG) for _ in 0..9]) { s =>
             assert who_answers(s) == "a"
             // 優先度。
@@ -45,7 +45,7 @@ test "changes made with tools route the next request" {
 }
 
 test "read-only tools and resources describe the gateway" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         with_site([vamp.proxy.reply(429, "{}"), vamp.proxy.reply(200, PONG)]) { s =>
             assert who_answers(s) == "b"
             // 使用量。
@@ -84,7 +84,7 @@ test "read-only tools and resources describe the gateway" {
 }
 
 test "destinations and credentials cannot be chosen freely" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         with_site([]) { s =>
             let add = "{\"id\":\"x\",\"provider\":\"openai\",\"protocol\":\"openai-chat\",\"billing\":\"paid\",\"routing_rule\":\"provider == 'openai'\",\"base_url\":\"BASE\"CRED}"
             for (base, cred) in [
@@ -113,7 +113,7 @@ test "destinations and credentials cannot be chosen freely" {
 }
 
 test "a check of one connection never falls back" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         with_site([vamp.proxy.reply(200, PONG), vamp.proxy.reply(500, "{}")]) { s =>
             // モデルを省くと、CEL 式に一致するカタログのモデルを使う。
             let good = use_tool(s, "check_access", "{\"connection_id\":\"b\"}")
@@ -138,7 +138,7 @@ priv fn put_private(dir: str, name: str, text: str) needs { std.sys.Fs } fails {
 }
 
 test "logins of other clis are imported from the configured home only" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         with_site([]) { s =>
             put_private(s.dir, ".claude/.credentials.json", "{\"claudeAiOauth\":{\"accessToken\":\"dummy-a2\",\"refreshToken\":\"dummy-r2\",\"expiresAt\":4102444800000}}")?
             put_private(s.dir, ".gemini/oauth_creds.json", "not json")?
@@ -159,7 +159,7 @@ test "logins of other clis are imported from the configured home only" {
 }
 
 test "a subscription login starts and completes without recording its secrets" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         provide { sql.sqlite.MemoryWith(vamp.store.memory_options()), http.DnsLookup, http.tls.Live } {
             let _ = vamp.store.migrate()?
             let issuer = vamp.proxy.Mock.open()?
@@ -227,7 +227,7 @@ test "settings changed by another process are noticed" {
 }
 
 test "the models endpoint follows snapshot changes and includes paused primaries" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         with_site([]) { s =>
             let request = "GET /v1/models HTTP/1.1\r\nhost: 127.0.0.1\r\nauthorization: Bearer $CLIENT\r\n\r\n"
             assert field(vamp.proxy.call(s.port, request), ["first_id"]) == "openai/gpt-6.2-sol"
@@ -244,7 +244,7 @@ test "the models endpoint follows snapshot changes and includes paused primaries
 }
 
 test "model alias tools resolve quoted names for explanations, graphs and probes immediately" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         with_site([vamp.proxy.reply(200, PONG)]) { s =>
             for args in [r#"{"alias":"x","target_model":"short"}"#, r#"{"alias":" x","target_model":"test/m1"}"#, r#"{"alias":"x","target_model":"test/m1","extra":1}"#] {
                 assert use_tool(s, "set_model_alias", args).starts_with("refused")

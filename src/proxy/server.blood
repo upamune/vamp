@@ -76,7 +76,7 @@ pub fn Server.stop(s: Server) needs { std.sys.Net } {
 pub fn Server.run(s: Server, hub: vamp.store.Hub, auth: vamp.auth.AuthManager, tokens: vamp.store.AuthTokens, tools: vamp.mcp.ToolState)
     needs {
         sql.Db, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks
-        std.sys.Unix, std.sys.Process, std.sys.Fs
+        std.sys.Unix, std.sys.Process, std.sys.Fs, tls.Tls
     } {
     let accepted: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(1)
     let jobs: std.sync.Channel<vamp.auth.BridgeJob> = std.sync.Channel.new(s.config.workers)
@@ -122,7 +122,7 @@ priv fn Server.accept_until_stopped(s: Server, accepted: std.sync.Channel<std.os
 }
 
 priv fn run_worker(accepted: std.sync.Channel<std.os.Fd>, config: ServerConfig, hub: vamp.store.Hub, auth: vamp.auth.AuthManager, jobs: std.sync.Channel<vamp.auth.BridgeJob>, tokens: vamp.store.AuthTokens, tools: vamp.mcp.ToolState)
-    needs { sql.Db, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Unix, std.sys.Fs, std.tasks.Tasks } {
+    needs { sql.Db, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Unix, std.sys.Fs, std.tasks.Tasks, tls.Tls } {
     provide { http.tls.Live, vamp.auth.Live(auth, jobs) } {
         loop {
             let next = try accepted.recv()
@@ -151,7 +151,7 @@ pub enum Received {
 
 priv const READ_CHUNK: u64 = 65_536
 
-pub fn receive(mut socket: http.Socket, config: ServerConfig) -> Received needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn receive(mut socket: http.Socket, config: ServerConfig) -> Received needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let deadline = std.sys.Clock.now() + config.receive_ms * 1_000_000
     // Claude Code や Codex は多くのヘッダを送る。
     let limits = http.ConnLimits { max_head: 65_536, max_headers: 100, max_body: config.max_body }
@@ -170,7 +170,7 @@ pub fn receive(mut socket: http.Socket, config: ServerConfig) -> Received needs 
 
 /// UI と認証済み MCP は管理処理へ渡す。
 priv fn serve_connection(mut socket: http.Socket, config: ServerConfig, hub: vamp.store.Hub, tokens: vamp.store.AuthTokens) -> Option<http.Request>
-    needs { AuthProvider, http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    needs { AuthProvider, http.HostLookup, http.Tls, tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     match move receive(mut socket, config) {
         .Ready(req) => if serve_request(mut socket, req, config, hub, tokens) { .None } else { .Some(req) }
         .Refused(status) => {
@@ -215,7 +215,7 @@ priv fn endpoint_of(method: http.Method, path: str) -> Endpoint {
 
 /// 応答したら `true`。管理経路なら `false`。
 priv fn serve_request(mut socket: http.Socket, req: http.Request, config: ServerConfig, hub: vamp.store.Hub, tokens: vamp.store.AuthTokens) -> bool
-    needs { AuthProvider, http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    needs { AuthProvider, http.HostLookup, http.Tls, tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let endpoint = endpoint_of(req.method(), std.text.from_utf8_slice(req.path()) ?? "")
     // エラーの形は、呼び出したプロトコルに合わせる。
     let protocol: vamp.core.WireProtocol = if endpoint is .Infer { protocol, .. } { protocol } else { .OpenAiChat }

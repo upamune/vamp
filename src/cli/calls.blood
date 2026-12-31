@@ -12,7 +12,7 @@ priv fn tool_call<A: std.Json>(name: str, args: A) -> ToolCall { ToolCall { name
 ///
 /// ここで開いた `Hub` の状態は保存しない。同時に動いているゲートウェイの記録を、古い値で上書きしてしまうため。
 priv fn run_direct(p: Paths, home: str, calls: Vec<ToolCall>) -> Vec<str>
-    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Unix, std.sys.Process, std.tasks.Tasks } fails { Problem } {
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Unix, std.sys.Process, std.tasks.Tasks, tls.Tls } fails { Problem } {
     prepare_existing(p.db)?
     let auth = vamp.auth.AuthManager.new(open_vault(p.key_file)?, auth_config())
     defer auth.close()
@@ -32,7 +32,7 @@ priv fn run_direct(p: Paths, home: str, calls: Vec<ToolCall>) -> Vec<str>
 }
 
 priv fn call_each(state: vamp.mcp.ToolState, hub: vamp.store.Hub, auth: vamp.auth.AuthManager, calls: Vec<ToolCall>) -> Vec<str>
-    needs { sql.Db, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, std.sys.Unix, std.sys.Process, std.tasks.Tasks } fails { Problem } {
+    needs { sql.Db, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, std.sys.Unix, std.sys.Process, std.tasks.Tasks, tls.Tls } fails { Problem } {
     let jobs: std.sync.Channel<vamp.auth.BridgeJob> = std.sync.Channel.new(1)
     let out: Vec<str> = []
     let refused: Option<str> = .None
@@ -63,7 +63,7 @@ priv const LIVE_CHUNK: u64 = 65_536
 priv const LIVE_MAX_REPLY: u64 = 16_777_216
 
 /// 動いているゲートウェイに頼む。管理用トークンはループバックにしか送らない。
-priv fn run_live(port: u16, calls: Vec<ToolCall>) -> Vec<str> needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
+priv fn run_live(port: u16, calls: Vec<ToolCall>) -> Vec<str> needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Problem } {
     let token = std.sys.Env.var(vamp.store.ADMIN_TOKEN_VAR) ?? ""
     // ヘッダに書くので、改行などを含む値は送らない。
     if !vamp.store.is_token(token) { fail problem("VAMP_ADMIN_TOKEN is missing or invalid. `--live` needs the token of the running gateway.") }
@@ -78,7 +78,7 @@ priv fn live_request(port: u16, token: str, c: ToolCall) -> str {
 }
 
 /// 1 つ送り、サーバーが閉じるまで読む。
-priv fn exchange(port: u16, request: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
+priv fn exchange(port: u16, request: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Problem } {
     let dialed = try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 5, nsec: 0 }))
     let .Ok(fd) = move dialed else { fail problem("No gateway answers on 127.0.0.1:$port. Start it with `vamp serve`, or run without `--live`.") }
     let opened = try http.Socket.from_fd(move fd)

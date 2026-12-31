@@ -9,7 +9,7 @@ priv fn hits(mocks: Vec<vamp.proxy.Mock>) -> Vec<u64> {
 }
 
 test "a 429 moves to the second account and later requests skip the first one" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         let ok = vamp.proxy.reply(200, CHAT_ANSWER)
         with_gateway(Plan { upstreams: [[vamp.proxy.reply_with(429, "{}", "retry-after: 120\r\n")], [ok.clone(), ok.clone()]] }) { s, mocks, _ =>
             assert connect(s, "a", 0, "openai-chat", "subscription", "") && connect(s, "b", 1, "openai-chat", "subscription", "")
@@ -34,7 +34,7 @@ test "a 429 moves to the second account and later requests skip the first one" {
 }
 
 test "server errors stop an account only after the allowed failures" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         let ok = vamp.proxy.reply(200, CHAT_ANSWER)
         with_gateway(Plan { upstreams: [[vamp.proxy.reply(529, "{}"), vamp.proxy.reply(500, "{}"), vamp.proxy.reply(503, "{}")], [ok.clone() for _ in 0..4]] }) { s, mocks, _ =>
             assert connect(s, "a", 0, "openai-chat", "subscription", "") && connect(s, "b", 1, "openai-chat", "subscription", "")
@@ -52,7 +52,7 @@ test "server errors stop an account only after the allowed failures" {
 }
 
 test "a spent daily budget moves to another flat account and never to a paid one" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         // 900 * $1 + 50 * $2 で、ちょうど 1 日の上限の $0.001 になる。
         let costly = vamp.proxy.reply(200, CHAT_ANSWER.replace("\"prompt_tokens\":10,\"completion_tokens\":5", "\"prompt_tokens\":900,\"completion_tokens\":50"))
         let ok = vamp.proxy.reply(200, CHAT_ANSWER)
@@ -81,7 +81,7 @@ priv const CLAUDE_END: str = "event: content_block_stop\ndata: {\"type\":\"conte
 priv const MESSAGES_ASK_STREAM: str = "{\"model\":\"test/m1\",\"max_tokens\":50,\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"private-prompt\"}]}"
 
 test "an overload right after the 200 still moves to the second account" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         let busy = vamp.proxy.stream_reply(OVERLOADED)
         let ok = vamp.proxy.stream_reply("$CLAUDE_START$CLAUDE_END")
         with_gateway(Plan { upstreams: [[busy.clone(), busy.clone()], [ok.clone(), ok.clone()]] }) { s, mocks, _ =>
@@ -97,7 +97,7 @@ test "an overload right after the 200 still moves to the second account" {
 }
 
 test "nothing is sent again once a stream has started" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         let busy = vamp.proxy.stream_reply("${CLAUDE_START}PAUSE$OVERLOADED")
         let cut = vamp.proxy.stream_reply(CLAUDE_START)
         with_gateway(Plan { upstreams: [[busy.clone(), cut.clone(), busy.clone(), cut.clone()], [vamp.proxy.stream_reply("$CLAUDE_START$CLAUDE_END")]] }) { s, mocks, _ =>
@@ -123,7 +123,7 @@ priv const CLAUDE_ANSWER: str = "{\"id\":\"m1\",\"type\":\"message\",\"role\":\"
 priv const MESSAGES_ASK: str = "{\"model\":\"test/m1\",\"max_tokens\":50,\"messages\":[{\"role\":\"user\",\"content\":\"private-prompt\"}]}"
 
 test "a 401 renews the token and finishes on the same reservation" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         with_gateway(Plan {
             upstreams: [[vamp.proxy.bearer_only(NEW_ACCESS, vamp.proxy.reply(200, CLAUDE_ANSWER)) for _ in 0..2], [vamp.proxy.reply(200, CLAUDE_ANSWER)]]
             claude_oauth: true, renewals: [vamp.proxy.reply(200, RENEWED)]
@@ -142,7 +142,7 @@ test "a 401 renews the token and finishes on the same reservation" {
 }
 
 test "requests that meet a 401 together renew the token once" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         with_gateway(Plan {
             upstreams: [[vamp.proxy.bearer_only(NEW_ACCESS, vamp.proxy.reply(200, CLAUDE_ANSWER)) for _ in 0..12]]
             claude_oauth: true, renewals: [vamp.proxy.reply(200, RENEWED)]

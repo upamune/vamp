@@ -38,7 +38,7 @@ priv struct Run {
 
 /// リクエストを処理して応答し、使用量を 1 件記録する。
 pub fn execute(hub: vamp.store.Hub, mut socket: http.Socket, req: http.Request, call: Inference, timeouts: Timeouts)
-    needs { AuthProvider, http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    needs { AuthProvider, http.HostLookup, http.Tls, tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let now = vamp.store.now_ms()
     let started_ns = std.sys.Clock.now()
     let info = vamp.core.inspect_request(call.protocol, req.body_bytes(), call.gemini) catch {
@@ -71,7 +71,7 @@ priv fn thread_of(req: http.Request) -> str {
 }
 
 priv fn Run.route_and_send(mut run: Run, hub: vamp.store.Hub, mut socket: http.Socket, req: http.Request, timeouts: Timeouts)
-    needs { AuthProvider, http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    needs { AuthProvider, http.HostLookup, http.Tls, tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let input = vamp.store.RouteInput {
         model: run.info.model.clone(), thread: thread_of(req), protocol: run.protocol, stream: run.info.stream
         input_tokens: run.info.input_tokens, max_output_tokens: run.info.max_output_tokens
@@ -116,7 +116,7 @@ priv fn Run.finish(mut run: Run, status: u16, error: Option<vamp.store.ErrorKind
 }
 
 /// 候補が尽きた。
-priv fn Run.give_up(mut run: Run, mut socket: http.Socket, stop: vamp.core.RouteStop, last: Option<Miss>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn Run.give_up(mut run: Run, mut socket: http.Socket, stop: vamp.core.RouteStop, last: Option<Miss>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let (status, message, kind): (u16, str, vamp.store.ErrorKind) = match last {
         .Some(.Failed(f)) => {
             let kind = vamp.store.error_kind_of(f)
@@ -134,7 +134,7 @@ priv fn Run.give_up(mut run: Run, mut socket: http.Socket, stop: vamp.core.Route
 
 /// `ticket` の接続へ 1 回送る。OAuth の更新後だけは同じ接続へもう一度送る。
 priv fn Run.attempt(mut run: Run, hub: vamp.store.Hub, mut socket: http.Socket, req: http.Request, mut route: vamp.store.ActiveRoute, move ticket: vamp.store.Ticket, timeouts: Timeouts) -> Attempt
-    needs { AuthProvider, http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    needs { AuthProvider, http.HostLookup, http.Tls, tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let target = ticket.target.clone()
     run.headers.connection_id = ticket.connection_id.clone()
     run.headers.fallback_count = ticket.fallback_count
@@ -247,7 +247,7 @@ priv fn settle_failure(hub: vamp.store.Hub, mut route: vamp.store.ActiveRoute, m
 }
 
 /// 上流がリクエスト自体を断った。同じプロトコルなら本文をそのまま返す。
-priv fn Run.reject(mut run: Run, mut socket: http.Socket, status: u16, upstream: vamp.core.WireProtocol, content_type: str, raw: [u8], message: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn Run.reject(mut run: Run, mut socket: http.Socket, status: u16, upstream: vamp.core.WireProtocol, content_type: str, raw: [u8], message: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     run.finish(status, .Some(.BadRequest))
     if upstream == run.protocol && raw.len() > 0 { let _ = send_body(mut socket, status, content_type, raw, run.headers) }
     else { let _ = send_error_reply(mut socket, run.protocol, status, if message.is_empty() { "The upstream provider rejected this request." } else { message.clone() }, run.headers) }
@@ -309,7 +309,7 @@ priv fn Relay.pull(mut relay: Relay, mut stream: http.HttpStream, mut quiet_ms: 
 priv fn Run.relay_reply(
     mut run: Run, hub: vamp.store.Hub, mut socket: http.Socket, mut route: vamp.store.ActiveRoute, move t: vamp.store.Ticket
     move stream: http.HttpStream, backend: vamp.core.Backend, timeouts: Timeouts
-) -> Attempt needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) -> Attempt needs { http.Tls, tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let upstream = t.target.protocol
     let content_type = if backend is .Codex { "application/json" } else { stream.header("content-type") ?? "application/json" }
     let read = try read_reply(mut stream, backend, timeouts)
@@ -351,7 +351,7 @@ priv fn is_event_stream(stream: http.HttpStream) -> bool {
 
 /// ストリームの応答。最初の出力ができるまではヘッダも送らず、失敗すれば次の接続へ進む。
 priv fn Run.relay_stream(mut run: Run, hub: vamp.store.Hub, mut socket: http.Socket, mut route: vamp.store.ActiveRoute, move t: vamp.store.Ticket, move stream: http.HttpStream, backend: vamp.core.Backend, timeouts: Timeouts) -> Attempt
-    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    needs { http.Tls, tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let relay = Relay.new(vamp.core.StreamConverter.new(run.protocol, t.target.protocol, run.info.model, run.info.include_usage, vamp.store.now_ms()), backend)
     if !is_event_stream(stream) { relay.break_off(.Malformed) }
     let headed = false

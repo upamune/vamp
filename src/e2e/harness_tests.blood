@@ -40,7 +40,7 @@ priv struct Site {
 /// ゲートウェイを起動して `body` を呼ぶ。`body` の 2 つ目の引数は上流、3 つ目はトークンエンドポイント。
 @inline
 priv fn with_gateway(plan: Plan, body: (Site, Vec<vamp.proxy.Mock>, vamp.proxy.Mock) -> () fails E)
-    needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, std.sys.Unix, std.sys.Process }
+    needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, std.sys.Unix, std.sys.Process, tls.Tls }
     fails { sql.Error, vamp.store.RepoError, vamp.store.VaultError, vamp.store.TokenConfigError, vamp.store.PathError, vamp.proxy.BindError, std.sys.IoError, std.os.Errno, E } {
     let dir = std.r#test.TempDir.with_prefix("vamp-e2e")?
     defer std.r#test.TempDir.close_quiet(move dir)
@@ -115,10 +115,10 @@ priv fn register_keys(auth: vamp.auth.AuthManager, ports: [u16], oauth_first: bo
 // ---- 管理 ----
 
 /// 管理ツールを呼ぶ。断られたら `refused: 理由`。
-priv fn tool(s: Site, name: str, args: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } { vamp.mcp.use_tool(s.mcp, name, args) }
+priv fn tool(s: Site, name: str, args: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } { vamp.mcp.use_tool(s.mcp, name, args) }
 
 /// 上流 `i` への接続を `add_connection` で加え、`test/m1` を `up-<id>` に対応させる。`extra` は `,` で始まる項目。
-priv fn connect(s: Site, id: str, i: u64, protocol: str, billing: str, extra: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn connect(s: Site, id: str, i: u64, protocol: str, billing: str, extra: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let added = tool(s, "add_connection", "{\"id\":\"$id\",\"provider\":\"test\",\"protocol\":\"$protocol\",\"billing\":\"$billing\",\"base_url\":\"${origin_of(s.ports[i])}\",\"allow_private_host\":true,\"credential_ref\":\"key-$i\",\"routing_rule\":\"model in ['test/m1', 'openai/gpt-6.2-sol'] ? 'up-$id' : ''\"$extra}")
     text_at(added, "connection.id") == id
 }
@@ -127,7 +127,7 @@ priv fn connect(s: Site, id: str, i: u64, protocol: str, billing: str, extra: st
 priv fn text_at(json: str, path: str) -> str { vamp.mcp.json_field(json, path.split(".")) }
 
 /// 古い順に `接続 状態 フォールバック数 エラー`。
-priv fn history(s: Site) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn history(s: Site) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let recent = tool(s, "get_recent_requests", "{\"limit\":100}")
     let out: Vec<str> = []
     for i in 0..100 {
@@ -141,7 +141,7 @@ priv fn history(s: Site) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock
 }
 
 /// `test/m1` の担当から外れた接続と、その理由。外れていなければ空。
-priv fn why_not(s: Site, id: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn why_not(s: Site, id: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let why = tool(s, "explain_route", "{\"model\":\"test/m1\"}")
     for i in 0..16 {
         if text_at(why, "excluded.$i.connection_id") == id { return text_at(why, "excluded.$i.reason") }
@@ -152,14 +152,14 @@ priv fn why_not(s: Site, id: str) -> str needs { std.sys.Net, std.sys.Poll, std.
 // ---- 推論 ----
 
 /// 推論 API に JSON を送る。
-priv fn ask(s: Site, path: str, body: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } { vamp.proxy.call(s.mcp.port, vamp.proxy.post(path, body)) }
+priv fn ask(s: Site, path: str, body: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } { vamp.proxy.call(s.mcp.port, vamp.proxy.post(path, body)) }
 
 priv const CHAT: str = "/v1/chat/completions"
 priv const CHAT_ASK: str = "{\"model\":\"test/m1\",\"max_tokens\":50,\"messages\":[{\"role\":\"user\",\"content\":\"private-prompt\"}]}"
 priv const CHAT_ASK_STREAM: str = "{\"model\":\"test/m1\",\"max_tokens\":50,\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"private-prompt\"}]}"
 priv const CHAT_ANSWER: str = "{\"id\":\"c1\",\"object\":\"chat.completion\",\"model\":\"up\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"private-answer\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}"
 
-priv fn chat(s: Site) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } { ask(s, CHAT, CHAT_ASK) }
+priv fn chat(s: Site) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } { ask(s, CHAT, CHAT_ASK) }
 
 /// `状態 接続 上流のモデル フォールバック数`。
 priv fn route_of(answer: str) -> str {

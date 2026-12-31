@@ -2,7 +2,7 @@
 namespace vamp.mcp
 
 test "2026-07-28 methods answer with the modern envelope" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         with_site([]) { s =>
             let discover = modern(s, "server/discover", "", "")
             assert status(discover) == "200" && field(discover, ["result", "supportedVersions"]).contains("2026-07-28")
@@ -40,7 +40,7 @@ test "2026-07-28 methods answer with the modern envelope" {
 }
 
 test "2026-07-28 errors use the http status and code of the specification" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         with_site([]) { s =>
             let list = modern_body("tools/list", "")
             let mismatch = raw_post(s, "$BASE_HEADERS${MODERN}mcp-method: tools/call\r\n", list)
@@ -73,7 +73,7 @@ test "2026-07-28 errors use the http status and code of the specification" {
 priv fn old_request(method: str, params: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"$method\",\"params\":$params}" }
 
 test "2025-11-25 sessions start, serve and end" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         with_site([]) { s =>
             for version in ["2025-11-25", "2025-06-18"] {
                 let hello = raw_post(s, BASE_HEADERS, old_request("initialize", "{\"protocolVersion\":\"$version\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"0\"}}"))
@@ -105,7 +105,7 @@ test "2025-11-25 sessions start, serve and end" {
 }
 
 test "only local and authorized callers reach the endpoint" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         with_site([]) { s =>
             let get = vamp.proxy.call(s.port, "GET /mcp HTTP/1.1\r\nhost: 127.0.0.1\r\nauthorization: Bearer $ADMIN\r\naccept: text/event-stream\r\n\r\n")
             assert status(get) == "405" && vamp.proxy.header_of(get, "allow") == "POST, DELETE"
@@ -124,7 +124,7 @@ test "only local and authorized callers reach the endpoint" {
 }
 
 test "a check reports its progress on a stream" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         // 1 つ目の接続は失敗し、2 つ目が応答する。
         with_site([vamp.proxy.reply(500, "{}"), vamp.proxy.reply(200, PONG), vamp.proxy.reply(200, PONG)]) { s =>
             let params = "\"name\":\"check_access\",\"arguments\":{\"model\":\"test/m1\"},"
@@ -153,7 +153,7 @@ test "a check reports its progress on a stream" {
 }
 
 test "a client that leaves cancels its check" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         with_site(["HANG"]) { s =>
             let body = modern_body("tools/call", "\"name\":\"check_access\",\"arguments\":{\"connection_id\":\"a\",\"model\":\"test/m1\"},").replace("\"_meta\":{", "\"_meta\":{\"progressToken\":1,")
             vamp.proxy.call_and_leave(s.port, "POST /mcp HTTP/1.1\r\n$BASE_HEADERS${MODERN}mcp-method: tools/call\r\nmcp-name: check_access\r\ncontent-length: ${body.len()}\r\n\r\n$body")

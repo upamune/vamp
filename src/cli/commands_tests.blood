@@ -14,7 +14,7 @@ priv struct Ran { priv code: u8, priv out: str, priv err: str }
 priv fn vamp_with(args: [str], stdin: str) -> Ran
     needs {
         std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Unix, std.sys.Process
-        std.sys.Tty, std.sys.Signals, std.tasks.Tasks
+        std.sys.Tty, std.sys.Signals, std.tasks.Tasks, tls.Tls
     } fails { std.Malformed } {
     provide { std.sys.Stdio.Capture } {
         std.sys.Stdio.Capture.feed_text(stdin)
@@ -26,7 +26,7 @@ priv fn vamp_with(args: [str], stdin: str) -> Ran
 /// 一時ディレクトリに鍵と DB を作り、`run` に続けて引数を渡せるようにする。`HOME` も一時ディレクトリにする。
 @inline
 priv fn with_home(body: (str) -> () fails E)
-    needs { std.sys.Env, std.sys.Env.TestControl, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Unix, std.sys.Process, std.sys.Tty, std.sys.Signals, std.tasks.Tasks }
+    needs { std.sys.Env, std.sys.Env.TestControl, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Unix, std.sys.Process, std.sys.Tty, std.sys.Signals, std.tasks.Tasks, tls.Tls }
     fails { std.sys.IoError, std.os.Errno, std.Malformed, E } {
     let dir = std.r#test.TempDir.with_prefix("vamp-cli")?
     defer std.r#test.TempDir.close_quiet(move dir)
@@ -36,7 +36,7 @@ priv fn with_home(body: (str) -> () fails E)
 }
 
 test "init creates private files once and keeps an existing key" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         provide { std.sys.Env.Test } {
         with_home() { home =>
             for name in ["vamp.db", "master.key"] { assert std.sys.Fs.lstat("$home/.config/vamp/$name")?.mode & 0o777 == 0o600 }
@@ -53,7 +53,7 @@ test "init creates private files once and keeps an existing key" {
 }
 
 test "commands explain a missing database, key or value" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         provide { std.sys.Env.Test } {
         with_home() { home =>
             for name in ["status", "usage", "graph", "check", "import"] {
@@ -73,7 +73,7 @@ test "commands explain a missing database, key or value" {
 }
 
 test "secrets are read from standard input and never shown" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         provide { std.sys.Env.Test } {
         with_home() { _ =>
             let api = ["login", "api-key", "--id", "k1", "--provider", "openai", "--origin", "https://api.example.test"]
@@ -99,7 +99,7 @@ test "secrets are read from standard input and never shown" {
 }
 
 test "imported accounts appear in status and graph" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         provide { std.sys.Env.Test } {
         with_home() { home =>
             std.sys.Fs.create_dir_mode("$home/other", 0o700)?
@@ -125,7 +125,7 @@ test "imported accounts appear in status and graph" {
 }
 
 /// `test/m1` を扱う接続を、データベースに直接加える。
-priv fn add_mock_connection(home: str, id: str, port: u16) needs { std.sys.Fs, std.sys.Clock } fails { sql.Error, vamp.store.RepoError } {
+priv fn add_mock_connection(home: str, id: str, port: u16) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, vamp.store.RepoError } {
     provide { sql.sqlite.Open("$home/.config/vamp/vamp.db", vamp.store.open_options()) } {
         vamp.store.add_connection(vamp.store.ConnectionSpec {
             id: id.clone(), provider: "test", protocol: .OpenAiChat, auth: .ApiKey, billing: .Free, routing_rule: "model in ['test/m1', 'openai/gpt-6.2-sol'] ? 'up-$id' : ''", base_url: "http://127.0.0.1:$port", allow_private_host: true
@@ -134,7 +134,7 @@ priv fn add_mock_connection(home: str, id: str, port: u16) needs { std.sys.Fs, s
 }
 
 test "a check reports who answered" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         provide { std.sys.Env.Test } {
         with_home() { home =>
             let mock = vamp.proxy.Mock.open()?
@@ -155,7 +155,7 @@ test "a check reports who answered" {
 }
 
 test "serve refuses unsafe settings before it starts" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         provide { std.sys.Env.Test } {
         with_home() { home =>
             assert vamp_with(["serve", "--port", "0"], "")?.err.contains("VAMP_CLIENT_TOKEN")
@@ -174,7 +174,7 @@ test "serve refuses unsafe settings before it starts" {
 }
 
 test "a running gateway serves clients and live commands" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         provide { std.sys.Env.Test } {
         with_home() { home =>
             let mock = vamp.proxy.Mock.open()?
@@ -212,7 +212,7 @@ test "a running gateway serves clients and live commands" {
 }
 
 test "an occupied port is explained" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         provide { std.sys.Env.Test } {
         with_home() { _ =>
             let mock = vamp.proxy.Mock.open()?
@@ -226,12 +226,12 @@ test "an occupied port is explained" {
 }
 
 /// ブラウザーの代わりに、リダイレクト先へ `requests` を順に送る。
-priv fn play_browser(port: u16, requests: Vec<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn play_browser(port: u16, requests: Vec<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     for target in requests { let _ = vamp.proxy.call(port, "GET $target HTTP/1.1\r\nhost: localhost\r\n\r\n") }
 }
 
 test "the callback listener waits for the redirect and ignores other pages" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         for (last, found) in [("/auth/callback?code=c1&state=s1", true), ("/auth/callback?error=access_denied&state=s1", false)] {
             let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
             defer std.sys.Net.close_quiet(move listener)
@@ -261,7 +261,7 @@ test "amounts, shares and times are readable" {
 }
 
 test "alias commands persist exact names, update and remove them" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         provide { std.sys.Env.Test } {
         with_home() { _ =>
             let name = "DeepSeek V4.1 Flash Latest"

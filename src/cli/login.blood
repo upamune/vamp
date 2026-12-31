@@ -9,7 +9,7 @@ priv struct Registered { ref_id: str, plan: Option<vamp.auth.Plan> }
 
 priv fn login(c: LoginCommand)
     needs {
-        std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Tty
+        std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio, std.sys.Tty, tls.Tls
     } fails { Problem } {
     let (db, key_file, connect) = match c {
         .Codex { args: a } => (a.db.clone(), a.key_file.clone(), !a.no_connection)
@@ -43,7 +43,7 @@ priv fn login(c: LoginCommand)
 priv fn stamp() -> vamp.store.Stamp needs { std.sys.Clock } { vamp.store.Stamp { actor: .Cli, now_ms: vamp.store.now_ms() } }
 
 priv fn register(auth: vamp.auth.AuthManager, c: LoginCommand) -> Registered
-    needs { sql.Db, http.HostLookup, http.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Tty } fails { Problem } {
+    needs { sql.Db, http.HostLookup, http.Tls, tls.Tls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Tty } fails { Problem } {
     match c {
         .Codex { args: a } => {
             if a.device { login_by_device(auth, .Codex, a.id)? } else { login_by_browser(auth, .Codex, a.id)? }
@@ -120,7 +120,7 @@ priv fn read_secret(prompt: str) -> std.crypto.Secret<std.bytes.Bytes> needs { s
 
 /// リダイレクトを受け取る待ち受け。`localhost` の決まったポートを使う。
 priv fn login_by_browser(auth: vamp.auth.AuthManager, vendor: vamp.auth.Vendor, ref_id: str)
-    needs { sql.Db, http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Problem } {
+    needs { sql.Db, http.HostLookup, http.Tls, tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Problem } {
     let config = auth.config()
     let redirect = http.parse_url(config.client(vendor).redirect_uri) ?? fail problem(vamp.mcp.login_problem(.NotConfigured))
     let opened = try std.sys.Net.listen(std.sys.SocketAddr.localhost(redirect.port), std.sys.ListenOptions {})
@@ -139,7 +139,7 @@ priv const ACCEPT_POLL_NS: u64 = 1_000_000_000
 /// 認可コードを受け取るまで待つ。ブラウザーが送るほかのリクエスト（アイコンなど）には 404 を返す。
 ///
 /// 期限が切れたか、利用者が断ったら `.None`。
-priv fn wait_for_callback(listener: std.os.Fd, path: str, expires_at_ms: u64) -> Option<vamp.auth.Callback> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn wait_for_callback(listener: std.os.Fd, path: str, expires_at_ms: u64) -> Option<vamp.auth.Callback> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let config = vamp.proxy.ServerConfig { receive_ms: 5_000, max_body: 4_096 }
     while vamp.store.now_ms() < expires_at_ms {
         if !wait_readable(listener, ACCEPT_POLL_NS) { continue }
@@ -180,7 +180,7 @@ priv fn poll_readable(listener: std.os.Fd, timeout_ns: u64) -> bool needs { std.
 }
 
 /// 受け取った値は書かない。
-priv fn answer_page(mut socket: http.Socket, status: u16, text: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn answer_page(mut socket: http.Socket, status: u16, text: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let _ = vamp.proxy.write_out(mut socket, "HTTP/1.1 $status X\r\ncontent-type: text/plain; charset=utf-8\r\ncache-control: no-store\r\nreferrer-policy: no-referrer\r\nconnection: close\r\ncontent-length: ${text.len()}\r\n\r\n$text")
 }
 

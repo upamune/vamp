@@ -70,7 +70,7 @@ test "an expired certificate aborts the handshake" {
 
 /// `http.tls.Live` は本番の上流接続で使う `http.Tls` 実装。不正なホスト名は I/O の前に拒否される。
 test "http.tls.Live rejects an invalid server name before any I/O" {
-    provide { std.sys.Host, http.tls.Live } {
+    provide { std.sys.Host, tls.Unaudited, http.tls.Live } {
         let config = http.TlsConnectConfig { server_name: "not a host", alpn_h2: false }
         let refused = try {
             let http.TlsOpened { stream, .. } = http.Tls.connect(0, config)?

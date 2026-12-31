@@ -27,7 +27,7 @@ priv fn seed_site(vault: vamp.store.Vault, upstream: u16) needs { sql.Db, std.sy
 /// ゲートウェイを起動して `body` を呼ぶ。モック上流は `replies` を順に返す。
 @inline
 priv fn with_site(replies: Vec<str>, body: (Site) -> () fails E)
-    needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, std.sys.Unix, std.sys.Process }
+    needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, std.sys.Unix, std.sys.Process, tls.Tls }
     fails { sql.Error, vamp.store.RepoError, vamp.store.VaultError, vamp.store.TokenConfigError, vamp.store.PathError, vamp.proxy.BindError, std.sys.IoError, std.os.Errno, E } {
     let dir = std.r#test.TempDir.with_prefix("vamp-mcp")?
     defer std.r#test.TempDir.close_quiet(move dir)
@@ -66,7 +66,7 @@ priv fn with_site(replies: Vec<str>, body: (Site) -> () fails E)
 }
 
 /// `/mcp` に送る。`headers` は CRLF で終わるヘッダ行。`host` と認証も自分で書く。
-pub fn raw_post(s: Site, headers: str, body: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn raw_post(s: Site, headers: str, body: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     vamp.proxy.call(s.port, "POST /mcp HTTP/1.1\r\n${headers}content-length: ${body.len()}\r\n\r\n$body")
 }
 
@@ -78,13 +78,13 @@ priv const META: str = "\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28
 pub fn modern_body(method: str, params: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"$method\",\"params\":{$params\"_meta\":{$META}}}" }
 
 /// 正しいヘッダを付けて送る。`name` は `Mcp-Name`。
-pub fn modern(s: Site, method: str, params: str, name: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn modern(s: Site, method: str, params: str, name: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let extra = if name.is_empty() { "" } else { "mcp-name: $name\r\n" }
     raw_post(s, "$BASE_HEADERS${MODERN}mcp-method: $method\r\n$extra", modern_body(method, params))
 }
 
 /// ツールを呼び、`structuredContent` の JSON を返す。断られたら `refused: 理由`。
-pub fn use_tool(s: Site, name: str, args: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn use_tool(s: Site, name: str, args: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let answer = modern(s, "tools/call", "\"name\":\"$name\",\"arguments\":$args,", name)
     if field(answer, ["result", "isError"]) == "true" { return "refused: ${field(answer, ["result", "content", "0", "text"])}" }
     field(answer, ["result", "structuredContent"])
@@ -107,13 +107,13 @@ priv fn dig(c: std.json.Cursor, path: [str]) -> str fails { std.json.Bad } {
 }
 
 /// モデル `test/m1` に推論を 1 回頼み、担当した接続の ID を返す。
-priv fn who_answers(s: Site) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn who_answers(s: Site) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let body = "{\"model\":\"test/m1\",\"messages\":[{\"role\":\"user\",\"content\":\"private-prompt\"}]}"
     vamp.proxy.header_of(vamp.proxy.call(s.port, "POST /v1/chat/completions HTTP/1.1\r\nhost: 127.0.0.1\r\nauthorization: Bearer $CLIENT\r\ncontent-type: application/json\r\ncontent-length: ${body.len()}\r\n\r\n$body"), "x-vamp-connection")
 }
 
 /// 最初の使用量が記録されるまで待ち、そのエラーの種類を返す。
-priv fn last_error(s: Site) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn last_error(s: Site) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     for _ in 0..60 {
         let kind = json_field(use_tool(s, "get_recent_requests", "{\"limit\":1}"), ["requests", "0", "error"])
         if !kind.is_empty() { return kind }

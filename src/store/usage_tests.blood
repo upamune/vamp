@@ -23,7 +23,7 @@ priv fn write_events(first_id: u64, events: [UsageEvent]) needs { sql.Db } fails
 }
 
 test "usage totals group by day, connection and model within the period" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(memory_options()) } {
+    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(memory_options()), std.sys.Random.Live } {
         write_events(1, [
             event(0, "a", "local/x"),
             UsageEvent { status_code: 429, error: .Some(.RateLimited), cost_micros: .None, fallback_count: 2, ..event(1, "b", "local/x") },
@@ -48,7 +48,7 @@ test "usage totals group by day, connection and model within the period" {
 }
 
 test "recent requests come back complete and newest first" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(memory_options()) } {
+    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(memory_options()), std.sys.Random.Live } {
         let failed = UsageEvent {
             status_code: 0, error: .Some(.StreamInterrupted), ttft_ms: .Some(7), cost_micros: .None, fallback_count: 3
             protocol: .GoogleGenAi, ..event(1, "b", "local/y")
@@ -61,7 +61,7 @@ test "recent requests come back complete and newest first" {
 }
 
 test "rewriting a batch does not duplicate events" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(memory_options()) } {
+    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(memory_options()), std.sys.Random.Live } {
         write_events(1, [event(0, "a", "local/x")])?
         write_events(1, [event(0, "a", "local/x"), event(1, "a", "local/x")])?
         assert count("usage_events")? == 2
@@ -69,7 +69,7 @@ test "rewriting a batch does not duplicate events" {
 }
 
 test "free text and extreme numbers never reach the table" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(memory_options()) } {
+    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(memory_options()), std.sys.Random.Live } {
         let hostile = UsageEvent {
             ts_ms: std.u64.MAX
             upstream_model: "please summarise my diary"
@@ -89,7 +89,7 @@ test "free text and extreme numbers never reach the table" {
 }
 
 test "summing groups matches SQL totals including empty keys, unpriced usage and filters" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(memory_options()) } {
+    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(memory_options()), std.sys.Random.Live } {
         write_events(1, [
             event(0, "", ""),
             UsageEvent { cost_micros: .None, error: .Some(.RateLimited), fallback_count: 3, ..event(1, "removed", "x/y") },

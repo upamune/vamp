@@ -69,7 +69,7 @@ pub fn Mock.requests(m: Mock) -> Vec<str> { m.received.with { mut r => r.clone()
 priv const TEST_WAIT_NS: u64 = 10_000_000_000
 
 /// `Content-Length` の分まで読む。
-priv fn read_whole(mut s: http.Socket) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn read_whole(mut s: http.Socket) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let rx = std.bytes.Bytes.new()
     let scanned: u64 = 0
     let deadline = std.sys.Clock.now() + TEST_WAIT_NS
@@ -81,7 +81,7 @@ priv fn read_whole(mut s: http.Socket) -> str needs { std.sys.Net, std.sys.Poll,
     rx.into_str_lossy()
 }
 
-priv fn read_to_end(mut s: http.Socket) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn read_to_end(mut s: http.Socket) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let rx = std.bytes.Bytes.new()
     let deadline = std.sys.Clock.now() + TEST_WAIT_NS
     loop {
@@ -96,7 +96,7 @@ priv const BEARER_ONLY: str = "BEARER_ONLY "
 /// `token` を付けたリクエストにだけ `answer` を返し、ほかには 401 を返す。同時に届くリクエストの順序に左右されない。
 pub fn bearer_only(token: str, answer: str) -> str { "$BEARER_ONLY$token\n$answer" }
 
-pub fn run_mock(m: Mock, replies: Vec<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn run_mock(m: Mock, replies: Vec<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     for reply in replies {
         let accepted = try std.sys.Net.accept(m.listener)
         let .Ok(fd) = move accepted else { return }
@@ -127,7 +127,7 @@ pub fn run_mock(m: Mock, replies: Vec<str>) needs { std.sys.Net, std.sys.Poll, s
 }
 
 /// 1 リクエストを送り、閉じられるまで読む。
-pub fn call(port: u16, request: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn call(port: u16, request: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let dialed = try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 5, nsec: 0 }))
     let .Ok(fd) = move dialed else { return "" }
     let opened = try http.Socket.from_fd(move fd)
@@ -141,7 +141,7 @@ pub fn call(port: u16, request: str) -> str needs { std.sys.Net, std.sys.Poll, s
 }
 
 /// 送ってから少し待ち、応答を読まずに切断する。
-pub fn call_and_leave(port: u16, request: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn call_and_leave(port: u16, request: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let dialed = try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 5, nsec: 0 }))
     let .Ok(fd) = move dialed else { return }
     let opened = try http.Socket.from_fd(move fd)
@@ -206,7 +206,7 @@ priv fn test_timeouts() -> Timeouts { Timeouts { connect_ms: 2_000, stream_head_
 
 /// ゲートウェイを起動し、リクエストを順に送り、使用量が保存されるまで待つ。
 priv fn play(s: Scenario) -> Observed
-    needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, std.sys.Unix, std.sys.Process }
+    needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, std.sys.Unix, std.sys.Process, tls.Tls }
     fails { sql.Error, vamp.store.RepoError, vamp.store.VaultError, vamp.store.TokenConfigError, vamp.store.PathError, BindError, std.sys.IoError, std.os.Errno } {
     let dir = std.r#test.TempDir.with_prefix("vamp-proxy")?
     defer std.r#test.TempDir.close_quiet(move dir)
@@ -255,7 +255,7 @@ priv fn play(s: Scenario) -> Observed
     }
 }
 
-priv fn call_all(port: u16, requests: Vec<str>) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+priv fn call_all(port: u16, requests: Vec<str>) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, tls.Tls } {
     let out: Vec<str> = []
     scope {
         let calls = Vec.new_linear<std.tasks.Task<str, std.tasks.NoError>>()

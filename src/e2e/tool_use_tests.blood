@@ -68,7 +68,7 @@ priv fn claude_call_stream() -> str {
 }
 
 test "a chat client uses tools through a messages upstream" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         let whole: Vec<str> = [vamp.proxy.reply(200, CLAUDE_CALL), vamp.proxy.reply(200, CLAUDE_ANSWER)]
         let streamed: Vec<str> = [vamp.proxy.stream_reply(claude_call_stream()), vamp.proxy.stream_reply("$CLAUDE_START$CLAUDE_END")]
         for (stream, replies) in [(false, whole), (true, streamed)] {
@@ -95,7 +95,7 @@ priv const GEMINI_CALL: str = "{\"candidates\":[{\"content\":{\"role\":\"model\"
 priv const GEMINI_ANSWER: str = "{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"private-answer\"}]},\"finishReason\":\"STOP\",\"index\":0}],\"usageMetadata\":{\"promptTokenCount\":10,\"candidatesTokenCount\":5,\"totalTokenCount\":15}}"
 
 test "a chat client uses tools through a gemini upstream" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         let whole: Vec<str> = [vamp.proxy.reply(200, GEMINI_CALL), vamp.proxy.reply(200, GEMINI_ANSWER)]
         let streamed: Vec<str> = [vamp.proxy.stream_reply("data: $GEMINI_CALL\n\n"), vamp.proxy.stream_reply("data: $GEMINI_ANSWER\n\n")]
         for (stream, replies) in [(false, whole), (true, streamed)] {
@@ -183,7 +183,7 @@ priv fn responses_text_stream() -> str {
 }
 
 test "a messages client uses tools and reasoning through a responses upstream" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         let whole: Vec<str> = [vamp.proxy.reply(200, response_of("$REASONING_ITEM,$CALL_ITEM")), vamp.proxy.reply(200, response_of(TEXT_ITEM))]
         let streamed: Vec<str> = [responses_call_stream(), responses_text_stream()]
         for (stream, replies) in [(false, whole), (true, streamed)] {

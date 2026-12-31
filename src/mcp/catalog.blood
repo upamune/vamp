@@ -12,7 +12,7 @@ priv enum Effect { Read, Change, Destroy, Network }
 
 priv fn tool<A: std.JsonSchema, R: std.JsonSchema>(name: str, description: str, effect: Effect) -> mcp.Tool fails { mcp.Error } {
     mcp.Tool.new(name.clone(), description.clone(), mcp.Schema.from_value(A.json_schema())?)
-        .with_output_schema(mcp.Schema.from_value(R.json_schema())?)
+        .with_output_schema(mcp.Schema.from_value(R.json_schema())?.into_object())
         .with_annotations(mcp.Tool.Annotations {
             read_only_hint: .Some(effect is .Read), destructive_hint: .Some(effect is .Destroy)
             open_world_hint: .Some(effect is .Network)

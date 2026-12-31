@@ -5,7 +5,7 @@ namespace vamp.cli
 pub fn execute(command: Command) -> u8
     needs {
         std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Unix, std.sys.Process
-        std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.tasks.Tasks
+        std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.tasks.Tasks, tls.Tls
     } {
     try {
         match command {
@@ -57,7 +57,7 @@ priv fn home_of(given: Option<str>) -> str needs { std.sys.Env } { given.clone()
 
 /// どれかの取り込みに失敗したら 1 を返す。
 priv fn import(a: ImportArgs) -> u8
-    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Unix, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { Problem } {
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Unix, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, tls.Tls } fails { Problem } {
     let vendors: Vec<vamp.mcp.VendorArg> = []
     for name in a.vendor {
         vendors.push(match name {
@@ -84,7 +84,7 @@ priv fn import(a: ImportArgs) -> u8
 }
 
 priv fn status(a: StatusArgs)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Unix, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { Problem } {
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Unix, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, tls.Tls } fails { Problem } {
     let calls: Vec<ToolCall> = [tool_call("list_connections", vamp.mcp.NoArgs {}), tool_call("get_limits_status", vamp.mcp.LimitsStatusArgs {})]
     let replies = if a.live { run_live(a.port, calls)? } else { run_direct(paths_of(a.db, a.key_file)?, "", calls)? }
     if a.json {
@@ -109,7 +109,7 @@ priv fn status(a: StatusArgs)
 priv struct UsageQuery { period: str, group_by: str, connection_id: Option<str>, model: Option<str> }
 
 priv fn usage(a: UsageArgs)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Unix, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { Problem } {
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Unix, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, tls.Tls } fails { Problem } {
     let query = UsageQuery { period: a.period.clone(), group_by: a.by.clone(), connection_id: a.connection.clone(), model: a.model.clone() }
     let replies = run_direct(paths_of(a.db, a.key_file)?, "", [tool_call("get_usage", query)])?
     if a.json {
@@ -121,7 +121,7 @@ priv fn usage(a: UsageArgs)
 }
 
 priv fn graph(a: GraphArgs)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Unix, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { Problem } {
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Unix, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, tls.Tls } fails { Problem } {
     if a.explain && a.model.is_none() { fail problem("`--explain` needs `--model`.") }
     let call = if a.explain {
         let protocol: Option<vamp.mcp.ProtocolArg> = if a.protocol is .Some(p) {
@@ -161,7 +161,7 @@ priv fn graph(a: GraphArgs)
 
 /// どの接続も応答しなければ 1 を返す。
 priv fn check(a: CheckArgs) -> u8
-    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Unix, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { Problem } {
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Unix, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, tls.Tls } fails { Problem } {
     let calls: Vec<ToolCall> = [tool_call("check_access", vamp.mcp.CheckArgs { connection_id: a.connection.clone(), model: a.model.clone() })]
     let replies = if a.live { run_live(a.port, calls)? } else { run_direct(paths_of(a.db, a.key_file)?, "", calls)? }
     let r = read_result<vamp.mcp.CheckOut>(replies[0])?
@@ -170,7 +170,7 @@ priv fn check(a: CheckArgs) -> u8
 }
 
 priv fn aliases(command: AliasCommand)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Unix, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { Problem } {
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Unix, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, tls.Tls } fails { Problem } {
     let (call, live, port, json, db, key) = match command {
         .List(a) => (tool_call("list_model_aliases", vamp.mcp.NoArgs {}), a.live, a.port, a.json, a.db.clone(), a.key_file.clone())
         .Set(a) => (tool_call("set_model_alias", vamp.mcp.SetModelAliasArgs { alias: a.alias.clone(), target_model: a.target_model.clone() }), a.live, a.port, a.json, a.db.clone(), a.key_file.clone())

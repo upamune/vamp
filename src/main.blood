@@ -9,14 +9,14 @@ pub fn main() -> u8
         std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Unix, std.sys.Process
         std.sys.Stdio, std.sys.Tty, std.sys.Signals
     } {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks } { run(std.os.args()) }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } { run(std.os.args()) }
 }
 
 /// `args`（プログラム名を含まない）を解釈し、終了コードを返す。引数なしはヘルプを表示する。
 pub fn run(args: Vec<str>) -> u8
     needs {
         std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Unix, std.sys.Process
-        std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.tasks.Tasks
+        std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.tasks.Tasks, tls.Tls
     } {
     let effective: Vec<str> = if args.is_empty() { ["--help"] } else { args.clone() }
     let parsed = cli.parse_versioned<vamp.cli.Args>("vamp", VERSION, effective) catch { usage => return cli.report(usage) }

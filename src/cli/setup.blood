@@ -23,7 +23,7 @@ priv fn say(line: str) needs { std.sys.Stdio } {
 }
 
 /// DB を作るか、最新のスキーマにする。
-priv fn prepare(path: str) needs { std.sys.Fs, std.sys.Clock } fails { Problem } {
+priv fn prepare(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Problem } {
     vamp.store.prepare_database(path) catch {
         vamp.store.PathError.InsecureDirectory(mode) => fail problem("Other users can write to the directory of $path. Restrict it with `chmod 700`.")
         vamp.store.PathError.NotRegularFile => fail problem("$path is not a regular file.")
@@ -33,7 +33,7 @@ priv fn prepare(path: str) needs { std.sys.Fs, std.sys.Clock } fails { Problem }
 }
 
 /// `serve` と `init` のほかは、DB がなければ新しく作らずに断る。
-priv fn prepare_existing(path: str) needs { std.sys.Fs, std.sys.Clock } fails { Problem } {
+priv fn prepare_existing(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Problem } {
     let found = try std.sys.Fs.exists(path)
     if found != .Ok(true) { fail problem("There is no database at $path. Run `vamp init` first.") }
     prepare(path)?

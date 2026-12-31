@@ -2,7 +2,7 @@
 namespace vamp
 
 test "--version prints the version and exits 0" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         provide { std.sys.Stdio.Capture } {
             assert run(["--version"]) == 0
             assert std.sys.Stdio.Capture.stdout_text()?.contains(VERSION)
@@ -11,7 +11,7 @@ test "--version prints the version and exits 0" {
 }
 
 test "no arguments prints help and exits 0" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         provide { std.sys.Stdio.Capture } {
             assert run([]) == 0
             assert std.sys.Stdio.Capture.stdout_text()?.contains("--version")
@@ -20,7 +20,7 @@ test "no arguments prints help and exits 0" {
 }
 
 test "an unknown flag is a usage error" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         provide { std.sys.Stdio.Capture } {
             assert run(["--no-such-flag"]) != 0
             assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
@@ -29,7 +29,7 @@ test "an unknown flag is a usage error" {
 }
 
 test "help lists every command" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         provide { std.sys.Stdio.Capture } {
             assert run(["--help"]) == 0
             let help = std.sys.Stdio.Capture.stdout_text()?
