@@ -14,7 +14,11 @@
   <meta property="og:description" content="Use OpenAI, Claude, and Gemini through one local endpoint. Route requests across subscriptions and API keys with a personal LLM gateway written in Blood.">
   <meta property="og:url" content="https://upamune.github.io/vamp/">
   <meta property="og:type" content="website">
-  <meta property="og:image" content="https://upamune.github.io/vamp/assets/courier.png">
+  <meta property="og:image" content="https://upamune.github.io/vamp/social.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="vamp, a personal LLM gateway in Blood, with its bat courier flying past the moon">
+  <meta name="twitter:card" content="summary_large_image">
   <link rel="icon" href="./assets/mark.svg">
   <link rel="stylesheet" href="./site.css">
 </head>
@@ -24,6 +28,7 @@
     <a class="brand" href="#top"><img src="./assets/vamp-dark.svg" width="136" height="32" alt="vamp"></a>
     <nav aria-label="Main">
       <a href="#routing">How it works</a>
+      <a href="#dashboard">Dashboard</a>
       <a href="#install">Install</a>
       <a href="https://github.com/upamune/vamp#readme">Docs <svg class="icon" aria-hidden="true" viewBox="0 0 20 20"><path d="M5 15 15 5M6 5h9v9"/></svg></a>
     </nav>
@@ -90,17 +95,48 @@
         </div>
       </div>
     </section>
+    <section id="dashboard" class="dashboard wrap" aria-labelledby="inspect">
+      <div class="lead">
+        <div class="eyebrow">Local dashboard</div>
+        <h2 id="inspect">Set the order.</h2>
+        <p>Move a connection up, pause it, or set a spending limit. The dashboard runs on the same machine as the gateway.</p>
+        <a class="textlink" href="https://github.com/upamune/vamp#web-ui">Explore the controls <span aria-hidden="true">↗</span></a>
+      </div>
+      <figure>
+        <a href="./dashboard.png"><img src="./dashboard.png" alt="vamp Connections showing two active local routes and one disabled route. Open full size." width="1800" height="1185" loading="lazy"></a>
+        <figcaption>Connections · sample data · open full size</figcaption>
+      </figure>
+    </section>
+    <section id="benchmarks" class="performance" aria-labelledby="speed">
+      <div class="wrap">
+        <div class="lead">
+          <div class="eyebrow">Loopback benchmark</div>
+          <h2 id="speed">Time to first token</h2>
+          <p>We connected to the same mock server directly and through vamp. The timer includes TCP setup and stops at the first complete SSE event with text.</p>
+          <a class="textlink" href="https://github.com/upamune/vamp#benchmarks">See the methodology <span aria-hidden="true">↗</span></a>
+        </div>
+        <figure>
+          <figcaption>Median latency · shorter is better</figcaption>
+          <div class="bar">Direct <b>0.276 ms</b></div>
+          <meter aria-label="Direct, ms" min="0" max="0.9" value="0.276"></meter>
+          <div class="bar">vamp <b>0.834 ms</b></div>
+          <meter aria-label="Via vamp, ms" min="0" max="0.9" value="0.834"></meter>
+          <small>Linux AMD64 · Blood 0.0.28 · 5 runs × 1,000 pairs. Excludes TLS and model generation.</small>
+        </figure>
+      </div>
+    </section>
     <section class="install wrap" id="install" aria-labelledby="setup">
       <div class="lead">
         <div class="eyebrow">Quick start</div>
         <h2 id="setup">Run vamp locally.</h2>
         <p>Start with a ChatGPT subscription. For Claude, Gemini, or API keys, see the <a href="https://github.com/upamune/vamp#accounts--cli">account guide</a>.</p>
         <a href="https://github.com/upamune/vamp/releases/latest" class="textlink"><svg class="icon" aria-hidden="true" viewBox="0 0 20 20"><path d="M10 1v11m-4-4 4 4 4-4M2 12v5h16v-5"/></svg> Download for Linux</a>
+        <small id="select-tip">Click Select all in a command block, then press Ctrl+C or ⌘C to copy.</small>
       </div>
       <ol>
         <li>
           <h3>Install the signed release</h3>
-          <pre tabindex="0"><code>packslip install \
+          <pre tabindex="0" aria-describedby="select-tip"><code>packslip install \
   github.com/upamune/vamp \
   --pin ps1_byflrnh6ixtnvddhdptp5vos5m
 export PATH="$HOME/.local/bin:$PATH"</code></pre>
@@ -108,13 +144,13 @@ export PATH="$HOME/.local/bin:$PATH"</code></pre>
         </li>
         <li>
           <h3>Connect a Codex account</h3>
-          <pre tabindex="0"><code>vamp init
+          <pre tabindex="0" aria-describedby="select-tip"><code>vamp init
 vamp login codex --device</code></pre>
           <p>Open the URL and enter the device code. Back up <code>~/.config/vamp/master.key</code> to keep access to saved credentials.</p>
         </li>
         <li>
           <h3>Start the gateway</h3>
-          <pre tabindex="0"><code>(set -C
+          <pre tabindex="0" aria-describedby="select-tip"><code>(set -C
  umask 077
  {
    printf 'VAMP_CLIENT_TOKEN=%s\n' \
@@ -135,6 +171,7 @@ vamp serve</code></pre>
   <footer class="wrap">
     <a class="brand" href="#top"><img src="./assets/vamp-dark.svg" width="136" height="32" alt="vamp"></a>
     <a href="https://github.com/upamune/vamp#readme">Docs</a>
+    <a href="https://github.com/upamune/vamp/security/policy">Security</a>
     <a href="https://github.com/upamune/vamp/releases">Releases</a>
     <a href="https://github.com/upamune/vamp">GitHub <svg class="icon" aria-hidden="true" viewBox="0 0 20 20"><path d="M5 15 15 5M6 5h9v9"/></svg></a>
   </footer>

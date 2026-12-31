@@ -180,3 +180,47 @@ footer .brand { margin-right: auto }
   :root { scroll-behavior: auto }
   *, *::before, *::after { animation: none !important; transition: none !important }
 }
+
+.dashboard, .performance .wrap { display: grid; grid-template-columns: 37% 56%; align-items: center; justify-content: space-between; gap: 38px 0; padding-block: clamp(64px, 7vw, 102px) }
+.dashboard .lead p, .dashboard figcaption { color: var(--muted) }
+figure { margin: 0 }
+.dashboard img { width: 100%; height: auto; border: 1px solid #514951; border-radius: 12px; box-shadow: 0 16px 48px #0003 }
+.dashboard figure a { cursor: zoom-in }
+figcaption { font: 14px/1.6 var(--mono) }
+.dashboard figcaption { margin-top: 15px; text-align: center; text-wrap: balance }
+.lead .textlink { margin-top: 24px }
+.performance { background: var(--paper); color: var(--ink) }
+.performance .textlink { color: var(--brick) }
+.performance .textlink:hover { text-decoration: underline }
+.performance figure { width: min(100%, 540px); margin-inline: auto }
+.bar { display: flex; align-items: baseline; justify-content: space-between; margin-block: 25px 9px; font-size: 18px; font-weight: bold }
+.bar b { font: bold 20px var(--mono) }
+meter { --fill: var(--ink); appearance: none; border: 0; display: block; width: 100%; height: 20px; background: #e5ded1; border-radius: 3px; overflow: hidden }
+meter:last-of-type { --fill: #d93630 }
+meter::-webkit-meter-bar { height: 100%; background: none; border: none; border-radius: 0 }
+meter::-webkit-meter-optimum-value { background: var(--fill) }
+meter::-moz-meter-bar { background: var(--fill) }
+.performance small { display: block; margin-top: 26px }
+@media (max-width: 930px) {
+  nav { display: none }
+  .dashboard, .performance .wrap { grid-template-columns: 100% }
+  .dashboard .lead p, .performance .lead p { max-width: 34em }
+}
+
+/* Keep the selection hint outside the command text copied by the browser. */
+.install pre { position: relative; padding-top: 48px; cursor: text }
+.install pre::before {
+  content: "Select all";
+  position: absolute;
+  top: 9px;
+  right: 10px;
+  font: 600 13px/1.4 Arial, sans-serif;
+  padding: 4px 12px;
+  border-radius: 18px;
+  color: var(--paper);
+  border: 1px solid #635b63;
+  cursor: pointer;
+}
+:lang(ja) .install pre::before { content: "全文を選択" }
+.install pre:hover::before { background: var(--paper); color: var(--ink) }
+.install small { display: block; margin-top: 18px; max-width: 25em; color: var(--muted) }

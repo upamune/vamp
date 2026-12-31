@@ -14,8 +14,7 @@
   <img src="https://img.shields.io/badge/FFI-zero-19171D?style=flat-square" alt="Zero FFI">
   <img src="https://img.shields.io/badge/platform-Linux%20x86__64-19171D?style=flat-square" alt="Linux x86_64">
   <img src="https://img.shields.io/badge/MCP-2026--07--28%20%7C%202025--11--25-19171D?style=flat-square" alt="MCP Streamable HTTP">
-  <img src="https://img.shields.io/badge/TTFT%20overhead-0.74%20ms-19171D?style=flat-square" alt="0.74 ms TTFT overhead">
-  <img src="https://img.shields.io/badge/peak%20RSS-28%20MiB-19171D?style=flat-square" alt="28 MiB Peak RSS">
+  <img src="https://img.shields.io/badge/TTFT%20overhead-0.560%20ms-19171D?style=flat-square" alt="0.560 ms loopback TTFT overhead">
 </p>
 
 <p align="center">
@@ -41,7 +40,7 @@
 - **Proven routing & failover primitives** — per-connection [CEL routing](#cel-routing), LiteLLM-style cooldowns (`429`/`402` instant cooldown, `5xx` sliding window, `401` single-flight OAuth refresh), Magpie selection modes (`order`, `smart`, `least-used`), and sticky sessions for prompt cache locality.
 - **Hard flat-rate protection** — Paid fallback policy is locked from the configured primary route *before* checking cooldowns, budgets, or stickiness (enforced at the type level and exhaustively model-checked). A cooled-down or exhausted subscription will never silently spill over to a pay-as-you-go API key unless you explicitly opt in.
 - **Built-in Streamable HTTP MCP server (`POST /mcp`)** — Dual-era support for MCP `2026-07-28` (stateless) and `2025-11-25` / `2025-06-18` (session handshake), exposing 20 tools and 4 resources so AI agents can manage routes, inspect cooldowns, run live health checks, and query usage.
-- **Zero native FFI, zero-content, tiny footprint** — Embedded pure-Blood SQLite (WAL + reader pool), Fail-Closed AES-256-GCM vault with origin-bound AAD, strict `NO_CONTENT` storage (prompts and responses are never logged or written to disk), **0.74 ms** median TTFT overhead, and **14–28 MiB** RSS.
+- **Zero native FFI and content-free logs** — Embedded pure-Blood SQLite (WAL + reader pool), Fail-Closed AES-256-GCM vault with origin-bound AAD, strict `NO_CONTENT` storage (prompts and responses are never logged or written to disk), and **0.560 ms** median added time to the first token in our [local mock benchmark](#benchmarks).
 
 ## Quick Start
 
@@ -129,6 +128,8 @@ If that command fails, isolation is enforced.
 </details>
 
 ## Web UI
+
+[View the dashboard with sample data](https://upamune.github.io/vamp/dashboard.png)
 
 Open [http://127.0.0.1:8787/](http://127.0.0.1:8787/) directly. The dashboard and `/api/ui/*` work without logging in or sending an admin token. Overview refreshes every 15 seconds. Manage priority and budgets, test a route without sending a request, review usage and metadata, or import a local CLI login. **Check access** sends a real request and can incur charges.
 
@@ -358,55 +359,66 @@ bearer_token_env_var = "VAMP_ADMIN_TOKEN"
 ```sh
 make check lint test    # type/ownership check, 0-warning lint, native and UI tests
 make test-release       # full suite compiled with release optimizations
-make fuzz FUZZ=200      # 200 fuzz cases per seeded property target (31 targets)
+make fuzz FUZZ=200      # 200 fuzz cases per seeded property target (32 targets)
 make bench              # microbenchmarks via `blood bench`
+make bench-loopback     # five release-mode runs against a local mock
 ```
 
-- **Exhaustive model checking (`pkg/verify`)** — Finite-state models invoke the production pure-core functions directly and verify flat-rate protection & retry caps (94,993 + 235,376 states), cooldown state transitions (4,204 states), and shared multi-model budget reservations (967 states) to `Proved`, with 23/23 dropped-guard mutations caught.
-- **Property-based fuzzing (`std.Tape`)** — 31 fuzz targets covering CEL compilation, evaluation and safe remapping, protocol translation, arbitrary SSE chunk splitting, header/URL parsing, egress classification, and MCP header sentinels.
+- **Exhaustive model checking (`pkg/verify`)** — Finite-state models invoke the production pure-core functions directly and verify flat-rate protection & retry caps (94,993 states / 148,436 transitions and 235,376 states / 256,828 transitions), cooldown state transitions (4,204 states / 62,682 transitions), and shared multi-model budget reservations (967 states / 8,284 transitions) to `Proved`, with 23/23 dropped-guard mutations caught.
+- **Property-based fuzzing (`std.Tape`)** — 32 fuzz targets covering CEL compilation, evaluation and safe remapping, protocol translation, arbitrary SSE chunk splitting, header/URL parsing, egress classification, and MCP header sentinels.
 - **Full-stack E2E suite (`src/e2e/`)** — Runs the real loopback server, SQLite WAL database, encrypted Vault, and mock upstreams to test failover, cross-protocol tool use (non-stream & SSE), dual-era MCP, token separation, and raw SQLite/WAL byte scans verifying that zero secrets or conversation text hit disk.
 
 ## Benchmarks
 
-Measured on **2026-12-30** on Ubuntu 26.04 LTS (Linux 7.0.0-38, KVM, 4 vCPU Intel Broadwell, 5.7 GiB RAM, Blood v0.0.26 release `x86-64-v3`).
+Measured on 2026-12-31 with Blood v0.0.28 on Ubuntu 26.04 LTS (Linux 7.0.0-48, KVM, 4 Broadwell vCPUs, 5.7 GiB RAM). These numbers cover a local mock. The earlier pre-CEL measurements used a different harness and cannot establish a speedup or regression.
 
-### End-to-End Gateway (`vamp serve`, 32 workers)
+### First text event over loopback
 
-These gateway measurements predate CEL routing. Each figure is the median across three runs against local mock upstreams over cleartext loopback, excluding upstream TLS and model generation time.
+Run `make bench-loopback` on Linux AMD64. The [Blood fixture](src/e2e/latency_tests.blood) alternates direct and routed requests to the same mock. Each of five release-mode runs discards 20 warm-up pairs and measures 1,000 pairs with one request in flight. The gateway uses eight workers, a subscription route with a CEL model rewrite and a temporary SQLite database.
 
-| Metric | Direct (median / p95) | via vamp (median / p95) | Overhead / Throughput |
+Timing starts before opening a fresh TCP connection and ends when the first complete SSE event containing text arrives. The 105-byte Chat request and mock stream are fixed. All 10,000 measured responses passed status and full-stream checks. Each routed response also passed the route and fallback checks. The simulator, gateway and client share a process. TLS, provider traffic and model generation are excluded.
+
+| Path | Median | Range of medians | p95 |
 | --- | ---: | ---: | ---: |
-| **TTFT**, Chat passthrough, 200 B (1,000 req) | 0.63 / 1.29 ms | 1.40 / 2.76 ms | **+0.74 ms** / +1.93 ms |
-| **TTFT**, Chat passthrough, 100 KiB (500 req) | 1.41 / 2.85 ms | 2.95 / 6.31 ms | **+1.50 ms** / +4.50 ms |
-| **Non-stream**, concurrency 1 (4,000 req, 200 B) | 0.57 / 0.99 ms | 1.36 / 2.67 ms | **606 req/s** |
-| **Non-stream**, concurrency 8 (4,000 req, 200 B) | 1.29 / 4.32 ms | 4.01 / 8.79 ms | **1,722 req/s** |
-| **Non-stream**, concurrency 16 (4,000 req, 200 B) | 2.71 / 7.25 ms | 8.71 / 20.13 ms | **1,534 req/s** |
-| **SSE passthrough**, 1 stream × 20,000 events | 870k ev/s (121 MB/s) | **288k ev/s** (40 MB/s) | 8 streams: **707k ev/s** (98 MB/s) |
-| **SSE translation** (Messages → Chat), 1 stream | — | **225k ev/s** (40 MB/s) | 8 streams: **573k ev/s** (101 MB/s) |
+| Direct | 0.276 ms | 0.254–0.285 ms | 0.475 ms |
+| Through vamp | 0.834 ms | 0.796–0.873 ms | 1.383 ms |
 
-**Memory & durability:** `14 MiB` RSS at startup, `28 MiB` peak RSS (`VmHWM`) after full load runs, and `14,970 / 14,970` usage events persisted with zero drops.
+The added **0.560 ms** is the median of the five differences in run medians. Each percentile above is the median of its five run values.
+
+<details>
+<summary>Individual runs (milliseconds)</summary>
+
+| Run | Direct median | Direct p95 | Gateway median | Gateway p95 | Added median |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | 0.254 | 0.396 | 0.796 | 1.102 | 0.542 |
+| 2 | 0.277 | 0.476 | 0.858 | 1.383 | 0.582 |
+| 3 | 0.285 | 0.488 | 0.873 | 1.433 | 0.588 |
+| 4 | 0.276 | 0.475 | 0.834 | 1.523 | 0.557 |
+| 5 | 0.262 | 0.410 | 0.822 | 1.213 | 0.560 |
+
+</details>
 
 <details>
 <summary><strong>Pure-core and translation microbenchmarks with CEL (<code>blood --json bench --samples 31</code>)</strong></summary>
 
-One run on Linux AMD64 with Blood v0.0.26 and 31 samples per benchmark. Each routing iteration binds one request and dispatches once. Of 12 connections, the first four are subscriptions and the other eight are paid. Two subscriptions are cooling down. The first matching subscription forbids paid fallback, so dispatch evaluates four CEL expressions. Route explanations still evaluate all 12 to distinguish rule rejection from paid fallback protection. The separate policy benchmark starts with the CEL results already available and a flat-rate primary that denies paid fallback. The CEL evaluation benchmark reuses the request bindings.
+Five runs with 31 samples each. Median and p95 are medians of the corresponding run statistics. Counts and peak RSS are maxima across runs. Each routing iteration binds one request and dispatches once. Of 12 connections, the first four are subscriptions and the other eight are paid. Two subscriptions are cooling down. The first matching subscription forbids paid fallback, so dispatch evaluates four CEL expressions. Route explanations still evaluate all 12 to distinguish rule rejection from paid fallback protection. The separate policy benchmark starts with the CEL results already available and a flat-rate primary that denies paid fallback. The CEL evaluation benchmark reuses the request bindings.
 
-| Component | Median | p95 | Heap allocs | Buffer copies | Peak RSS |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| CEL environment and compilation | 383.94 µs | 444.18 µs | 2,004 | 866 | 3.51 MiB |
-| One CEL evaluation | 1.73 µs | 2.31 µs | 3 | 0 | 3.66 MiB |
-| Routing, `order` | 9.39 µs | 11.66 µs | 18 | 0 | 5.98 MiB |
-| Routing, `smart` | 9.66 µs | 11.32 µs | 18 | 0 | 6.07 MiB |
-| Routing, `least-used` | 9.91 µs | 12.36 µs | 18 | 0 | 6.05 MiB |
-| Paid fallback policy after CEL | 3.45 ns | 4.95 ns | 0 | 0 | 5.89 MiB |
-| Budget reserve and settle | 96.00 ns | 105.51 ns | 0 | 0 | 2.70 MiB |
-| Cooldown cycle | 21.73 ns | 25.67 ns | 0 | 0 | 2.73 MiB |
-| Request passthrough (102 KiB) | 300.21 µs | 341.20 µs | 2 | 0 | 3.05 MiB |
-| Request translation, Messages → Chat (102 KiB) | 467.59 µs | 591.43 µs | 1,028 | 140 | 3.59 MiB |
-| Request translation, Messages → Gemini (102 KiB) | 421.88 µs | 484.61 µs | 988 | 140 | 3.59 MiB |
-| SSE passthrough (1,000 events, 124 KiB) | 733.79 µs | 1.10 ms | 1,016 | 0 | 3.03 MiB |
-| SSE translation, Messages → Chat (1,000 events) | 2.14 ms | 2.89 ms | 8,042 | 0 | 3.25 MiB |
-| SSE translation, Messages → Responses (1,000 events) | 2.22 ms | 3.19 ms | 8,134 | 0 | 3.52 MiB |
+| Component | Median | Range of medians | p95 | Heap allocs | Buffer copies | Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| CEL environment and compilation | 287.39 µs | 253.72 µs–298.93 µs | 352.90 µs | 2,004 | 866 | 3.57 MiB |
+| One CEL evaluation | 1.55 µs | 1.42 µs–2.24 µs | 2.23 µs | 3 | 0 | 3.55 MiB |
+| Routing, `order` | 9.32 µs | 9.14 µs–11.73 µs | 12.15 µs | 18 | 0 | 5.93 MiB |
+| Routing, `smart` | 9.18 µs | 8.46 µs–9.94 µs | 10.98 µs | 18 | 0 | 6.00 MiB |
+| Routing, `least-used` | 10.00 µs | 8.68 µs–13.97 µs | 12.91 µs | 18 | 0 | 6.00 MiB |
+| Paid fallback policy after CEL | 3.29 ns | 3.09 ns–3.35 ns | 3.96 ns | 0 | 0 | 6.00 MiB |
+| Budget reserve and settle | 87.91 ns | 85.90 ns–107.77 ns | 109.47 ns | 0 | 0 | 2.76 MiB |
+| Cooldown cycle | 22.27 ns | 20.41 ns–23.12 ns | 27.29 ns | 0 | 0 | 2.70 MiB |
+| Request passthrough (102 KiB) | 268.83 µs | 238.37 µs–293.09 µs | 324.53 µs | 2 | 0 | 3.10 MiB |
+| Request translation, Messages → Chat (102 KiB) | 428.66 µs | 392.55 µs–462.26 µs | 529.91 µs | 1,028 | 140 | 3.64 MiB |
+| Request translation, Messages → Gemini (102 KiB) | 431.70 µs | 371.14 µs–455.13 µs | 540.82 µs | 988 | 140 | 3.62 MiB |
+| SSE passthrough (1,000 events, 124 KiB) | 713.52 µs | 630.35 µs–798.71 µs | 931.54 µs | 1,016 | 0 | 2.97 MiB |
+| SSE translation, Messages → Chat (1,000 events) | 2.27 ms | 2.01 ms–2.43 ms | 3.04 ms | 8,042 | 0 | 3.21 MiB |
+| SSE translation, Messages → Responses (1,000 events) | 2.20 ms | 1.96 ms–3.00 ms | 3.15 ms | 8,134 | 0 | 3.38 MiB |
 
 Allocation and copy counts are per iteration. Peak RSS is for the benchmark process, including setup.
 
@@ -423,7 +435,7 @@ Allocation and copy counts are per iteration. Peak RSS is for the benchmark proc
 
 ## Security and license
 
-Read the [security policy](SECURITY.md) before using real credentials.
+Read the [security policy](SECURITY.md) and [review of the local trust boundary](docs/security-review.md) before using real credentials.
 [Report security issues privately](https://github.com/upamune/vamp/security/advisories/new).
 
 vamp's original code and documentation are [MIT licensed](LICENSE). The logo,

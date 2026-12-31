@@ -14,7 +14,11 @@
   <meta property="og:description" content="OpenAI、Claude、Gemini をひとつの接続先で。定額プランと API キーを使い分けられる、Blood 言語で書いた個人用 LLM ゲートウェイです。">
   <meta property="og:url" content="https://upamune.github.io/vamp/ja/">
   <meta property="og:type" content="website">
-  <meta property="og:image" content="https://upamune.github.io/vamp/assets/courier.png">
+  <meta property="og:image" content="https://upamune.github.io/vamp/ja/social.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Blood で書いた個人用 LLM ゲートウェイ vamp と、月夜を飛ぶ配達コウモリ">
+  <meta name="twitter:card" content="summary_large_image">
   <link rel="icon" href="../assets/mark.svg">
   <link rel="stylesheet" href="../site.css">
 </head>
@@ -24,6 +28,7 @@
     <a class="brand" href="#top"><img src="../assets/vamp-dark.svg" width="136" height="32" alt="vamp"></a>
     <nav aria-label="メイン">
       <a href="#routing">仕組み</a>
+      <a href="#dashboard">管理画面</a>
       <a href="#install">インストール</a>
       <a href="https://github.com/upamune/vamp#readme">ドキュメント <svg class="icon" aria-hidden="true" viewBox="0 0 20 20"><path d="M5 15 15 5M6 5h9v9"/></svg></a>
     </nav>
@@ -90,17 +95,48 @@
         </div>
       </div>
     </section>
+    <section id="dashboard" class="dashboard wrap" aria-labelledby="inspect">
+      <div class="lead">
+        <div class="eyebrow">管理画面</div>
+        <h2 id="inspect">接続先の順番を変更</h2>
+        <p>接続先の順番を入れ替えたり、一時停止したり、利用額の上限を設定したり。ブラウザーから手元の vamp を管理できます。</p>
+        <a class="textlink" href="https://github.com/upamune/vamp#web-ui">管理画面の使い方 <span aria-hidden="true">↗</span></a>
+      </div>
+      <figure>
+        <a href="../dashboard.png"><img src="../dashboard.png" alt="vamp の接続先一覧。ローカル接続2件が有効、1件が無効。画像を拡大する。" width="1800" height="1185" loading="lazy"></a>
+        <figcaption>接続先一覧 · サンプルデータ · クリックで拡大</figcaption>
+      </figure>
+    </section>
+    <section id="benchmarks" class="performance" aria-labelledby="speed">
+      <div class="wrap">
+        <div class="lead">
+          <div class="eyebrow">ローカルでの実測</div>
+          <h2 id="speed">最初のトークンまで</h2>
+          <p>同じモックサーバーに直接接続した場合と、vamp を通した場合を比較しました。TCP 接続開始から、テキストを含む最初の SSE イベントを受信するまでを計測しています。</p>
+          <a class="textlink" href="https://github.com/upamune/vamp#benchmarks">測定条件と結果を見る <span aria-hidden="true">↗</span></a>
+        </div>
+        <figure>
+          <figcaption>遅延の中央値 · 短いほど高速</figcaption>
+          <div class="bar">直接接続 <b>0.276 ms</b></div>
+          <meter aria-label="直接接続、ミリ秒" min="0" max="0.9" value="0.276"></meter>
+          <div class="bar">vamp <b>0.834 ms</b></div>
+          <meter aria-label="vamp 経由、ミリ秒" min="0" max="0.9" value="0.834"></meter>
+          <small>Linux AMD64 · Blood 0.0.28 · 1,000組 × 5回。TLS とモデルの生成時間は含みません。</small>
+        </figure>
+      </div>
+    </section>
     <section class="install wrap" id="install" aria-labelledby="setup">
       <div class="lead">
         <div class="eyebrow">Quick start</div>
         <h2 id="setup">手元で動かす</h2>
         <p>ここでは ChatGPT の定額プランを使います。その他の登録方法は<a href="https://github.com/upamune/vamp#accounts--cli">接続ガイド</a>をご覧ください。</p>
         <a href="https://github.com/upamune/vamp/releases/latest" class="textlink"><svg class="icon" aria-hidden="true" viewBox="0 0 20 20"><path d="M10 1v11m-4-4 4 4 4-4M2 12v5h16v-5"/></svg> Linux 版をダウンロード</a>
+        <small id="select-tip">「全文を選択」を押すと、その手順のコマンドをまとめて選択できます。Ctrl+C または ⌘C でコピーしてください。</small>
       </div>
       <ol>
         <li>
           <h3>署名付きリリースをインストール</h3>
-          <pre tabindex="0"><code>packslip install \
+          <pre tabindex="0" aria-describedby="select-tip"><code>packslip install \
   github.com/upamune/vamp \
   --pin ps1_byflrnh6ixtnvddhdptp5vos5m
 export PATH="$HOME/.local/bin:$PATH"</code></pre>
@@ -108,13 +144,13 @@ export PATH="$HOME/.local/bin:$PATH"</code></pre>
         </li>
         <li>
           <h3>Codex アカウントを登録</h3>
-          <pre tabindex="0"><code>vamp init
+          <pre tabindex="0" aria-describedby="select-tip"><code>vamp init
 vamp login codex --device</code></pre>
           <p>表示された URL を開き、コードを入力します。認証情報の復元に必要な <code>~/.config/vamp/master.key</code> は保管してください。</p>
         </li>
         <li>
           <h3>ゲートウェイを起動</h3>
-          <pre tabindex="0"><code>(set -C
+          <pre tabindex="0" aria-describedby="select-tip"><code>(set -C
  umask 077
  {
    printf 'VAMP_CLIENT_TOKEN=%s\n' \
@@ -135,6 +171,7 @@ vamp serve</code></pre>
   <footer class="wrap">
     <a class="brand" href="#top"><img src="../assets/vamp-dark.svg" width="136" height="32" alt="vamp"></a>
     <a href="https://github.com/upamune/vamp#readme">ドキュメント</a>
+    <a href="https://github.com/upamune/vamp/security/policy">安全な使い方</a>
     <a href="https://github.com/upamune/vamp/releases">リリース</a>
     <a href="https://github.com/upamune/vamp">GitHub <svg class="icon" aria-hidden="true" viewBox="0 0 20 20"><path d="M5 15 15 5M6 5h9v9"/></svg></a>
   </footer>
