@@ -10,7 +10,7 @@
 <h3 align="center">One local endpoint for all your LLM API keys and subscriptions.</h3>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/language-Blood%20v0.0.28-F43B38?style=flat-square" alt="Blood v0.0.28">
+  <img src="https://img.shields.io/badge/language-Blood%20v0.0.29-F43B38?style=flat-square" alt="Blood v0.0.29">
   <img src="https://img.shields.io/badge/FFI-zero-19171D?style=flat-square" alt="Zero FFI">
   <img src="https://img.shields.io/badge/platform-Linux%20x86__64-19171D?style=flat-square" alt="Linux x86_64">
   <img src="https://img.shields.io/badge/MCP-2026--07--28%20%7C%202025--11--25-19171D?style=flat-square" alt="MCP Streamable HTTP">
@@ -31,7 +31,7 @@
 **vamp** is a personal LLM gateway for Linux x86\_64 written entirely in pure [Blood](https://github.com/anomalyco/blood) with zero native FFI. Point Claude Code, Codex CLI, T3 Code, or any OpenAI / Anthropic / Google SDK at `http://127.0.0.1:8787`, and route across your API keys and ChatGPT / Claude / Gemini subscriptions with automatic protocol translation, smart failover, flat-rate cost guardrails, and a built-in Streamable HTTP MCP server.
 
 > [!WARNING]
-> **Experimental project.** vamp uses Blood v0.0.28 on a real systems workload. Both upstream TLS 1.3 and at-rest AES-256-GCM encryption use unaudited pure-Blood implementations, and all verification so far has run against mock upstreams and dummy credentials. Keep it strictly on loopback, do not expose it behind a reverse proxy, and verify live provider behavior and subscription terms before relying on it.
+> **Experimental project.** vamp uses Blood v0.0.29 on a real systems workload. Both upstream TLS 1.3 and at-rest AES-256-GCM encryption use unaudited pure-Blood implementations, and all verification so far has run against mock upstreams and dummy credentials. Keep it strictly on loopback, do not expose it behind a reverse proxy, and verify live provider behavior and subscription terms before relying on it.
 
 ## Highlights
 
@@ -55,7 +55,7 @@ vamp --version
 <details>
 <summary>Build from source instead</summary>
 
-Install [Blood v0.0.28](https://github.com/anomalyco/blood/tree/v0.0.28) and `wasm-ld` (LLVM lld).
+Install [Blood v0.0.29](https://github.com/anomalyco/blood/tree/v0.0.29) and `wasm-ld` (LLVM lld).
 
 ```sh
 git clone https://github.com/upamune/vamp.git

@@ -9,11 +9,11 @@ runs:
         sudo apt-get update -qq
         sudo apt-get install -y --no-install-recommends clang lld
         version=$(awk -F'"' '/toolchain:/ {print $2}' workspace.blood)
-        test "$version" = 0.0.28
+        test "$version" = 0.0.29
         archive="blood-$version-linux-x86_64.tar.gz"
         cd "$RUNNER_TEMP"
         curl -fsSL --retry 3 -o "$archive" "https://github.com/anomalyco/blood/releases/download/v$version/$archive"
-        echo "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b  $archive" | sha256sum -c -
+        echo "9b79537d6096747979ea1d63d92a14aacd4a041ab8e1b4c6e8e74329ab421083  $archive" | sha256sum -c -
         mkdir blood-sdk
         tar -xzf "$archive" -C blood-sdk
         echo "$RUNNER_TEMP/blood-sdk" >> "$GITHUB_PATH"

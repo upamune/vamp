@@ -72,13 +72,19 @@ test "an expired certificate aborts the handshake" {
 test "http.tls.Live rejects an invalid server name before any I/O" {
     provide { std.sys.Host, tls.Unaudited, http.tls.Live } {
         let config = http.TlsConnectConfig { server_name: "not a host", alpn_h2: false }
-        let refused = try {
-            let http.TlsOpened { stream, .. } = http.Tls.connect(0, config)?
-            http.Tls.close(move stream)
-            false
-        } catch {
-            http.ClientError.Request { kind: .Tls { detail, .. }, .. } => detail == "invalid TLS server name"
-            _ => ?
+        let .Some(fd) = std.os.Fd.virtual(0) else { assert false; return }
+        let refused = match move http.Tls.connect(move fd, config) {
+            .Ok(http.TlsOpened { stream, .. }) => {
+                http.Tls.close(move stream)
+                false
+            }
+            .Err(http.TlsConnectError { fd: returned, error }) => {
+                let _ = std.os.into_raw(move returned)
+                match error {
+                    http.ClientError.Request { kind: .Tls { detail, .. }, .. } => detail == "invalid TLS server name"
+                    _ => false
+                }
+            }
         }
         assert refused
     }
