@@ -1,5 +1,5 @@
 Workspace {
-    toolchain: "0.0.28"
+    toolchain: "0.0.29"
     members: [".", "ui", "ui-wasm"]
     grants: [
         Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
