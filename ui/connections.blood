@@ -1,53 +1,9 @@
 namespace dashboard
 
-priv fn input(mut v: web.View<Msg>, name: str, label: str, value: str = "", kind: str = "text", required: bool = true, placeholder: str = "") {
-    v.label { mut v =>
-        v.text(label)
-        v.el(if kind == "textarea" { "textarea" } else { "input" }, .{ key: name }) { mut v =>
-            v.attr("name", name)
-            v.attr("autocomplete", "off")
-            if kind != "textarea" { v.attr("type", kind) }
-            else { v.attr("placeholder", "provider == 'openai' && input_tokens <= 100000") }
-            if !placeholder.is_empty() { v.attr("placeholder", placeholder) }
-            if required { v.attr("required", "") }
-            if kind == "number" { v.attr("min", "0"); v.attr("step", "any") }
-            v.value(value)
-        }
-    }
-}
-
-priv fn hidden(mut v: web.View<Msg>, name: str, value: str) {
-    v.el("input", .{ key: name }) { mut v => v.attr("type", "hidden"); v.attr("name", name); v.attr("value", value) }
-}
-
-priv fn choose(mut v: web.View<Msg>, name: str, label: str, options: [str], current: str = "") {
-    v.label { mut v =>
-        v.text(label)
-        v.el("select", .{ key: name }) { mut v =>
-            v.attr("name", name)
-            v.attr("required", "")
-            for opt in options {
-                v.el("option") { mut v =>
-                    v.attr("value", opt)
-                    if current == opt { v.attr("selected", "") }
-                    v.text(if opt == "true" { "Enabled" } else if opt == "false" { "Disabled" } else { opt.clone() })
-                }
-            }
-        }
-    }
-}
-
-priv fn form(mut v: web.View<Msg>, name: str, button: str, body: (mut web.View<Msg>) -> ()) {
-    v.form(name, "/api/ui/$name", { move fields => .Submit(name.clone(), move fields) }) { mut v =>
-        body(mut v)
-        v.submit(button, .{ class: "primary" })
-    }
-}
-
 priv fn connections(mut v: web.View<Msg>, s: State, data: std.json.Value) {
     let all = rows(data, "connections")
     if !s.editor.is_empty() {
-        v.button("back", "← All connections", .Edit("", ""))
+        action(mut v, "back", "← All connections", .Edit("", ""))
         if s.editor == "add" { editor(mut v, s, data, .Null) }
         for c in all { if text_of(c, "id") == s.id { editor(mut v, s, data, c) } }
         return
@@ -55,35 +11,48 @@ priv fn connections(mut v: web.View<Msg>, s: State, data: std.json.Value) {
     if all.is_empty() { line(mut v, "p", "No connections. Add a registered credential or import a subscription.", "quiet") }
     for c in all {
         let id = text_of(c, "id")
+        let custom = !rows(c, "custom_models").is_empty()
         let state = text_of(c, "state")
         let month = get(c, "month")
         let pos = count(c, "priority")
-        v.section(.{ key: id, class: "account" }) { mut v =>
+        v.el("details", .{ key: id, class: "account compact-disclosure" }) { mut v =>
+            v.el("summary") { mut v =>
+                symbol(mut v, provider_brand(text_of(c, "provider")))
+                line(mut v, "h3", id)
+                line(mut v, "span", state, "state $state")
+                line(mut v, "span", text_of(c, "billing"))
+            }
             v.div(.{ class: "row" }) { mut v =>
                 line(mut v, "code", "#$pos")
-                line(mut v, "h3", id)
-                badge(mut v, state)
-                badge(mut v, text_of(c, "billing"))
-                if text_of(c, "auth_error") == "true" { badge(mut v, "auth-error") }
-                line(mut v, "small", "${text_of(c, "provider")} · ${text_of(c, "protocol")} · ${text_of(get(c, "credential"), "preview")}")
+                if custom { line(mut v, "small", "Custom URL") }
+                if text_of(c, "auth_error") == "true" { line(mut v, "small", "auth-error", "danger") }
+                let preview = text_of(get(c, "credential"), "preview")
+                line(mut v, "small", "${text_of(c, "provider")} · ${text_of(c, "protocol")} · ${if preview.is_empty() { "No key" } else { preview.clone() }}")
             }
-            line(mut v, "p", "This month   ${count(month, "requests")} requests · ${count(month, "input_tokens")} in / ${count(month, "output_tokens")} out · ${money(amount(month, "cost_usd"))}", "mono")
+            if custom {
+                let n = rows(c, "custom_models").len()
+                line(mut v, "small", "${text_of(c, "base_url")} · $n model${if n == 1 { "" } else { "s" }}", "endpoint")
+            }
+            line(mut v, "p", "This month   ${request_count(count(month, "requests"))} · ${count(month, "input_tokens")} in / ${count(month, "output_tokens")} out · ${money(amount(month, "cost_usd"))}", "mono")
             if count(c, "pause_until_ms") > 0 { line(mut v, "p", "Resumes ${stamp(count(c, "pause_until_ms"))} UTC") }
             for cd in rows(c, "cooldowns") {
                 line(mut v, "p", "${text_of(cd, "model")} · ${text_of(cd, "status")} ${if count(cd, "until_ms") > 0 { stamp(count(cd, "until_ms")) } else { "" }}", "danger")
             }
             v.div(.{ class: "row actions" }) { mut v =>
-                for (key, label, to, off) in [("up", "↑", pos.saturating_sub(1), pos == 0), ("down", "↓", pos + 1, pos + 1 >= all.len())] {
-                    let move_label = "Move $id $key"
-                    v.button(key, label, .Run("set_priority", "{\"id\":\"$id\",\"priority\":$to}"), .{ disabled: off, label: move_label })
-                }
-                if state == "active" { v.button("pause", "Pause", .Edit("pause", id.clone())) }
-                for (action, label) in [("activate", "Activate"), ("resume", "Resume"), ("deactivate", "Deactivate")] {
-                    if action == "activate" && state != "disabled" || action == "resume" && state != "paused" || action == "deactivate" && state == "disabled" { continue }
-                    v.button(action, label, .Run("set_connection_state", "{\"id\":\"$id\",\"action\":\"$action\"}"))
-                }
-                for (key, label) in [("edit", "Edit"), ("limits", "Set limits"), ("check", "Check access"), ("remove", "Remove")] {
-                    v.button(key, label, .Edit(key.clone(), id.clone()), .{ class: if key == "remove" { "danger" } else { "" } })
+                action(mut v, "edit", "Edit", .Edit(if custom { "custom" } else { "edit" }, id.clone()))
+                more_actions(mut v, id) { mut v, menu =>
+                    for (key, label, to, off) in [("up", "Move up", pos.saturating_sub(1), pos == 0), ("down", "Move down", pos + 1, pos + 1 >= all.len())] {
+                        let move_label = "Move $id $key"
+                        action(mut v, key, label, .Run("set_priority", "{\"id\":\"$id\",\"priority\":$to}"), .{ menu, disabled: off, label: move_label })
+                    }
+                    if state == "active" { action(mut v, "pause", "Pause", .Edit("pause", id.clone()), .{ menu }) }
+                    for (op, label) in [("activate", "Activate"), ("resume", "Resume"), ("deactivate", "Deactivate")] {
+                        if op == "activate" && state != "disabled" || op == "resume" && state != "paused" || op == "deactivate" && state == "disabled" { continue }
+                        action(mut v, op, label, .Run("set_connection_state", "{\"id\":\"$id\",\"action\":\"$op\"}"), .{ menu })
+                    }
+                    for (key, label) in [("limits", "Set limits"), ("check", "Check access"), ("remove", "Remove")] {
+                        action(mut v, key, label, .Edit(key.clone(), id.clone()), .{ menu, variant: if key == "remove" { .Danger } else { .Outline } })
+                    }
                 }
             }
         }

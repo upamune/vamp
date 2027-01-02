@@ -1,0 +1,71 @@
+/// API キーで使う定額枠。接続の提供元と課金区分から決める。
+namespace vamp.core
+
+@derive(Copy, Eq, Show)
+pub enum KeyPlan { Standard, FireworksNexus, RouterPlusPass }
+
+pub fn Connection.key_plan(c: Connection) -> KeyPlan {
+    if c.auth is .ApiKey && c.billing is .Subscription {
+        if c.provider == "fireworks" { return .FireworksNexus }
+        if c.provider == "routerplus" { return .RouterPlusPass }
+    }
+    .Standard
+}
+
+/// https://docs.fireworks.ai/nexus/open-models
+/// 短い ID をそのまま送る。利用者が選んでいない外部のモデルを直接指定させない。
+pub const NEXUS_MODELS: [str; 20] = [
+    "fireworks/auto",
+    "fireworks/deepseek-v4p1-flash-1214", "fireworks/deepseek-v4p1-flash-1017", "fireworks/deepseek-v4p1-flash",
+    "fireworks/ember-1", "fireworks/glm-5p3", "fireworks/glm-5p3-flash", "fireworks/kimi-k3p1-pro", "fireworks/kimi-k3",
+    "fireworks/minimax-m4", "fireworks/minimax-m3p1-flash", "fireworks/minimax-m3", "fireworks/muse-spark-open",
+    "fireworks/deepseek-flash-latest", "fireworks/glm-latest", "fireworks/glm-fast-latest",
+    "fireworks/glm-flash-latest", "fireworks/kimi-latest", "fireworks/kimi-fast-latest", "fireworks/minimax-latest",
+]
+
+/// https://app.routerplus.com/docs/pricing
+pub const PASS_MODEL: str = "routerplus/deepseek-v4.1-flash-1214"
+pub const PASS_UPSTREAM: str = "deepseek/deepseek-v4.1-flash-1214"
+
+/// Chat 以外もネイティブに扱える Nexus では変換によるフィールド欠落を避ける。
+pub fn KeyPlan.wire(plan: KeyPlan, configured: WireProtocol, client: WireProtocol) -> WireProtocol {
+    if plan is .FireworksNexus && configured is .OpenAiChat && !(client is .GoogleGenAi) { client } else { configured }
+}
+
+/// Pass 以外のモデル、サーバー実行ツールや経路指定はクレジット消費につながる。
+/// 変換後の Chat 本文を検査する。ローカルの関数ツールは許可する。
+pub fn check_pass_request(protocol: WireProtocol, model: str, body: [u8]) fails { ProtocolError } {
+    if !(protocol is .OpenAiChat) || model != PASS_UPSTREAM { fail .Unsupported("model") }
+    try { check_pass_fields(std.json.Cursor.new(body))? } catch {
+        std.json.Bad { .. } => fail ProtocolError.Malformed("body")
+        ProtocolError.Unsupported(field) => fail ProtocolError.Unsupported(field)
+        ProtocolError.Malformed(field) => fail ProtocolError.Malformed(field)
+    }
+}
+
+priv fn check_pass_fields(root: std.json.Cursor) fails { std.json.Bad, ProtocolError } {
+    let fields = root
+    let seen_tools = false
+    while fields.next_field()? is .Some(f) {
+        let name = f.key_str()?
+        for blocked in ["provider", "models", "route", "plugins", "web_search_options"] {
+            if name.eq_ignore_ascii_case(blocked) { fail ProtocolError.Unsupported("routing or server tools") }
+        }
+        if !name.eq_ignore_ascii_case("tools") { continue }
+        if name != "tools" || seen_tools { fail ProtocolError.Malformed("tools") }
+        seen_tools = true
+        if f.value.kind()? is .Null { continue }
+        let tools = f.value
+        while tools.next_elem()? is .Some(tool) {
+            let parts = tool
+            let function = false
+            while parts.next_field()? is .Some(part) {
+                let key = part.key_str()?
+                if !key.eq_ignore_ascii_case("type") { continue }
+                if key != "type" || function || part.value.as_str()? != "function" { fail ProtocolError.Unsupported("tools") }
+                function = true
+            }
+            if !function { fail ProtocolError.Unsupported("tools") }
+        }
+    }
+}

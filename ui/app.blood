@@ -7,7 +7,13 @@ pub struct State {
     pub tab: str = "Overview"
     pub editor: str = ""
     pub id: str = ""
+    pub selected: str = ""
+    pub by_task: bool = false
     pub graph: str = ""
+    pub query: str = ""
+    pub offset: u64 = 0
+    pub alias_query: str = ""
+    pub alias_offset: u64 = 0
     pub result: str = ""
     pub period: str = "today"
     pub group: str = "connection"
@@ -19,9 +25,12 @@ pub struct State {
 pub enum Msg {
     Tab(str)
     Edit(str, str)
+    Scope(bool)
+    Inspect(str)
+    Page(u64)
+    AliasPage(u64)
     Run(str, str)
     Submit(str, web.Form)
-    Usage(str, str)
     Refresh
     Reply(Result<web.Response, web.NetError>)
 }
@@ -29,7 +38,7 @@ pub enum Msg {
 pub fn page(data: str) -> Vec<u8> {
     web.page_bytes(web.Head {
         title: "vamp · Gateway", color_scheme: "light dark", noindex: true
-        styles: ["/assets/vamp.css"], more: [web.Head.Tag.script("/assets/blood-boot.min.js")]
+        styles: ["/assets/basecoat.min.css", "/assets/vamp.css"], more: [web.Head.Tag.script("/assets/blood-boot.min.js")]
     }) { mut v => v.mount(app().with(data.clone()), .{ src: "/assets/vamp_ui.wasm" }) }
 }
 
@@ -64,18 +73,38 @@ priv fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
     match move msg {
         .Tab(tab) => {
             s.tab = move tab
+            s.alias_query = ""
+            s.alias_offset = 0
+            s.selected = ""
+            s.by_task = false
+            s.query = ""
+            s.offset = 0
             s.editor = ""
             s.result = ""
             s.error = ""
             s.notice = ""
-            if s.tab == "Routing" { request(mut s, mut c, "get_routing_graph", "{}") }
+            if s.tab == "Routing" || s.tab == "Model Selector" { request(mut s, mut c, "get_routing_graph", "{}") }
             else if s.tab == "Usage" { usage(mut s, mut c) }
             else if s.tab == "Subscriptions" { request(mut s, mut c, "discover", "{}") }
             else { request(mut s, mut c, "overview", "") }
         }
+        .Scope(tasks) => { s.by_task = tasks; s.offset = 0; s.selected = ""; s.query = "" }
+        .Inspect(model) => { s.selected = move model }
+        .AliasPage(offset) => {
+            s.alias_offset = offset
+            s.editor = ""
+            s.id = ""
+            s.error = ""
+            s.notice = ""
+        }
+        .Page(offset) => { s.selected = ""; s.offset = offset; s.editor = ""; s.id = ""; s.notice = ""; s.error = "" }
         .Edit(editor, id) => {
             s.editor = move editor
             s.id = move id
+            if s.editor == "dry" {
+                let names = route_names(s, json(s.data), rows(json(s.graph), "models"))
+                s.id = selected_route(s, names)
+            }
             s.result = ""
             s.error = ""
             s.notice = ""
@@ -83,16 +112,50 @@ priv fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
         .Run(name, args) => { s.notice = ""; request(mut s, mut c, name, args) }
         .Submit(name, form) => {
             s.notice = ""
+            if name == "alias_filter" {
+                s.alias_query = (form.get("query") ?? "").trim()
+                s.alias_offset = 0
+                s.editor = ""
+                s.id = ""
+                s.error = ""
+                return
+            }
+            if name == "filter" {
+                s.selected = ""
+                s.query = (form.get("query") ?? "").trim()
+                s.offset = 0
+                s.editor = ""
+                s.id = ""
+                return
+            }
+            if name == "usage_filter" {
+                let period = form.get("period") ?? ""
+                let group = form.get("group_by") ?? ""
+                if period == "today" || period == "last_7_days" || period == "this_month" || period == "all" { s.period = period.clone() }
+                if group == "connection" || group == "model" { s.group = group.clone() }
+                s.result = ""
+                usage(mut s, mut c)
+                return
+            }
+            if name == "save_path" {
+                let model = form.get("model") ?? ""
+                let first = form.get("first") ?? ""
+                let second = form.get("second") ?? ""
+                let w = std.json.Writer.new()
+                w.object { mut w =>
+                    w.field_str("model", model)
+                    w.field_str("first", first)
+                    w.field_str("first_model", form.get("first_model") ?? model.clone())
+                    w.field_str("second", second)
+                    w.field_str("second_model", if second.is_empty() { "" } else { form.get("second_model") ?? model.clone() })
+                }
+                request(mut s, mut c, name, w.finish())
+                return
+            }
             let body = encode_form(form) ?? { s.error = "Check the numeric fields."; return }
             request(mut s, mut c, name, body)
         }
         .Refresh => request(mut s, mut c, "overview", "")
-        .Usage(period, group) => {
-            s.period = move period
-            s.group = move group
-            s.result = ""
-            usage(mut s, mut c)
-        }
         .Reply(reply) => {
             let action = s.pending.clone()
             s.pending = ""
@@ -116,10 +179,13 @@ priv fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
                 }
                 "import_cli_subscriptions" => { s.result = move body; request(mut s, mut c, "overview", "") }
                 _ => {
+                    if action == "add_custom_url" || action == "edit_custom_url" { s.query = ""; s.offset = 0; s.by_task = false; s.selected = "" }
+                    if action == "remove_model_alias" || action == "change_top" { s.offset = 0 }
+                    if action == "remove_model_alias" || action == "set_model_alias" || action == "set_feature" { s.alias_offset = 0 }
                     s.notice = "Changes saved."
                     s.editor = ""
                     s.result = ""
-                    if action == "set_routing_policy" { s.graph = ""; request(mut s, mut c, "get_routing_graph", "{}") }
+                    if s.tab == "Routing" || s.tab == "Model Selector" { request(mut s, mut c, "get_routing_graph", "{}") }
                     else { request(mut s, mut c, "overview", "") }
                 }
             }
@@ -132,7 +198,7 @@ priv fn encode_form(form: web.Form) -> Option<str> {
     let w = std.json.Writer.new()
     let valid = true
     w.object { mut w =>
-        for name in ["id", "connection_id", "provider", "protocol", "billing", "auth", "base_url", "credential_ref", "routing_rule", "alias", "target_model", "model", "thread_id", "action", "mode", "vendor", "method", "session_id", "callback_url"] {
+        for name in ["models", "effort", "id", "connection_id", "provider", "protocol", "billing", "auth", "base_url", "credential_ref", "routing_rule", "alias", "target_model", "model", "thread_id", "action", "mode", "vendor", "method", "session_id", "callback_url"] {
             if form.get(name) is .Some(value) && !value.is_empty() { w.field_str(name, value) }
         }
         for name in ["allow_paid_fallback", "sticky_enabled", "stream"] {

@@ -1,0 +1,93 @@
+namespace vamp.store
+
+@derive(sql.Row, std.Json)
+pub struct PinRow { pub model: str, pub effort: str }
+
+@derive(sql.Row)
+priv struct PathRow {
+    priv model: str
+    priv first_id: str
+    priv first_model: str
+    priv second_id: str
+    priv second_model: str
+}
+
+pub fn PathRow.path(r: PathRow) -> vamp.core.ModelPath {
+    vamp.core.ModelPath {
+        model: r.model.clone(), first: r.first_id.clone(), first_model: r.first_model.clone()
+        second: r.second_id.clone(), second_model: r.second_model.clone()
+    }
+}
+
+priv fn select_pins() -> sql.Query { sql"SELECT model, effort FROM top_models ORDER BY position, model LIMIT 33" }
+
+priv fn select_paths() -> sql.Query {
+    sql"SELECT model, first_id, first_model, second_id, second_model FROM model_paths ORDER BY model LIMIT 1025"
+}
+
+pub fn top_models() -> Vec<PinRow> needs { sql.Db } fails { sql.Error } { select_pins().query_as<PinRow>()? }
+pub fn model_paths() -> Vec<vamp.core.ModelPath> needs { sql.Db } fails { sql.Error } {
+    let paths = select_paths().query_as<PathRow>()?
+    [r.path() for r in paths]
+}
+
+/// 小さい固定上限のリスト。編集時だけ先頭から採番し、欠番や同順位を残さない。
+pub fn change_top(model: str, action: str, effort: str, by: Stamp) needs { sql.Db } fails { sql.Error, RepoError } {
+    if !vamp.core.is_alias_target(model) || !vamp.core.valid_effort(effort) { fail .OutOfRange("model or effort") }
+    sql.tx_write { mut tx =>
+        let rows = tx.query_as<PinRow>(select_pins())?
+        let at = rows.len()
+        for i in 0..rows.len() { if rows[i].model == model { at = i } }
+        if action == "pin" {
+            if at < rows.len() { fail RepoError.AlreadyExists }
+            if at >= 32 { fail RepoError.OutOfRange("pin_limit") }
+            let _ = tx.exec(sql"INSERT INTO top_models(model, position, effort) VALUES($model, $at, $effort)")?
+        } else {
+            if at == rows.len() { fail RepoError.OutOfRange("missing_pin") }
+            if action == "effort" {
+                let _ = tx.exec(sql"UPDATE top_models SET effort = $effort WHERE model = $model")?
+            } else if action == "unpin" {
+                let _ = tx.exec(sql"DELETE FROM top_models WHERE model = $model")?
+                let _ = tx.exec(sql"UPDATE top_models SET position = position - 1 WHERE position > $at")?
+            } else {
+                let next = if action == "up" && at > 0 { at - 1 }
+                    else if action == "down" && at + 1 < rows.len() { at + 1 }
+                    else { fail RepoError.OutOfRange("position") }
+                let other = rows[next].model
+                let _ = tx.exec(sql"UPDATE top_models SET position = $at WHERE model = $other")?
+                let _ = tx.exec(sql"UPDATE top_models SET position = $next WHERE model = $model")?
+            }
+        }
+        write_audit(tx, by, .TopModelsChanged, model, .Empty)?
+    }?
+}
+
+pub fn save_path(p: vamp.core.ModelPath, by: Stamp) needs { sql.Db } fails { sql.Error, RepoError } {
+    if !p.valid() { fail .OutOfRange("model_path") }
+    sql.tx_write { mut tx =>
+        if tx.scalar<u64>(sql"SELECT count(*) FROM model_paths WHERE model <> ${p.model}")? >= vamp.core.MAX_MODEL_ALIASES { fail RepoError.OutOfRange("route_limit") }
+        for id in [p.first.clone(), p.second.clone()] {
+            if !id.is_empty() && tx.scalar<u64>(sql"SELECT count(*) FROM connections WHERE id = $id")? != 1 { fail RepoError.NotFound }
+        }
+        let _ = tx.exec(sql"INSERT INTO model_paths(model, first_id, first_model, second_id, second_model)
+            VALUES(${p.model}, ${p.first}, ${p.first_model}, ${p.second}, ${p.second_model})
+            ON CONFLICT(model) DO UPDATE SET first_id = excluded.first_id, first_model = excluded.first_model,
+            second_id = excluded.second_id, second_model = excluded.second_model")?
+        write_audit(tx, by, .ModelPathChanged, p.model, .Empty)?
+    }?
+}
+
+pub fn clear_path(model: str, by: Stamp) needs { sql.Db } fails { sql.Error, RepoError } {
+    sql.tx_write { mut tx =>
+        if tx.exec(sql"DELETE FROM model_paths WHERE model = $model")? == 0 { fail RepoError.OutOfRange("model_path") }
+        write_audit(tx, by, .ModelPathChanged, model, .Empty)?
+    }?
+}
+
+@derive(sql.Row, std.Json)
+pub struct FeatureEffort { pub alias: str, pub effort: str }
+
+priv fn select_features() -> sql.Query { sql"SELECT alias, effort FROM feature_efforts ORDER BY alias LIMIT 1025" }
+pub fn feature_efforts() -> Vec<FeatureEffort> needs { sql.Db } fails { sql.Error } {
+    select_features().query_as<FeatureEffort>()?
+}

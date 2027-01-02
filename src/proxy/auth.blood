@@ -75,7 +75,8 @@ pub fn stored_grant(vault: vamp.store.Vault, target: vamp.store.Target) -> Grant
     let .Some(ref_id) = target.credential_ref else { return Grant.none() }
     try {
         if target.auth is .ApiKey {
-            Grant.with_secret(vamp.store.open_credential(vault, ref_id, target.base_url)?, .ApiKey, [])
+            let scheme = if target.key_plan is .FireworksNexus { AuthScheme.Bearer } else { AuthScheme.ApiKey }
+            Grant.with_secret(vamp.store.open_credential(vault, ref_id, target.base_url)?, scheme, [])
         } else {
             let tokens = vamp.store.open_oauth_tokens(vault, ref_id, target.base_url)?
             let copy = std.bytes.Bytes.new()

@@ -161,7 +161,7 @@ pub fn AuthManager.register_claude_cli(m: AuthManager, ref_id: str, account: Cli
 
 /// サブスクリプションの接続の種類。
 @derive(Copy, Eq, Show)
-pub enum Plan { Codex, ClaudeOAuth, ClaudeCli, GeminiCredits, GeminiOAuth }
+pub enum Plan { Codex, ClaudeOAuth, ClaudeCli, GeminiCredits, GeminiOAuth, FireworksNexus, RouterPlusPass }
 
 /// 登録した認証情報を使う接続の設定。必要なら呼び出し側で変えてから `add_connection` に渡す。
 pub fn plan_connection(plan: Plan, id: str, ref_id: str) -> vamp.store.ConnectionSpec {
@@ -169,10 +169,17 @@ pub fn plan_connection(plan: Plan, id: str, ref_id: str) -> vamp.store.Connectio
         .Codex => ("openai", .OpenAiResponses, .OAuth, .Subscription, CODEX_URL)
         .ClaudeOAuth => ("anthropic", .AnthropicMessages, .OAuth, .Subscription, CLAUDE_ORIGIN)
         .ClaudeCli => ("anthropic", .AnthropicMessages, .ApiKey, .Subscription, vamp.core.CLAUDE_CLI_ORIGIN)
+        .FireworksNexus => ("fireworks", .OpenAiChat, .ApiKey, .Subscription, "https://api.fireworks.ai/inference")
+        .RouterPlusPass => ("routerplus", .OpenAiChat, .ApiKey, .Subscription, "https://api.routerplus.com")
         .GeminiCredits => ("google", .GoogleGenAi, .ApiKey, .Credits, GEMINI_API_URL)
         .GeminiOAuth => ("google", .GoogleGenAi, .OAuth, .Subscription, CODE_ASSIST_URL)
     }
-    vamp.store.ConnectionSpec { id: id.clone(), provider, protocol, auth, billing, routing_rule: "provider == \"$provider\"", base_url, credential_ref: .Some(ref_id.clone()) }
+    let routing_rule = match plan {
+        .FireworksNexus => "model in ${std.json.encode([model.clone() for model in vamp.core.NEXUS_MODELS])}"
+        .RouterPlusPass => "model == '${vamp.core.PASS_MODEL}' ? '${vamp.core.PASS_UPSTREAM}' : ''"
+        _ => "provider == \"$provider\""
+    }
+    vamp.store.ConnectionSpec { id: id.clone(), provider, protocol, auth, billing, routing_rule, base_url, credential_ref: .Some(ref_id.clone()) }
 }
 
 // ---- 更新 ----

@@ -36,7 +36,7 @@ priv fn play_with_auth(peer: Peer, replies: Vec<str>, request: str) -> Observed
 }
 
 priv fn serve_one(front: std.os.Fd, timeouts: Timeouts, hub: vamp.store.Hub, tokens: vamp.store.AuthTokens)
-    needs { AuthProvider, http.HostLookup, http.Tls, tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    needs { sql.Db, AuthProvider, http.HostLookup, http.Tls, tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let accepted = try std.sys.Net.accept(front)
     let .Ok(fd) = move accepted else { return }
     let opened = try http.Socket.from_fd(move fd)

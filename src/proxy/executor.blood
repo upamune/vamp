@@ -29,6 +29,7 @@ priv enum Attempt {
 
 /// 記録中の 1 リクエスト。
 priv struct Run {
+    priv scoped: bool = false
     priv info: vamp.core.RequestInfo
     priv protocol: vamp.core.WireProtocol
     priv started_ns: u64
@@ -37,8 +38,8 @@ priv struct Run {
 }
 
 /// リクエストを処理して応答し、使用量を 1 件記録する。
-pub fn execute(hub: vamp.store.Hub, mut socket: http.Socket, req: http.Request, call: Inference, timeouts: Timeouts)
-    needs { AuthProvider, http.HostLookup, http.Tls, tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn execute(hub: vamp.store.Hub, mut socket: http.Socket, req: http.Request, call: Inference, timeouts: Timeouts, key: Option<vamp.store.KeyAccess> = .None)
+    needs { sql.Db, AuthProvider, http.HostLookup, http.Tls, tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let now = vamp.store.now_ms()
     let started_ns = std.sys.Clock.now()
     let info = vamp.core.inspect_request(call.protocol, req.body_bytes(), call.gemini) catch {
@@ -51,11 +52,24 @@ pub fn execute(hub: vamp.store.Hub, mut socket: http.Socket, req: http.Request, 
             return
         }
     }
+    if key is .Some(k) {
+        if !k.policy.models.contains(info.model) {
+            k.denied()
+            let _ = send_error_reply(mut socket, call.protocol, 403, "Model not allowed.", RouteHeaders {})
+            return
+        }
+        if info.max_output_tokens > 65_536 || !safe_payload(req.body_bytes(), call.protocol, k.policy.monthly_micros > 0) {
+            k.denied()
+            let _ = send_error_reply(mut socket, call.protocol, 400, "Unsupported options or missing output limit.", RouteHeaders {})
+            return
+        }
+    }
     let run = Run {
+        scoped: key.is_some()
         event: vamp.store.UsageEvent { ts_ms: now, model: "", protocol: call.protocol, status_code: 0 }
         info, protocol: call.protocol, started_ns, headers: RouteHeaders {}
     }
-    run.route_and_send(hub, mut socket, req, timeouts)
+    run.route_and_send(hub, mut socket, req, timeouts, key)
     run.event.latency_ms = elapsed_ms(started_ns)
     let _ = hub.record_usage(move run.event)
 }
@@ -70,10 +84,10 @@ priv fn thread_of(req: http.Request) -> str {
     ""
 }
 
-priv fn Run.route_and_send(mut run: Run, hub: vamp.store.Hub, mut socket: http.Socket, req: http.Request, timeouts: Timeouts)
-    needs { AuthProvider, http.HostLookup, http.Tls, tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn Run.route_and_send(mut run: Run, hub: vamp.store.Hub, mut socket: http.Socket, req: http.Request, timeouts: Timeouts, key: Option<vamp.store.KeyAccess>)
+    needs { sql.Db, AuthProvider, http.HostLookup, http.Tls, tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let input = vamp.store.RouteInput {
-        model: run.info.model.clone(), thread: thread_of(req), protocol: run.protocol, stream: run.info.stream
+        model: run.info.model.clone(), thread: if run.scoped { "" } else { thread_of(req) }, protocol: run.protocol, stream: run.info.stream
         input_tokens: run.info.input_tokens, max_output_tokens: run.info.max_output_tokens
     }
     let begun = try hub.begin_route(input, run.event.ts_ms)
@@ -90,8 +104,14 @@ priv fn Run.route_and_send(mut run: Run, hub: vamp.store.Hub, mut socket: http.S
         }
     }
     defer route.release()
-    run.headers.model = route.model()
+    run.info.default_effort = route.default_effort
+    if !run.scoped { run.headers.model = route.model() }
     run.event.model = route.model()
+    if run.scoped && run.event.model != run.info.model {
+        run.finish(403, .Some(.BadRequest))
+        let _ = send_error_reply(mut socket, run.protocol, 403, "Model not allowed.", run.headers)
+        return
+    }
     let last: Option<Miss> = .None
     loop {
         let picked = try hub.dispatch(mut route, vamp.store.now_ms())
@@ -102,7 +122,11 @@ priv fn Run.route_and_send(mut run: Run, hub: vamp.store.Hub, mut socket: http.S
                 return
             }
         }
-        match run.attempt(hub, mut socket, req, mut route, move ticket, timeouts) {
+        let hold: Option<vamp.store.KeyHold> = .None
+        run.event.cost_micros = .None
+        let attempt = run.attempt(hub, mut socket, req, mut route, move ticket, timeouts, key, mut hold)
+        if key is .Some(k) && hold is .Some(h) { k.settle(h, run.event.cost_micros) }
+        match attempt {
             .Answered => return
             // 変換できない接続より、実際に送って失敗した接続の理由を優先する。
             .Missed(miss) => if last.is_none() || !(miss is .Inexpressible(_)) { last = .Some(miss) }
@@ -133,8 +157,8 @@ priv fn Run.give_up(mut run: Run, mut socket: http.Socket, stop: vamp.core.Route
 }
 
 /// `ticket` の接続へ 1 回送る。OAuth の更新後だけは同じ接続へもう一度送る。
-priv fn Run.attempt(mut run: Run, hub: vamp.store.Hub, mut socket: http.Socket, req: http.Request, mut route: vamp.store.ActiveRoute, move ticket: vamp.store.Ticket, timeouts: Timeouts) -> Attempt
-    needs { AuthProvider, http.HostLookup, http.Tls, tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn Run.attempt(mut run: Run, hub: vamp.store.Hub, mut socket: http.Socket, req: http.Request, mut route: vamp.store.ActiveRoute, move ticket: vamp.store.Ticket, timeouts: Timeouts, key: Option<vamp.store.KeyAccess>, mut hold: Option<vamp.store.KeyHold>) -> Attempt
+    needs { sql.Db, AuthProvider, http.HostLookup, http.Tls, tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let target = ticket.target.clone()
     run.headers.connection_id = ticket.connection_id.clone()
     run.headers.fallback_count = ticket.fallback_count
@@ -142,15 +166,29 @@ priv fn Run.attempt(mut run: Run, hub: vamp.store.Hub, mut socket: http.Socket, 
     run.event.upstream_model = target.upstream_model.clone()
     run.event.fallback_count = ticket.fallback_count
     let backend = vamp.core.backend_of(target.protocol, target.base_url)
-    let passed = passed_headers(run.protocol, target.protocol) { name => req.header(name) }
+    let passed: Vec<vamp.core.HeaderField> = if run.scoped { [] } else { passed_headers(run.protocol, target.protocol) { name => req.header(name) } }
     // Codex はストリームでしか返さない。クライアントが望まなければ、こちらでまとめる。
     let streamed = run.info.stream || backend is .Codex
     let version: u64 = 0
     let t = move ticket
     loop {
+        if key is .Some(k) {
+            let held = try reserve_scoped(k, t, run.event.model, run.info, vamp.store.now_ms())
+            match move held {
+                .Ok(h) => hold = .Some(h)
+                .Err(e) => {
+                    hub.cancel(move t, vamp.store.now_ms())
+                    k.denied()
+                    let status: u16 = match e { .Quota => 429, .Policy => 403, .Unavailable => 503 }
+                    run.finish(status, .Some(if status == 429 { .RateLimited } else { .BadRequest }))
+                    let _ = send_error_reply(mut socket, run.protocol, status, "Route or key limit refused this request.", run.headers)
+                    return .Answered
+                }
+            }
+        }
         // 本文は送信側に渡し、OAuth 更新後の再送時にだけ作り直す。
         let body = try {
-            vamp.core.fit_backend(backend, vamp.core.upstream_body(run.protocol, target.protocol, req.body_bytes(), run.info, target.upstream_model)?)?
+            fit_target(target, backend, vamp.core.upstream_body(run.protocol, target.protocol, req.body_bytes(), run.info, target.upstream_model)?)?
         } catch {
             vamp.core.ProtocolError.Malformed(field) | vamp.core.ProtocolError.Unsupported(field) => {
                 hub.cancel(move t, vamp.store.now_ms())
@@ -196,6 +234,11 @@ priv fn Run.attempt(mut run: Run, hub: vamp.store.Hub, mut socket: http.Socket, 
         }
         t = move again
     }
+}
+
+priv fn fit_target(target: vamp.store.Target, backend: vamp.core.Backend, move body: std.bytes.Bytes) -> std.bytes.Bytes fails { vamp.core.ProtocolError } {
+    if target.key_plan is .RouterPlusPass { vamp.core.check_pass_request(target.protocol, target.upstream_model, body.view_of())? }
+    vamp.core.fit_backend(backend, move body)?
 }
 
 /// `version` には、送った認証の `Grant.version` を入れる。
@@ -249,7 +292,8 @@ priv fn settle_failure(hub: vamp.store.Hub, mut route: vamp.store.ActiveRoute, m
 /// 上流がリクエスト自体を断った。同じプロトコルなら本文をそのまま返す。
 priv fn Run.reject(mut run: Run, mut socket: http.Socket, status: u16, upstream: vamp.core.WireProtocol, content_type: str, raw: [u8], message: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     run.finish(status, .Some(.BadRequest))
-    if upstream == run.protocol && raw.len() > 0 { let _ = send_body(mut socket, status, content_type, raw, run.headers) }
+    if run.scoped { let _ = send_error_reply(mut socket, run.protocol, 400, "The upstream rejected this request.", run.headers) }
+    else if upstream == run.protocol && raw.len() > 0 { let _ = send_body(mut socket, status, content_type, raw, run.headers) }
     else { let _ = send_error_reply(mut socket, run.protocol, status, if message.is_empty() { "The upstream provider rejected this request." } else { message.clone() }, run.headers) }
 }
 
@@ -333,7 +377,7 @@ priv fn Run.relay_reply(
         return .Missed(.Failed(failure))
     }
     hub.succeed(route, move t, usage, vamp.store.now_ms())
-    let sent = send_body(mut socket, 200, if upstream == run.protocol { content_type } else { "application/json" }, out.view_of(), run.headers)
+    let sent = send_body(mut socket, 200, if upstream == run.protocol && !run.scoped { content_type } else { "application/json" }, out.view_of(), run.headers)
     run.finish(200, if sent { .None } else { .Some(.ClientClosed) })
     .Answered
 }

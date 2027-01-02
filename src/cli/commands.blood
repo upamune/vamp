@@ -17,6 +17,7 @@ pub fn execute(command: Command) -> u8
                 serve_until_signal(args)?
                 0
             }
+            .Key { args } => { manage_key(args.command)?; 0 }
             .Login { args } => {
                 login(args.command)?
                 0

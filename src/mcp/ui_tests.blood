@@ -37,6 +37,7 @@ test "local management serves an SSR island without bearer auth and reloads infe
             assert status(page) == "200" && vamp.proxy.header_of(page, "content-type").starts_with("text/html")
             assert page.contains("data-bw-island=\"vamp_ui\"") && page.contains("/assets/vamp_ui.wasm")
             assert page.contains("blood-boot.min.js") && page.contains("Overview") && page.contains("smart")
+            assert page.contains("/assets/basecoat.min.css") && page.contains("/assets/vamp.css")
             let data = ui_call(s, "GET", "/api/ui/overview", "host: [::1]\r\n")
             assert status(data) == "200" && field(data, ["policy", "mode"]) == "smart"
             assert field(data, ["connections", "0", "state"]) == "paused"
@@ -48,7 +49,7 @@ test "local management serves an SSR island without bearer auth and reloads infe
 test "UI rejects non-local and ambiguous sources, simple writes and secret fields" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         with_site([]) { s =>
-            for path in ["/", "/api/ui/overview", "/assets/vamp.css"] {
+            for path in ["/", "/api/ui/overview", "/assets/vamp.css", "/assets/basecoat.min.css", "/assets/deepseek.svg"] {
                 for headers in ["host: evil.test\r\n", "host: localhost\r\norigin: http://evil.test\r\n", "host: localhost\r\norigin: null\r\n", "${LOCAL_UI}origin: http://localhost\r\n"] {
                     assert status(ui_call(s, "GET", path, headers)) == "403"
                 }
@@ -111,6 +112,89 @@ test "local UI manages aliases through the same origin guard without an admin to
             assert json_field(ui_action(s, "explain_route", r#"{"model":"My model"}"#), ["primary"]) == "a"
             let _ = ui_action(s, "remove_model_alias", r#"{"alias":"My model"}"#)
             assert json_field(ui_action(s, "list_model_aliases", "{}"), ["aliases"]) == "[]"
+        }?
+    }
+}
+
+test "selector ordering and model routes apply to inference and reset to automatic" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
+        with_site([vamp.proxy.reply(200, PONG) for _ in 0..3]) { s =>
+            let pin = "{\"action\":\"pin\",\"model\":\"test/m1\"}"
+            let path = "{\"model\":\"test/m1\",\"first\":\"b\",\"first_model\":\"test/m1\",\"second\":\"a\",\"second_model\":\"test/m1\"}"
+            assert status(ui_call(s, "POST", "/api/ui/save_path", LOCAL_UI, path)) == "403"
+            assert status(ui_call(s, "POST", "/api/ui/save_path", "$LOCAL_UI$JSON_UI", path.replace("test/m1", "bad/model"))) == "400"
+            let _ = ui_action(s, "change_top", pin)
+            let _ = ui_action(s, "change_top", pin.replace("test/m1", "openai/gpt-6.2-sol"))
+            let _ = ui_action(s, "change_top", pin.replace("pin", "down"))
+            let _ = ui_action(s, "change_top", pin.replace("pin", "up"))
+            let _ = ui_action(s, "change_top", "{\"model\":\"test/m1\",\"action\":\"effort\",\"effort\":\"low\"}")
+            let _ = ui_action(s, "set_feature", "{\"alias\":\"default\",\"target_model\":\"test/m1\",\"effort\":\"high\"}")
+            let _ = ui_action(s, "save_path", path)
+            assert who_answers(s) == "b"
+            let data = ui_call(s, "GET", "/api/ui/overview", LOCAL_UI)
+            assert field(data, ["features", "0", "effort"]) == "high"
+            assert field(data, ["pins", "0", "effort"]) == "low" && field(data, ["paths", "0", "first"]) == "b"
+            let catalog = ui_call(s, "GET", "/v1/models", "host: 127.0.0.1\r\nauthorization: Bearer $CLIENT\r\n")
+            assert field(catalog, ["data", "0", "id"]) == "test/m1"
+            let why = ui_action(s, "explain_route", "{\"model\":\"default\"}")
+            assert json_field(why, ["routes", "0", "connection_id"]) == "b"
+            assert json_field(why, ["routes", "1", "connection_id"]) == "a"
+            assert status(ui_call(s, "POST", "/api/ui/remove_connection", "$LOCAL_UI$JSON_UI", "{\"id\":\"b\"}")) == "400"
+            let _ = ui_action(s, "clear_path", "{\"model\":\"test/m1\"}")
+            let _ = ui_action(s, "change_top", pin.replace("pin", "unpin"))
+            assert who_answers(s) == "a"
+        }?
+    }
+}
+
+test "custom URL connects a loopback mock and publishes only its configured upstream IDs" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
+        with_site([vamp.proxy.reply(200, PONG)]) { s =>
+            let args = "{\"id\":\"lab\",\"protocol\":\"openai-chat\",\"billing\":\"free\",\"base_url\":\"http://127.0.0.1:${s.upstream}/gateway/v1\",\"models\":\"org/fast\\r\\n small:8b\"}"
+            let action = "/api/ui/add_custom_url"
+            assert status(ui_call(s, "POST", action, LOCAL_UI, args)) == "403"
+            for bad in ["169.254.169.254", "127.0.0.1.test", "10.1.2.3", "localhost", "api.example.test"] {
+                assert status(ui_call(s, "POST", action, "$LOCAL_UI$JSON_UI", args.replace("127.0.0.1", bad))) == "400"
+            }
+            for bad in ["org/../x", "small:8b", "x' || true", "bad?key", "a//b"] {
+                assert status(ui_call(s, "POST", action, "$LOCAL_UI$JSON_UI", args.replace("org/fast", bad))) == "400"
+            }
+            let added = ui_action(s, "add_custom_url", args)
+            assert json_field(added, ["connection", "custom_models", "1"]) == "small:8b"
+            let catalog = ui_call(s, "GET", "/v1/models", "host: 127.0.0.1\r\nauthorization: Bearer $CLIENT\r\n")
+            assert catalog.contains("lab/org/fast") && catalog.contains("lab/small:8b")
+            assert ui_action(s, "get_routing_graph", "{}").contains("lab/org/fast")
+            let why = ui_action(s, "explain_route", r#"{"model":"lab/org/fast"}"#)
+            assert json_field(why, ["routes", "0", "upstream_model"]) == "org/fast"
+            let body = r#"{"model":"lab/org/fast","messages":[{"role":"user","content":"private-prompt"}]}"#
+            let reply = vamp.proxy.call(s.port, "POST /v1/chat/completions HTTP/1.1\r\nhost: 127.0.0.1\r\nauthorization: Bearer $CLIENT\r\ncontent-type: application/json\r\ncontent-length: ${body.len()}\r\n\r\n$body")
+            assert status(reply) == "200" && vamp.proxy.header_of(reply, "x-vamp-connection") == "lab"
+            let _ = ui_action(s, "edit_custom_url", args.replace("org/fast", "org/next"))
+            let graph = ui_action(s, "get_routing_graph", "{}")
+            assert graph.contains("lab/org/next") && !graph.contains("lab/org/fast")
+            assert json_field(ui_action(s, "explain_route", r#"{"model":"lab/org/fast"}"#), ["routes"]) == "[]"
+            let _ = ui_action(s, "remove_connection", r#"{"id":"lab"}"#)
+            assert !ui_action(s, "get_routing_graph", "{}").contains("lab/org/next")
+        }?
+    }
+}
+
+test "custom URL binds the registered key and rejects other origins or unexpected fields" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
+        with_site([]) { s =>
+            let args = r#"{"id":"cloud","credential_ref":"key-1","protocol":"openai-responses","billing":"paid","base_url":"https://api.example.test/proxy/v1","models":"one,two"}"#
+            for bad in [
+                args.replace("api.example.test", "other.test"), args.replace("api.example.test", "user@api.example.test"),
+                args.replace("/v1", "/v1?k=1"), args.replace("/v1", "/v1#frag"), args.replace("https:", "http:"),
+                args.replace("\"credential_ref\"", "\"allow_private_host\":true,\"credential_ref\""), args.replace("credential_ref", "api_key")
+            ] {
+                assert status(ui_call(s, "POST", "/api/ui/add_custom_url", "$LOCAL_UI$JSON_UI", bad)) == "400"
+            }
+            let result = ui_action(s, "add_custom_url", args)
+            assert json_field(result, ["connection", "provider"]) == "openai"
+            assert json_field(result, ["connection", "allow_private_host"]) == "false"
+            assert ui_action(s, "get_routing_graph", "{}").contains("openai/two")
+            assert status(ui_call(s, "POST", "/api/ui/edit_custom_url", "$LOCAL_UI$JSON_UI", args.replace("api.example.test", "other.test"))) == "400"
         }?
     }
 }

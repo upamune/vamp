@@ -1,0 +1,18 @@
+namespace vamp.core
+
+test "Pass checks the translated model and only accepts unambiguous function tools" {
+    check_pass_request(.OpenAiChat, PASS_UPSTREAM, "{}")?
+    check_pass_request(.OpenAiChat, PASS_UPSTREAM, "{\"tools\":null}")?
+    check_pass_request(.OpenAiChat, PASS_UPSTREAM, "{\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"clock\"}}]}")?
+    assert (try check_pass_request(.OpenAiChat, "other/model", "{}")) is .Err(.Unsupported(_))
+    assert (try check_pass_request(.OpenAiResponses, PASS_UPSTREAM, "{}")) is .Err(.Unsupported(_))
+    for body in [
+        "{\"tools\":[{\"type\":\"function\"},{\"type\":\"parallel:search\"}]}",
+        "{\"tools\":[{\"type\":\"function\",\"Type\":\"tako:search\"}]}",
+        "{\"tools\":[{}]}", "{\"tools\":{}}", "{\"tools\":null,\"tools\":[]}",
+        "{\"to\\u006fls\":[{\"type\":\"tako:search\"}]}", "{\"Tools\":[]}",
+        "{\"Provider\":{}}", "{\"models\":[]}", "{\"web_search_options\":{}}",
+    ] {
+        assert (try check_pass_request(.OpenAiChat, PASS_UPSTREAM, body)) is .Err(_)
+    }
+}

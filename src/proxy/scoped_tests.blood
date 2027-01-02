@@ -1,0 +1,22 @@
+namespace vamp.proxy
+
+test "service keys accept only one unambiguous header" {
+    assert scoped_token("Authorization: Bearer example\r\n") == .Some("example")
+    assert scoped_token("x-api-key: example\r\n") == .Some("example")
+    assert scoped_token("x-goog-api-key: example\r\n") == .Some("example")
+    assert scoped_token("Authorization: Basic example\r\n").is_none()
+    assert scoped_token("x-api-key: a\r\nX-Api-Key: b\r\n").is_none()
+    assert scoped_token("Authorization: Bearer a\r\nx-goog-api-key: b\r\n").is_none()
+}
+
+test "service keys reject routing overrides, duplicate fields and multiple outputs" {
+    assert safe_payload("{\"max_tokens\":64}", .OpenAiChat, true)
+    assert safe_payload("{\"max_output_tokens\":64}", .OpenAiResponses, true)
+    assert safe_payload("{\"generationConfig\":{\"maxOutputTokens\":64}}", .GoogleGenAi, true)
+    assert !safe_payload("{\"generationConfig\":{\"candidateCount\":2}}", .GoogleGenAi, false)
+    assert !safe_payload("{}", .AnthropicMessages, true)
+    for body in ["{\"n\":2}", "{\"model\":\"a\",\"mo\\u0064el\":\"b\"}", "{\"provider\":{}}",
+        "{\"tools\":[{\"type\":\"web_search\"}]}", "{\"store\":true}", "{\"max_tokens\":0}", "{\"models\":[\"other\"]}"] {
+        assert !safe_payload(body, .OpenAiChat, false)
+    }
+}

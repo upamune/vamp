@@ -1,0 +1,85 @@
+namespace dashboard
+
+priv fn scope_list(policy: std.json.Value, name: str) -> str {
+    std.text.join([x.as_str() ?? "" for x in rows(policy, name)], ", ")
+}
+
+priv fn key_view(mut v: web.View<Msg>, s: State, data: std.json.Value) {
+    let keys = rows(data, "keys")
+    if keys.is_empty() {
+        line(mut v, "p", "No service keys yet.", "quiet keys-empty")
+    }
+    for k in keys {
+        let id = text_of(k, "id")
+        let p = get(k, "policy")
+        let expires = count(k, "expires_ms")
+        let state = if text_of(k, "revoked") == "true" { "revoked" } else if expires <= count(data, "at_ms") { "expired" } else { "active" }
+        let when = count(k, "last_ms")
+        let budget = count(p, "monthly_micros")
+        let spent = money(amount(k, "micros") / 1_000_000.0)
+        let limit = money(budget.to_f64() / 1_000_000.0)
+        let fallback = if text_of(p, "allow_paid_fallback") == "true" { "allowed" } else { "blocked" }
+        let requests = count(k, "requests")
+        let denied = count(k, "denied")
+        let models = scope_list(p, "models")
+        let connections = scope_list(p, "connections")
+        v.el("details", .{ key: id, class: "key-row compact-disclosure" }) { mut v =>
+            v.el("summary") { mut v =>
+                line(mut v, "span", id, "key-id")
+                line(mut v, "span", state, "state $state")
+                line(mut v, "span", connections, "key-conn")
+                line(mut v, "span", request_count(requests), "key-requests")
+                if denied > 0 { line(mut v, "span", "$denied denied", "key-denied") }
+            }
+            v.div(.{ class: "key-body" }) { mut v =>
+                line(mut v, "span", "Models and mappings", "key-label")
+                v.div(.{ class: "key-value" }) { mut v =>
+                    line(mut v, "span", "$models → $connections", "mono")
+                    if !rows(p, "upstream").is_empty() {
+                        line(mut v, "span", "Additional upstream IDs · ${scope_list(p, "upstream")}", "mono key-extra")
+                    }
+                }
+                line(mut v, "span", "Caps", "key-label")
+                line(mut v, "span", "${count(p, "rpm")} RPM · ${count(p, "tpm")} TPM · ${count(p, "concurrent")} concurrent", "mono key-value")
+                line(mut v, "span", "Fallback policy", "key-label")
+                line(mut v, "span", "Paid fallback $fallback", "key-value")
+                line(mut v, "span", "Usage", "key-label")
+                line(mut v, "span", if budget == 0 { "Free and subscription routes only" } else { "$spent of $limit this month" }, "key-value")
+                line(mut v, "span", "Last used · UTC", "key-label")
+                line(mut v, "span", if when == 0 { "Never" } else { stamp(when) }, "mono key-value")
+                line(mut v, "span", "Expires · UTC", "key-label")
+                line(mut v, "span", stamp(expires), "mono key-value")
+            }
+            if state == "active" && !(s.editor == "revoke" && s.id == id) {
+                v.div(.{ class: "key-actions" }) { mut v =>
+                    action(mut v, "revoke", "Revoke", .Edit("revoke", id.clone()), .{ variant: .Danger })
+                }
+            }
+            if s.editor == "revoke" && s.id == id {
+                v.div(.{ class: "key-confirm" }) { mut v =>
+                    line(mut v, "strong", "Block new requests from $id permanently?")
+                    v.div(.{ class: "key-confirm-actions" }) { mut v =>
+                        action(mut v, "cancel-revoke", "Cancel", .Edit("", ""))
+                        action(mut v, "confirm-revoke", "Revoke key", .Run("revoke_key", one_arg("id", id)), .{ variant: .Danger })
+                    }
+                }
+            }
+        }
+    }
+    v.el("details", .{ class: "compact-disclosure key-guide" }) { mut v =>
+        if keys.is_empty() { v.attr("open", "") }
+        line(mut v, "summary", "Issue a key")
+        line(mut v, "p", "Create a key on the gateway host with your own model and connection IDs. The CLI shows the secret once and paid routes stay blocked by default.", "quiet")
+        v.el("pre", .{ class: "cmd" }) { mut v =>
+            v.el("code") { mut v =>
+                v.text("vamp key create --id new-client --model lab/org/fast --connection lab --days 30")
+            }
+        }
+        line(mut v, "p", "Rotate the secret without changing limits or expiry.", "quiet")
+        v.el("pre", .{ class: "cmd" }) { mut v =>
+            v.el("code") { mut v =>
+                v.text("vamp key rotate --id new-client")
+            }
+        }
+    }
+}

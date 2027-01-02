@@ -18,6 +18,7 @@ pub fn serve_until_signal(a: ServeArgs)
     defer { let _ = (try std.sys.Signals.close(move watcher)).ok() }
     let unsaved = serve(a) { url =>
         say("vamp ${vamp.VERSION} listens on $url")
+        if a.with_inference { say("Scoped inference listens on http://127.0.0.1:8788") }
         loop {
             match try std.sys.Signals.wait(watcher, .Some(SIGNAL_POLL_NS)) {
                 .Ok(.None) => {}
@@ -36,10 +37,25 @@ priv fn serve(a: ServeArgs, body: str -> ()) -> u64
         std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Unix, std.sys.Process, std.tasks.Tasks, tls.Tls
     } fails { Problem } {
     let p = paths_of(a.db, a.key_file)?
-    let tokens = vamp.store.AuthTokens.from_env(a.no_mcp) catch { e => fail problem(token_problem(e)) }
+    if a.inference_only && a.with_inference { fail problem("Choose either --inference-only or --with-inference.") }
+    if a.inference_only && a.port == 8787 { fail problem("Set a dedicated inference port, e.g. --port 8788.") }
+    if !a.inference_only && a.port == 8788 { fail problem("Port 8788 is reserved for --inference-only.") }
+    let tokens = if a.inference_only { vamp.store.AuthTokens.locked() } else {
+        vamp.store.AuthTokens.from_env(a.no_mcp) catch { e => fail problem(token_problem(e)) }
+    }
     // DB より先に待ち受けて、二重に起動したものをここで止める。
-    let server = vamp.proxy.Server.bind(vamp.proxy.ServerConfig { addr: a.addr.clone(), port: a.port, workers: a.workers }) catch { e => fail problem(bind_problem(e, a)) }
+    let server = vamp.proxy.Server.bind(vamp.proxy.ServerConfig { addr: a.addr.clone(), port: a.port, workers: a.workers,
+        inference_only: a.inference_only, max_body: if a.inference_only { 2_097_152 } else { 33_554_432 },
+        receive_ms: if a.inference_only { 15_000 } else { 120_000 }
+    }) catch { e => fail problem(bind_problem(e, a)) }
     defer server.close()
+    let extra: Vec<vamp.proxy.Server> = []
+    defer close_extra(move extra)
+    if a.with_inference {
+        extra.push(vamp.proxy.Server.bind(vamp.proxy.ServerConfig {
+            addr: "127.0.0.1", port: 8788, workers: a.workers, inference_only: true, max_body: 2_097_152, receive_ms: 15_000
+        }) catch { _ => fail problem("Could not bind the inference listener on 127.0.0.1:8788.") })
+    }
     prepare(p.db)?
     let auth = vamp.auth.AuthManager.new(open_vault(p.key_file)?, auth_config())
     defer auth.close()
@@ -53,10 +69,15 @@ priv fn serve(a: ServeArgs, body: str -> ()) -> u64
             scope {
                 let writer = fork { hub.run() }
                 let gateway = fork { server.run(hub, auth, tokens, tools) }
+                let external = fork {
+                    if !extra.is_empty() { extra[0].run(hub, auth, vamp.store.AuthTokens.locked(), tools) }
+                }
                 body("http://${if a.addr == "::1" { "[::1]" } else { a.addr.clone() }}:${server.port()}")
+                if !extra.is_empty() { extra[0].stop() }
                 server.stop()
                 let deadline = std.sys.Clock.now() + DRAIN_NS
-                while !gateway.is_finished() && std.sys.Clock.now() < deadline { std.sys.Clock.sleep(std.time.millis(20)) }
+                while (!gateway.is_finished() || !external.is_finished()) && std.sys.Clock.now() < deadline { std.sys.Clock.sleep(std.time.millis(20)) }
+                if external.is_finished() { std.tasks.Task.join_ok(move external) } else { std.tasks.Task.cancel(move external) }
                 if gateway.is_finished() { std.tasks.Task.join_ok(move gateway) } else { std.tasks.Task.cancel(move gateway) }
                 // 使用量を書き終えてから終わる。
                 hub.close()
@@ -86,4 +107,8 @@ priv fn bind_problem(e: vamp.proxy.BindError, a: ServeArgs) -> str {
         .InvalidConfig => "`--workers` must be between 1 and 256."
         .Io(kind) => if kind == .Other(EADDRINUSE) { "Port ${a.port} is already in use. Is another vamp running?" } else { "The gateway could not listen on ${a.addr} port ${a.port}." }
     }
+}
+
+priv fn close_extra(move extra: Vec<vamp.proxy.Server>) needs { std.sys.Net } {
+    for listener in move extra { listener.close() }
 }

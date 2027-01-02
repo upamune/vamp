@@ -75,7 +75,7 @@ test "migrations are idempotent and create every table" {
         assert migrate()? == 0
         for name in [
             "account_limits", "account_runtime_state", "audit_log", "connections", "credentials", "model_aliases", "model_catalog", "oauth_tokens",
-            "routing_settings", "usage_events",
+            "routing_settings", "usage_events", "top_models", "model_paths", "feature_efforts", "client_keys",
         ] {
             assert count(name)? == 0
         }
@@ -378,7 +378,7 @@ test "v1 databases upgrade in place and alias changes are atomic and audited" {
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.Random.Live } {
         assert sql.migrate([migrations()[0].clone()])? == 1
         add_locals(["old"])?
-        assert migrate()? == 1 && migrate()? == 0
+        assert migrate()? == 3 && migrate()? == 0
         assert check_order()? == "old"
         let before = config_revision()?
         for (name, target) in [(" a", "p/m"), ("a", "m"), ("a", "a/../m"), ("a", "x/bad name")] {
@@ -412,4 +412,38 @@ test "alias capacity allows updates but rejects another name" {
         let all = list_model_aliases()?
         assert all.len() == vamp.core.MAX_MODEL_ALIASES && all[0].target_model == "local/second"
     }
+}
+
+test "v2 upgrades keep aliases and feature effort overrides the pinned default" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.Random.Live } {
+        assert sql.migrate([migrations()[0].clone(), migrations()[1].clone()])? == 2
+        let _ = sql"INSERT INTO model_aliases VALUES('coding','local/a',1)".exec()?
+        assert migrate()? == 2 && migrate()? == 0
+        add_locals(["alpha", "beta"])?
+        change_top("local/a", "pin", "low", stamp(1))?
+        set_model_alias("review", "local/a", stamp(2), "high")?
+        let snap = load_snapshot_data(NOW, std.crypto.SipKey.from_bytes([1u8; 16]))?
+        assert snap.table.resolve_model("coding")? == "local/a"
+        assert snap.table.default_effort("coding", "local/a") == .Some(.Low)
+        assert snap.table.default_effort("review", "local/a") == .Some(.High)
+        assert snap.table.catalog_models()[0] == "local/a"
+        let before = config_revision()?
+        assert try { change_top("local/a", "effort", "bad", stamp(3))?; false } catch { RepoError.OutOfRange(_) => true, _ => ? }
+        assert try { change_top("local/a", "up", "auto", stamp(3))?; false } catch { RepoError.OutOfRange(_) => true, _ => ? }
+        assert config_revision()? == before
+        remove_model_alias("review", stamp(4))?
+        assert feature_efforts()?.is_empty()
+        assert list_audit(10)?[1].action == "alias.set"
+    }
+}
+
+test "custom URL rules round trip only exact model lists (fuzz)" (seed: u64, mut t: std.Tape) {
+    let name = "org/m"
+    for _ in 0..t.pick(15) { name.push(["1", "a", ":", "-", ".", "@", "_", "/x", "+"][t.pick(9)]) }
+    let spec = local_spec("lab")
+    spec.routing_rule = custom_rule(spec.provider, [name.clone(), "small"])?
+    assert spec.custom_models() == [name.clone(), "small"]
+    let _ = vamp.core.RoutingRule.compile(spec.routing_rule)?
+    spec.routing_rule.push(" || true")
+    assert spec.custom_models().is_empty()
 }

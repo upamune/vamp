@@ -150,7 +150,7 @@ priv fn Probe.send(mut p: Probe, hub: vamp.store.Hub, move ticket: vamp.store.Ti
 }
 
 priv fn upstream_probe(p: Probe, backend: vamp.core.Backend, target: vamp.store.Target) -> std.bytes.Bytes fails { vamp.core.ProtocolError } {
-    vamp.core.fit_backend(backend, vamp.core.upstream_body(.OpenAiChat, target.protocol, p.body.view_of(), p.info, target.upstream_model)?)?
+    fit_target(target, backend, vamp.core.upstream_body(.OpenAiChat, target.protocol, p.body.view_of(), p.info, target.upstream_model)?)?
 }
 
 /// 応答に書かれたモデル名。モデル名の形をしていなければ、本文の一部かもしれないので返さない。

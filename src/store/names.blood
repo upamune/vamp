@@ -9,6 +9,9 @@ pub enum Actor { Cli, Mcp, Ui, System }
 
 @derive(Copy, Eq, Show)
 pub enum AuditAction {
+    KeyIssued
+    KeyRotated
+    KeyRevoked
     CredentialRegistered
     CredentialRotated
     CredentialDeleted
@@ -23,6 +26,8 @@ pub enum AuditAction {
     CatalogChanged
     AliasSet
     AliasRemoved
+    TopModelsChanged
+    ModelPathChanged
 }
 
 /// リクエストが失敗した理由。
@@ -151,6 +156,9 @@ pub fn actor_name(a: Actor) -> str {
 
 pub fn action_name(a: AuditAction) -> str {
     match a {
+        .KeyIssued => "key.issue"
+        .KeyRotated => "key.rotate"
+        .KeyRevoked => "key.revoke"
         .CredentialRegistered => "credential.register"
         .CredentialRotated => "credential.rotate"
         .CredentialDeleted => "credential.delete"
@@ -165,5 +173,7 @@ pub fn action_name(a: AuditAction) -> str {
         .CatalogChanged => "catalog.set"
         .AliasSet => "alias.set"
         .AliasRemoved => "alias.remove"
+        .TopModelsChanged => "models.top"
+        .ModelPathChanged => "models.route"
     }
 }

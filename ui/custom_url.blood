@@ -1,0 +1,43 @@
+namespace dashboard
+
+priv fn custom_editor(mut v: web.View<Msg>, s: State, data: std.json.Value) {
+    let add = s.id.is_empty()
+    let c = find_row(rows(data, "connections"), "id", s.id)
+    v.div(.{ class: "custom-url" }) { mut v =>
+        line(mut v, "p", "Choose which models to route here. They appear in Model Selector and Model Routing as soon as you save. No requests are sent during setup.", "intro")
+        form(mut v, if add { "add_custom_url" } else { "edit_custom_url" }, if add { "Add custom URL" } else { "Save changes" }) { mut v =>
+            if add {
+                input(mut v, "id", "Connection ID", "", "text", true, "lab")
+                select_field(mut v, "credential_ref", "Registered API key") { mut v =>
+                    v.el("option") { mut v => v.attr("value", ""); v.text("No key · loopback only") }
+                    for k in rows(data, "credentials") {
+                        let provider = text_of(k, "provider")
+                        if text_of(k, "kind") != "api_key" || provider == "fireworks" || provider == "routerplus" || text_of(k, "origin") == "https://claude-cli.invalid" { continue }
+                        let id = text_of(k, "ref_id")
+                        v.el("option") { mut v =>
+                            v.attr("value", id)
+                            v.text("$id · $provider · ${text_of(k, "origin")}")
+                        }
+                    }
+                }
+            } else {
+                hidden(mut v, "id", s.id)
+                let key = text_of(get(c, "credential"), "ref_id")
+                if !key.is_empty() { hidden(mut v, "credential_ref", key) }
+                line(mut v, "small", "Model prefix · ${text_of(c, "provider")}/")
+                line(mut v, "small", if key.is_empty() { "No key · loopback only" } else { "API key · $key" })
+            }
+            input(mut v, "base_url", "Base URL", text_of(c, "base_url"), "url", true, "https://api.example.com/v1")
+            choose(mut v, "protocol", "Wire protocol", ["openai-chat", "openai-responses", "anthropic-messages", "google-genai"], text_of(c, "protocol"))
+            choose(mut v, "billing", "Billing", ["paid", "subscription", "credits", "free"], text_of(c, "billing"))
+            let names = [x.as_str() ?? "" for x in rows(c, "custom_models")]
+            input(mut v, "models", "Upstream model IDs · one per line", std.text.join(names, "\n"), "textarea", true, "org/model\nfast-model")
+            line(mut v, "small", "Use the key’s provider as the prefix, or the connection ID if there’s no key. For example, lab/org/model sends org/model upstream.")
+        }
+        if add {
+            line(mut v, "h2", "Register a key")
+            line(mut v, "p", "For HTTPS, register the origin in your terminal, then reopen this form. For a local server, use HTTP on 127.0.0.1 or [::1].", "quiet")
+            line(mut v, "code", "vamp login api-key --id lab-key --provider lab --origin https://api.example.com")
+        }
+    }
+}

@@ -14,8 +14,14 @@ implementations have not been independently audited.
 
 ## Operating boundaries
 
-- Run on a trusted, single-user Linux machine. Keep the listener on loopback.
-  Do not expose it through a tunnel, port forward, or reverse proxy.
+- Run on a trusted, single-user Linux machine. Keep all listeners on loopback.
+  Never forward the normal gateway, dashboard or MCP port. Only the separate
+  scoped inference listener is designed for a trusted reverse proxy
+  on the same machine. Review the [deployment checklist](deploy/README.md)
+  before considering external access. Edge TLS alone does not secure the host.
+- Issue separate, short-lived service keys with minimal model and connection
+  lists. Revoke a compromised key immediately and check usage. Enforce billing
+  caps at the provider and protect stored credentials and tunnel configuration.
 - The dashboard and its management API have no login. Other local processes
   can change routing and trigger paid requests. Browser origin checks do not
   authenticate a local caller.

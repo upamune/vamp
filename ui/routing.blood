@@ -1,0 +1,209 @@
+namespace dashboard
+
+/// 左右の行を半行単位の同じグリッド上に置く。接続ごとに終点を一つにまとめる。
+priv fn wire(mut v: web.View<Msg>, from_row: u64, to_row: u64, kind: str) {
+    let start = std.num.min(from_row, to_row)
+    let end = std.num.max(from_row, to_row)
+    let direction = if from_row == to_row { "flat" } else if from_row > to_row { "upward" } else { "downward" }
+    let wire_class = "wire start-$start end-$end $direction $kind"
+    v.span(.{ class: wire_class, decorative: true }) { mut _v => }
+}
+
+priv fn route_names(s: State, data: std.json.Value, models: [std.json.Value]) -> Vec<str> {
+    let names: Vec<str> = []
+    if s.by_task {
+        for a in rows(data, "aliases") {
+            let name = text_of(a, "alias")
+            if matches_filter(name, s.query) || matches_filter(text_of(a, "target_model"), s.query) { names.push(name.clone()) }
+        }
+        return names
+    }
+    for key in ["pins", "paths"] {
+        for item in rows(data, key) {
+            let id = text_of(item, "model")
+            if matches_filter(id, s.query) && !names.contains(id) { names.push(id.clone()) }
+        }
+    }
+    // Catalog IDs are unique. Check only the small pinned and configured prefix.
+    let prefix = names.len()
+    for m in models {
+        let id = text_of(m, "model")
+        if !matches_filter(id, s.query) { continue }
+        let duplicate = false
+        for i in 0..prefix { if names[i] == id { duplicate = true; break } }
+        if !duplicate { names.push(id.clone()) }
+    }
+    names
+}
+
+priv fn selected_route(s: State, matched: [str]) -> str {
+    if s.offset >= matched.len() { return "" }
+    for i in s.offset..std.num.min(s.offset + 8, matched.len()) {
+        if s.selected == matched[i] { return s.selected.clone() }
+    }
+    matched[s.offset].clone()
+}
+
+/// Keep the revision visible when the middle of an ASCII model ID is clipped.
+priv fn route_id(mut v: web.View<Msg>, name: str) {
+    if name.len() <= 12 { line(mut v, "strong", name); return }
+    let split = name.len() - 10
+    while split > 0 && name.byte(split) >= 128 && name.byte(split) < 192 { split -= 1 }
+    v.el("strong", .{ class: "route-id" }) { mut v =>
+        line(mut v, "span", name[..split].clone())
+        line(mut v, "span", name[split..].clone())
+    }
+}
+
+priv fn route_map(mut v: web.View<Msg>, s: State, data: std.json.Value) {
+    let models = rows(json(s.graph), "models")
+    let paths = rows(data, "paths")
+    if s.editor == "path" {
+        path_editor(mut v, s.id, models, rows(data, "connections"), paths)
+        return
+    }
+    let accounts = rows(data, "connections")
+    let aliases = rows(data, "aliases")
+    let matched = route_names(s, data, models)
+    v.div(.{ class: "map-tools" }) { mut v =>
+        v.div(.{ class: "scope", role: "group", label: "Show routes" }) { mut v =>
+            for (tasks, name) in [(false, "All models"), (true, "By task")] {
+                v.el("button", .{ key: name, class: "btn" }) { mut v =>
+                    v.attr("type", "button")
+                    v.attr("data-variant", "ghost")
+                    v.attr("aria-pressed", if s.by_task == tasks { "true" } else { "false" })
+                    v.on_click(.Scope(tasks))
+                    v.text(name)
+                }
+            }
+        }
+        filter_bar(mut v, s, matched.len(), 8)
+    }
+    let page: Vec<str> = []
+    let destinations: Vec<str> = []
+    let steps: Vec<Vec<std.json.Value>> = []
+    for i in s.offset..std.num.min(s.offset + 8, matched.len()) {
+        let model = if s.by_task { text_of(find_row(aliases, "alias", matched[i]), "target_model") } else { matched[i].clone() }
+        page.push(model.clone())
+        let routes = rows(find_row(models, "model", model), "routes")
+        for j in 0..std.num.min(2, routes.len()) {
+            let id = text_of(routes[j], "connection_id")
+            if !destinations.contains(id) { destinations.push(id.clone()) }
+        }
+        steps.push(move routes)
+    }
+    if page.is_empty() {
+        line(mut v, "p", if s.by_task && aliases.is_empty() { "Assign a task in Model Selector or add an alias in Routing settings." } else if models.is_empty() { "No catalog routes. Connect an account or add a model alias below." } else { "No matching models." }, "quiet")
+    } else {
+        let n = std.num.max(page.len(), destinations.len())
+        let left = n - page.len() + 1
+        let right = n - destinations.len() + 1
+        let selected_id = selected_route(s, matched)
+        v.div(.{ class: "map-labels" }) { mut v =>
+            line(mut v, "strong", if s.by_task { "Task" } else { "Model" })
+            line(mut v, "strong", "Connections")
+        }
+        v.div(.{ class: "route-map" }) { mut v =>
+            for i in 0..page.len() {
+                let model = page[i]
+                let pos = left + 2 * i
+                let name = matched[s.offset + i]
+                let current = name == selected_id
+                let selected = if current { "selected" } else { "" }
+                let source_key = "model-$name"
+                let source_class = "btn source start-$pos $selected"
+                v.el("button", .{ key: source_key, class: source_class, label: name, title: model }) { mut v =>
+                    v.attr("type", "button")
+                    v.attr("aria-pressed", if current { "true" } else { "false" })
+                    v.attr("data-variant", "outline")
+                    v.on_click(.Inspect(name.clone()))
+                    symbol(mut v, model_brand(model))
+                    v.span { mut v =>
+                        route_id(mut v, name)
+                        if s.by_task { line(mut v, "small", model) }
+                        else if steps[i].is_empty() { line(mut v, "small", "Unavailable") }
+                        else { line(mut v, "small", text_of(steps[i][0], "connection_id"), "mobile-destination") }
+                    }
+                }
+                if current {
+                    v.div(.{ class: "route-summary" }) { mut v =>
+                        line(mut v, "strong", model, "full-model")
+                        for (j, label) in [(0u64, "Primary"), (1u64, "Fallback")] {
+                            let value = if j < steps[i].len() { text_of(steps[i][j], "connection_id") } else { "None" }
+                            v.div(.{ class: if j == 0 { "legend" } else { "legend backup" } }) { mut v =>
+                                line(mut v, "small", label)
+                                line(mut v, "strong", value)
+                            }
+                        }
+                        action(mut v, "edit-route", "Edit route", .Edit("path", model.clone()), .{ variant: .Primary })
+                    }
+                }
+                for j in 0..std.num.min(2, steps[i].len()) {
+                    let id = text_of(steps[i][j], "connection_id")
+                    for k in 0..destinations.len() {
+                        if destinations[k] == id {
+                            let role = if j == 0 { "primary-link" } else { "backup" }
+                            wire(mut v, pos + 1, right + 2 * k + 1, "$role $selected")
+                        }
+                    }
+                }
+            }
+            for k in 0..destinations.len() {
+                let id = destinations[k]
+                let account = find_row(accounts, "id", id)
+                let position = right + 2 * k
+                let destination_class = "destination start-$position"
+                v.div(.{ class: destination_class, title: id }) { mut v =>
+                    symbol(mut v, provider_brand(text_of(account, "provider")))
+                    route_id(mut v, id)
+                    let state = text_of(account, "state")
+                    line(mut v, "small", state, "state $state")
+                }
+            }
+        }
+    }
+}
+
+priv fn connection_choice(mut v: web.View<Msg>, accounts: [std.json.Value], field: str, label: str, current: str, optional: bool) {
+    select_field(mut v, field, label) { mut v =>
+        if optional { v.el("option") { mut v => v.attr("value", ""); v.text("None") } }
+        else { v.attr("required", "") }
+        for c in accounts {
+            let id = text_of(c, "id")
+            v.el("option") { mut v =>
+                v.attr("value", id)
+                if id == current { v.attr("selected", "") }
+                v.text("$id · ${text_of(c, "billing")}")
+            }
+        }
+    }
+}
+
+priv fn path_editor(mut v: web.View<Msg>, id: str, models: [std.json.Value], accounts: [std.json.Value], paths: [std.json.Value]) {
+    let path = find_row(paths, "model", id)
+    let route = find_row(models, "model", id)
+    let steps = rows(route, "routes")
+    let first = if path.is_null() { text_of(route, "primary") } else { text_of(path, "first") }
+    let second = if path.is_null() && steps.len() > 1 { text_of(steps[1], "connection_id") } else { text_of(path, "second") }
+    let names = model_names(models)
+    for name in [id.clone(), text_of(path, "first_model"), text_of(path, "second_model")] {
+        if !name.is_empty() && !names.contains(name) { names.push(name.clone()) }
+    }
+    let editor_key = "path-$id"
+    v.section(.{ key: editor_key, class: "path-editor" }) { mut v =>
+        v.div(.{ class: "row" }) { mut v =>
+            line(mut v, "h2", "Route · $id")
+            action(mut v, "close", "Close", .Edit("", ""))
+        }
+        line(mut v, "p", "Applies to this model and its aliases. A custom route uses only these connections, in order. Check billing before switching providers.", "quiet")
+        form(mut v, "save_path", "Save route") { mut v =>
+            connection_choice(mut v, accounts, "first", "Primary connection", first, false)
+            choose(mut v, "first_model", "Destination model", names, if path.is_null() { id.clone() } else { text_of(path, "first_model") })
+            connection_choice(mut v, accounts, "second", "Fallback connection", second, true)
+            choose(mut v, "second_model", "Fallback model", names, if second.is_empty() || path.is_null() { id.clone() } else { text_of(path, "second_model") })
+            hidden(mut v, "model", id)
+        }
+        if !path.is_null() { action(mut v, "reset", "Restore automatic routing", .Run("clear_path", one_arg("model", id))) }
+        if !route.is_null() { graph(mut v, route) }
+    }
+}

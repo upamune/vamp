@@ -41,7 +41,7 @@ pub fn serve(state: ToolState, hub: vamp.store.Hub, auth: vamp.auth.AuthManager,
     }
 }
 
-priv fn header_lines(req: http.Request) -> [u8] from { req } {
+pub fn header_lines(req: http.Request) -> [u8] from { req } {
     let all = req.rx.view_of()
     let from = req.head.headers.off.to_u64()
     let to = from + req.head.headers.len.to_u64()

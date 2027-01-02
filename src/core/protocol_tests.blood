@@ -328,3 +328,23 @@ test "Gemini results resolve the first preceding call with that ID" {
     let missing = r#"{"model":"a/b","input":[{"type":"function_call_output","call_id":"a","output":"ok"},{"type":"function_call","call_id":"a","name":"late","arguments":"{}"}]}"#
     assert (try upstream_text(.OpenAiResponses, .GoogleGenAi, missing, "m")).err() == .Some(.Malformed("tool_call_id"))
 }
+
+test "effort defaults preserve client overrides and native request fields" {
+    for (protocol, body, key) in [
+        (WireProtocol.OpenAiChat, "{\"model\":\"m\",\"messages\":[],\"extra\":7}", "reasoning_effort"),
+        (.OpenAiResponses, "{\"model\":\"m\",\"input\":\"test\",\"reasoning\":{\"summary\":\"auto\"},\"extra\":7}", "reasoning.effort"),
+        (.GoogleGenAi, "{\"generationConfig\":{\"maxOutputTokens\":99},\"extra\":7}", "generationConfig.thinkingConfig.thinkingLevel"),
+        (.AnthropicMessages, "{\"model\":\"m\",\"messages\":[],\"max_tokens\":5000,\"extra\":7}", "output_config.effort"),
+    ] {
+        let info = inspect_text(protocol, body)?
+        info.default_effort = .Some(.High)
+        let out = upstream_body(protocol, protocol, body, info, "claude-opus-4-6")?
+        let v = std.json.Value.parse_bytes(out.view_of())?
+        assert json_at(v, key) == "\"high\"" && json_at(v, "extra") == "7"
+        if protocol is .OpenAiResponses { assert json_at(v, "reasoning.summary") == "\"auto\"" }
+        if protocol is .GoogleGenAi { assert json_at(v, "generationConfig.maxOutputTokens") == "99" }
+        info.default_effort = .Some(.Low)
+        let explicit = upstream_body(protocol, protocol, out.view_of(), info, "claude-opus-4-6")?
+        assert json_at(std.json.Value.parse_bytes(explicit.view_of())?, key) == "\"high\""
+    }
+}

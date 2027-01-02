@@ -246,7 +246,10 @@ pub fn AuthTokens.from_env(no_mcp: bool = false) -> AuthTokens needs { std.sys.E
 }
 
 /// 推論経路の検証。管理用トークンは受け付けない。
-pub fn AuthTokens.is_client(t: AuthTokens, candidate: str) -> bool { matches(t.client, candidate) }
+pub fn AuthTokens.is_client(t: AuthTokens, candidate: str) -> bool { !candidate.is_empty() && matches(t.client, candidate) }
+
+/// 推論専用モードでは共有トークンを環境からも読み取らない。
+pub fn AuthTokens.locked() -> AuthTokens { AuthTokens { client: std.Redacted.new(""), admin: .None } }
 
 /// 管理経路の検証。推論用トークンは受け付けない。
 pub fn AuthTokens.is_admin(t: AuthTokens, candidate: str) -> bool { t.admin is .Some(token) && matches(token, candidate) }

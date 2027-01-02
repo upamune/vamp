@@ -1,0 +1,58 @@
+namespace vamp.e2e
+
+test "Nexus uses native API paths, short model names and bearer auth" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
+        let ok = vamp.proxy.reply(200, CHAT_ANSWER)
+        with_gateway(Plan { key_plans: [.FireworksNexus], upstreams: [[ok, vamp.proxy.reply(200, "{\"object\":\"response\",\"output\":[]}"), vamp.proxy.reply(200, "{\"type\":\"message\",\"content\":[]}")]] }) { s, mocks, _ =>
+            assert vamp.proxy.status_of(ask(s, CHAT, CHAT_ASK.replace("test/m1", "fireworks/unlisted"))) == "404"
+            assert route_of(ask(s, CHAT, CHAT_ASK.replace("test/m1", "fireworks/auto"))) == "200 plan-0 fireworks/auto 0"
+            assert vamp.proxy.status_of(ask(s, "/v1/responses", "{\"model\":\"fireworks/glm-latest\",\"input\":\"private-prompt\"}")) == "200"
+            assert vamp.proxy.status_of(ask(s, "/v1/messages", CHAT_ASK.replace("test/m1", "fireworks/kimi-k3"))) == "200"
+            let paths = ["/v1/chat/completions", "/v1/responses", "/v1/messages"]
+            let models = ["auto", "glm-latest", "kimi-k3"]
+            let sent = mocks[0].requests()
+            assert sent.len() == 3
+            for i in 0..3 {
+                assert sent[i].starts_with("POST /inference${paths[i]} HTTP/1.1\r\n")
+                assert vamp.proxy.header_of(sent[i], "authorization") == "Bearer ${key_of(0)}"
+                assert vamp.proxy.header_of(sent[i], "x-api-key").is_empty() && !sent[i].contains(CLIENT)
+                assert text_at(vamp.proxy.body_of(sent[i]), "model") == models[i]
+            }
+        }?
+    }
+}
+
+test "RouterPlus Pass rejects paid tools and only sends the covered model" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
+        with_gateway(Plan { key_plans: [.RouterPlusPass], upstreams: [[vamp.proxy.reply(200, CHAT_ANSWER)]] }) { s, mocks, _ =>
+            let request = CHAT_ASK.replace("test/m1", vamp.core.PASS_MODEL)
+            assert vamp.proxy.status_of(ask(s, CHAT, CHAT_ASK.replace("test/m1", "routerplus/other"))) == "404"
+            for extra in ["\"tools\":[{\"type\":\"tako:search\"}]", "\"provider\":{}", "\"tools\":[{\"type\":\"function\",\"type\":\"parallel:search\"}]"] {
+                assert vamp.proxy.status_of(ask(s, CHAT, request.replace("\"messages\"", "$extra,\"messages\""))) == "400"
+            }
+            assert hits(mocks) == [0]
+            let fn_tool = "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"clock\"}}]"
+            let answer = ask(s, CHAT, request.replace("\"messages\"", "$fn_tool,\"messages\""))
+            assert vamp.proxy.status_of(answer) == "200"
+            let sent = mocks[0].requests()[0].clone()
+            assert sent.starts_with("POST /v1/chat/completions HTTP/1.1\r\n")
+            assert vamp.proxy.header_of(sent, "authorization") == "Bearer ${key_of(0)}"
+            assert text_at(vamp.proxy.body_of(sent), "model") == "deepseek/deepseek-v4.1-flash-1214"
+            assert sent.contains(fn_tool)
+        }?
+    }
+}
+
+test "a Pass quota error and cooldown cannot spill into a paid connection" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
+        let limit = vamp.proxy.reply_with(429, "{}", "retry-after: 120\r\n")
+        with_gateway(Plan { key_plans: [.RouterPlusPass], upstreams: [[limit], [vamp.proxy.reply(200, CHAT_ANSWER)]] }) { s, mocks, _ =>
+            let paid = tool(s, "add_connection", "{\"id\":\"paid\",\"provider\":\"test\",\"protocol\":\"openai-chat\",\"billing\":\"paid\",\"base_url\":\"${origin_of(s.ports[1])}\",\"allow_private_host\":true,\"credential_ref\":\"key-1\",\"routing_rule\":\"true\"}")
+            assert text_at(paid, "connection.id") == "paid"
+            let request = CHAT_ASK.replace("test/m1", vamp.core.PASS_MODEL)
+            assert vamp.proxy.status_of(ask(s, CHAT, request)) == "429"
+            assert vamp.proxy.status_of(ask(s, CHAT, request)) == "503"
+            assert hits(mocks) == [1, 0]
+        }?
+    }
+}

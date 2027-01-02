@@ -1,0 +1,48 @@
+/// Custom URL のモデル一覧は通常の CEL 許可リストとして保存する。
+/// 読み戻せるのは生成した正規形だけ。手書きの式の一部分から一覧を推測しない。
+namespace vamp.store
+
+priv fn custom_prefix(provider: str) -> str {
+    "provider == ${std.json.encode(provider)} && model_name in "
+}
+
+pub fn custom_rule(provider: str, models: [str]) -> str fails { RepoError } {
+    if !is_provider(provider) { fail .InvalidProvider }
+    if models.is_empty() || models.len() > 128 { fail .OutOfRange("models") }
+    let ids: Vec<str> = []
+    for name in models {
+        let full = "$provider/$name"
+        if !vamp.core.is_model_id(name) || !vamp.core.is_model_id(full) || ids.contains(name) { fail .OutOfRange("models") }
+        if vamp.core.catalog_canonical(full) is .Some(id) && id != full { fail .OutOfRange("models") }
+        ids.push(name.clone())
+    }
+    let rule = "${custom_prefix(provider)}${std.json.encode(ids)}"
+    if rule.len() > 4096 { fail .OutOfRange("models_size") }
+    rule
+}
+
+pub fn ConnectionSpec.custom_models(s: ConnectionSpec) -> Vec<str> {
+    if s.provider == "fireworks" || s.provider == "routerplus" { return [] }
+    if !(s.auth is .ApiKey) || s.keep_provider_prefix || !s.routing_rule.starts_with("provider == \"") { return [] }
+    let prefix = custom_prefix(s.provider)
+    if !s.routing_rule.starts_with(prefix) { return [] }
+    let models = std.json.decode<Vec<str>>(s.routing_rule[prefix.len()..]) ?? return []
+    let rule = custom_rule(s.provider, models) ?? return []
+    if rule == s.routing_rule { move models } else { [] }
+}
+
+/// 初回の CLI 登録。接続名の衝突などで失敗しても鍵だけを残さない。
+pub fn add_key_connection(v: Vault, spec: ConnectionSpec, secret: [u8], by: Stamp)
+    needs { sql.Db, std.sys.Random } fails { sql.Error, RepoError, VaultError } {
+    let _ = validate_spec(spec)?
+    let .Some(ref_id) = spec.credential_ref else { fail RepoError.CredentialMismatch }
+    let origin = (url_origin(spec.base_url) ?? fail RepoError.InvalidUrl).to_owned()
+    let key = CredentialSpec { ref_id: ref_id.clone(), provider: spec.provider.clone(), origin }
+    validate_credential(key)?
+    let sealed = v.seal(label_of(.ApiKey, key), secret)?
+    let preview = mask_secret(secret)
+    sql.tx_write { mut tx =>
+        insert_credential(tx, key, sealed, preview, by)?
+        insert_connection(tx, spec, .None, by)?
+    }?
+}

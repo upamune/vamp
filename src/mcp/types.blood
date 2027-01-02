@@ -273,6 +273,8 @@ pub struct RecentArgs {
 
 @derive(std.Json, std.JsonSchema)
 pub struct CredentialOut {
+    pub provider: str
+    pub origin: str
     pub ref_id: str
     pub kind: str
     /// Masked. The secret itself is never returned.
@@ -317,6 +319,7 @@ pub struct UsageOut {
 
 @derive(std.Json, std.JsonSchema)
 pub struct ConnectionOut {
+    pub custom_models: Vec<str>
     pub id: str
     pub provider: str
     pub protocol: str

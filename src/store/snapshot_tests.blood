@@ -383,3 +383,57 @@ test "alias revisions reload atomically and in-flight routes keep their original
         assert (try h.explain_route(RouteInput { model: "broken", ..input_of("", 1, 1) }, NOW + 5)) is .Err(_)
     }
 }
+
+test "service key reservations survive rotation and reject stale admissions" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(memory_options()), std.sys.Random.Live } {
+        add_paid(["a"], .None)?
+        let policy = vamp.core.KeyPolicy {
+            models: [MODEL], connections: ["a"], monthly_micros: 20, tpm: 100, rpm: 1, concurrent: 1
+        }
+        let token = issue_key("demo", policy, 1, stamp(0))?
+        let restricted = issue_key("tiny", vamp.core.KeyPolicy {
+            models: [MODEL], connections: ["a"], monthly_micros: 1000, tpm: 20
+        }, 1, stamp(0))?
+        assert try { update_connection(local_spec("a"), stamp(0))?; false } catch { RepoError.OutOfRange("key_in_use") => true, _ => ? }
+        assert try { remove_connection("a", stamp(0))?; false } catch { RepoError.OutOfRange("key_in_use") => true, _ => ? }
+        let k = authenticate_key(token, NOW)? ?? fail RepoError.NotFound
+        assert k.admit(NOW)?
+        assert !k.admit(NOW)?
+        let hub = Hub.open(NOW)?
+        defer hub.release()
+        assert hub.acquire_key(k)
+        assert !hub.acquire_key(k)
+        hub.release_key(k)
+        let route = start(hub, "", NOW)?
+        defer route.release()
+        let t = hub.dispatch(mut route, NOW)?
+        defer hub.cancel(move t, NOW)
+        let low = authenticate_key(restricted, NOW)? ?? fail RepoError.NotFound
+        assert low.admit(NOW)?
+        let first = low.reserve(t, MODEL, 10, 10, NOW)?
+        low.settle(first, .Some(0))
+        let throttled: Option<KeyHold> = try low.reserve(t, MODEL, 1, 1, NOW)
+        assert throttled.is_none()
+        let renewed = low.reserve(t, MODEL, 10, 10, NOW + MINUTE)?
+        low.settle(renewed, .Some(0))
+        let held = k.reserve(t, MODEL, 10, 10, NOW)?
+        let other: Option<KeyHold> = try k.reserve(t, MODEL, 10, 10, NOW)
+        assert other.is_none()
+        let next = rotate_key("demo", stamp(1))?
+        assert authenticate_key(token, NOW + 1)?.is_none()
+        assert authenticate_key(next, NOW + 86_400_000)?.is_none()
+        assert !k.admit(NOW + MINUTE)?
+        let second = authenticate_key(next, NOW + 1)? ?? fail RepoError.NotFound
+        assert !second.admit(NOW + 1)?
+        assert second.admit(NOW + MINUTE)?
+        assert list_keys(NOW)?[0].micros == 20
+        k.settle(held, .Some(5))
+        assert list_keys(NOW)?[0].micros == 5
+        let stale: Option<KeyHold> = try k.reserve(t, MODEL, 1, 1, NOW + MINUTE)
+        assert stale.is_none()
+        revoke_key("demo", stamp(MINUTE))?
+        assert authenticate_key(next, NOW + MINUTE)?.is_none()
+        assert !second.admit(NOW + 2 * MINUTE)?
+        assert list_keys(NOW)?[0].revoked
+    }
+}

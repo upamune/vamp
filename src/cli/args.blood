@@ -14,6 +14,8 @@ pub enum Command {
     Init { args: InitArgs }
     /// Run the gateway on a loopback address
     Serve { args: ServeArgs }
+    /// Issue, list, rotate or revoke inference keys
+    Key { args: KeyArgs }
     /// Register a subscription or an API key
     Login { args: LoginArgs }
     /// Import the logins of the Codex, Claude Code and Gemini CLIs
@@ -51,6 +53,10 @@ pub struct ServeArgs {
     pub workers: u64
     /// Disable MCP and start without an admin token
     pub no_mcp: bool = false
+    /// Only accept scoped keys on inference endpoints. No dashboard, MCP or shared tokens
+    pub inference_only: bool = false
+    /// Also run the isolated scoped-key listener on 127.0.0.1:8788 alongside local management
+    pub with_inference: bool = false
     /// Database file [default: ~/.config/vamp/vamp.db]
     pub db: Option<str>
     /// Master key file [default: ~/.config/vamp/master.key]
@@ -72,6 +78,12 @@ pub enum LoginCommand {
     Gemini { args: GeminiArgs }
     /// Gemini API key with AI Pro or Ultra credits, read from standard input
     GeminiKey { args: GeminiKeyArgs }
+    /// Fireworks Nexus API key from standard input. Auto may use your linked provider keys.
+    FireworksNexus { args: FireworksNexusArgs }
+    /// RouterPlus Pass API key from standard input. Turn off pay as you go in RouterPlus first.
+    RouterplusPass { args: RouterPlusPassArgs }
+    /// Register a compatible endpoint and its models. Reads an API key from standard input unless --no-auth is set.
+    CustomUrl { args: CustomUrlArgs }
     /// API key of any other provider, read from standard input
     ApiKey { args: ApiKeyArgs }
 }
@@ -144,6 +156,52 @@ pub struct GeminiKeyArgs {
     /// Database file [default: ~/.config/vamp/vamp.db]
     pub db: Option<str>
     /// Master key file [default: ~/.config/vamp/master.key]
+    pub key_file: Option<str>
+}
+
+@derive(cli.Command)
+pub struct FireworksNexusArgs {
+    /// Credential ID
+    @cli.Command(default: "fireworks-nexus")
+    pub id: str
+    /// Do not create a connection
+    pub no_connection: bool
+    /// Database file [default: ~/.config/vamp/vamp.db]
+    pub db: Option<str>
+    /// Master key file [default: ~/.config/vamp/master.key]
+    pub key_file: Option<str>
+}
+
+@derive(cli.Command)
+pub struct RouterPlusPassArgs {
+    /// Credential ID
+    @cli.Command(default: "routerplus-pass")
+    pub id: str
+    /// Do not create a connection
+    pub no_connection: bool
+    /// Database file [default: ~/.config/vamp/vamp.db]
+    pub db: Option<str>
+    /// Master key file [default: ~/.config/vamp/master.key]
+    pub key_file: Option<str>
+}
+
+@derive(cli.Command)
+pub struct CustomUrlArgs {
+    /// New connection ID and model prefix
+    pub id: str
+    /// HTTPS API base or loopback HTTP address
+    pub base_url: str
+    /// Upstream model ID. Repeat for several models
+    pub model: Vec<str>
+    /// openai-chat, openai-responses, anthropic-messages, google-genai
+    @cli.Command(default: "openai-chat")
+    pub protocol: str
+    /// paid, credits, subscription, free
+    @cli.Command(default: "paid")
+    pub billing: str
+    /// Skip the API key. Only for HTTP on 127.0.0.1 or [::1]
+    pub no_auth: bool = false
+    pub db: Option<str>
     pub key_file: Option<str>
 }
 
@@ -305,4 +363,55 @@ pub struct AliasRemoveArgs {
     pub db: Option<str>
     /// Master key file [default: ~/.config/vamp/master.key]
     pub key_file: Option<str>
+}
+
+@derive(cli.Command)
+pub struct KeyArgs { pub command: KeyCommand }
+
+@derive(cli.Command)
+pub enum KeyCommand {
+    /// Create a service key. The secret is printed once
+    Create { args: CreateKeyArgs }
+    /// Rotate the secret without changing expiry, scopes or counters
+    Rotate { args: NamedKeyArgs }
+    /// Permanently disable a key
+    Revoke { args: NamedKeyArgs }
+    /// Print public metadata and counters as JSON
+    List { args: KeyListArgs }
+}
+
+@derive(cli.Command)
+pub struct KeyListArgs { pub db: Option<str> }
+
+@derive(cli.Command)
+pub struct NamedKeyArgs { pub id: str, pub db: Option<str> }
+
+@derive(cli.Command)
+pub struct CreateKeyArgs {
+    /// Unique service name. Cannot be reused
+    pub id: str
+    /// Canonical provider/model to allow. Repeat to add more
+    pub model: Vec<str>
+    /// Allowed connection ID. Repeat to add more
+    pub connection: Vec<str>
+    /// Additional upstream ID for explicit model remaps
+    pub upstream: Vec<str>
+    /// Expiry in days, 1–365
+    @cli.Command(default: "30")
+    pub days: u64
+    /// Requests per UTC minute, including model listing
+    @cli.Command(default: "30")
+    pub rpm: u64
+    /// Reserved input and output tokens per UTC minute
+    @cli.Command(default: "100000")
+    pub tpm: u64
+    /// Maximum concurrent requests
+    @cli.Command(default: "2")
+    pub concurrent: u64
+    /// Monthly USD budget in cents. Zero disables paid and credit routes
+    @cli.Command(default: "0")
+    pub monthly_cents: u64
+    /// Permit paid fallback within this key's budget and the original account policy
+    pub allow_paid_fallback: bool
+    pub db: Option<str>
 }

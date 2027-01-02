@@ -42,6 +42,10 @@ pub fn run_tool(state: ToolState, hub: vamp.store.Hub, auth: vamp.auth.AuthManag
                 let _ = std.json.decode<NoArgs>(args)?
                 mcp.Tool.Result.structured(ConnectionsOut { connections: connections_view(hub, now)? })?
             }
+            "add_custom_url" | "edit_custom_url" if via_ui => {
+                let a = std.json.decode<CustomUrlArgs>(args)?
+                mcp.Tool.Result.structured(custom_tool(state, hub, a, name == "edit_custom_url", by)?)?
+            }
             "add_connection" => mcp.Tool.Result.structured(add_tool(state, hub, std.json.decode<AddConnectionArgs>(args)?, by)?)?
             "update_connection" => mcp.Tool.Result.structured(update_tool(state, hub, std.json.decode<UpdateConnectionArgs>(args)?, by)?)?
             "remove_connection" => {
@@ -62,6 +66,34 @@ pub fn run_tool(state: ToolState, hub: vamp.store.Hub, auth: vamp.auth.AuthManag
                 mcp.Tool.Result.structured(applied(hub, .Some(a.id.clone()), now)?)?
             }
             "set_routing_policy" => mcp.Tool.Result.structured(policy_tool(state, hub, std.json.decode<SetPolicyArgs>(args)?, by)?)?
+            "revoke_key" if via_ui => {
+                vamp.store.revoke_key(std.json.decode<RemoveConnectionArgs>(args)?.id, by)?
+                mcp.Tool.Result.structured(applied(hub, .None, now)?)?
+            }
+            "set_feature" if via_ui => {
+                let a = std.json.decode<FeatureArgs>(args)?
+                vamp.store.set_model_alias(a.alias, a.target_model, by, a.effort)?
+                mcp.Tool.Result.structured(AliasChangeOut { alias: move a.alias, config_version: hub.reload(now)? })?
+            }
+            "change_top" if via_ui => {
+                let a = std.json.decode<TopArgs>(args)?
+                vamp.store.change_top(a.model, a.action, a.effort ?? "auto", by)?
+                mcp.Tool.Result.structured(applied(hub, .None, now)?)?
+            }
+            "save_path" if via_ui => {
+                let p = std.json.decode<vamp.core.ModelPath>(args)?
+                if !p.valid() { fail refuse("Choose a primary route and a different connection for fallback.") }
+                let snap = hub.snapshot()
+                let allowed = snap.with { s => path_matches(s.table, p) }
+                std.sync.Shared.release(move snap)
+                if !allowed { fail refuse("Check the destination models, connection rules and paid fallback permission.") }
+                vamp.store.save_path(p, by)?
+                mcp.Tool.Result.structured(applied(hub, .None, now)?)?
+            }
+            "clear_path" if via_ui => {
+                vamp.store.clear_path(std.json.decode<ClearPathArgs>(args)?.model, by)?
+                mcp.Tool.Result.structured(applied(hub, .None, now)?)?
+            }
             "list_model_aliases" => {
                 let _ = std.json.decode<NoArgs>(args)?
                 mcp.Tool.Result.structured(ModelAliasesOut { aliases: vamp.store.list_model_aliases()? })?
@@ -102,6 +134,9 @@ pub fn run_tool(state: ToolState, hub: vamp.store.Hub, auth: vamp.auth.AuthManag
         // 項目名と期待した型だけで、送られた値は入らない。
         std.json.Bad { field, expected, .. } => fail refuse(if field is .Some(f) { "Invalid argument `$f`: expected $expected." } else { "Invalid arguments: expected $expected." })
         vamp.store.RepoError.NotFound if name == "remove_model_alias" => fail refuse("There is no such model alias.")
+        vamp.store.RepoError.OutOfRange("key_in_use") => fail refuse("Revoke API keys using this connection before editing or removing it.")
+        vamp.store.RepoError.OutOfRange("route_in_use") => fail refuse("Reset this connection’s custom routes in Model Routing before removing it.")
+        vamp.store.RepoError.OutOfRange("pin_limit") => fail refuse("Unpin a model first. You can pin up to 32 models.")
         vamp.store.RepoError.OutOfRange("alias") => fail refuse("Use 1–256 printable ASCII characters without leading or trailing spaces.")
         vamp.store.RepoError.OutOfRange("target_model") => fail refuse("Use a valid provider/model ID for the target.")
         vamp.store.RepoError.OutOfRange("model_aliases") => fail refuse("The model alias limit has been reached.")
@@ -156,6 +191,9 @@ priv fn add_tool(state: ToolState, hub: vamp.store.Hub, a: AddConnectionArgs, by
 priv fn update_tool(state: ToolState, hub: vamp.store.Hub, a: UpdateConnectionArgs, by: vamp.store.Stamp) -> ChangeOut needs { sql.Db } fails { sql.Error, vamp.store.RepoError, Refusal } {
     state.gate.with { mut _ =>
         let spec = vamp.store.get_connection(a.id)?.spec.clone()
+        if !spec.custom_models().is_empty() && (a.credential_ref.is_some() || a.base_url.is_some()) {
+            spec.allow_private_host = false
+        }
         if a.routing_rule is .Some(text) { spec.routing_rule = text.clone() }
         if a.billing is .Some(b) { spec.billing = billing_of(b) }
         if a.base_url is .Some(url) { spec.base_url = url.clone() }
@@ -315,14 +353,14 @@ priv fn vendor_name(v: vamp.auth.Vendor) -> str {
     }
 }
 
-/// OAuth の認証情報を使う接続。なければ、認証情報と同じ ID で提供元の全モデルを扱うものを作る。
+/// 認証情報に対応する接続がなければ、同じ ID でプランの既定の接続を作る。
 pub fn ensure_connection(auth: vamp.auth.AuthManager, plan: vamp.auth.Plan, ref_id: str, by: vamp.store.Stamp) -> str needs { sql.Db } fails { sql.Error, vamp.store.RepoError } {
     if vamp.store.connection_for_credential(ref_id)? is .Some(id) { return id.clone() }
     let vendor: Option<vamp.auth.Vendor> = match plan {
         .Codex => .Some(.Codex)
         .ClaudeOAuth => .Some(.Claude)
         .GeminiOAuth => .Some(.Gemini)
-        .ClaudeCli | .GeminiCredits => .None
+        .ClaudeCli | .GeminiCredits | .FireworksNexus | .RouterPlusPass => .None
     }
     let spec = vamp.auth.plan_connection(plan, ref_id, ref_id)
     if vendor is .Some(v) {
@@ -518,3 +556,21 @@ priv fn default_model(hub: vamp.store.Hub, id: str) -> str fails { Refusal } {
     }
     best ?? fail refuse("No catalog model matches this CEL rule. Give `model` as well.")
 }
+
+@derive(std.Json)
+priv struct TopArgs { pub model: str, pub action: str, pub effort: Option<str> = .None }
+
+@derive(std.Json)
+priv struct ClearPathArgs { pub model: str }
+
+/// 既定の入力で通る経路だけを保存する。送信時にも実際の条件で再判定する。
+priv fn path_matches(t: vamp.core.RoutingTable, p: vamp.core.ModelPath) -> bool {
+    let start = t.prepare_path(vamp.core.RouteRequest { model: p.model.clone() }, p)
+    let healthy = Vec.filled<vamp.core.AccountRuntime>(t.len(), vamp.core.AccountRuntime {})
+    let e = t.explain_session(healthy, start, p.model, .{}, 0)
+    if e.routes.is_empty() || e.routes[0].connection != p.first { return false }
+    p.second.is_empty() || (e.routes.len() == 2 && e.routes[1].connection == p.second)
+}
+
+@derive(std.Json)
+priv struct FeatureArgs { pub alias: str, pub target_model: str, pub effort: str }

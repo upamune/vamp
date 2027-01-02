@@ -1,0 +1,37 @@
+namespace vamp.cli
+
+priv fn manage_key(command: KeyCommand)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Problem } {
+    let db = match command {
+        .Create(a) => a.db.clone()
+        .Rotate(a) | .Revoke(a) => a.db.clone()
+        .List(a) => a.db.clone()
+    }
+    let path = paths_of(db, .None)?.db.clone()
+    prepare_existing(path)?
+    try {
+        provide { sql.sqlite.Open(path, vamp.store.open_options()) } {
+            vamp.store.configure_session()?
+            let by = stamp()
+            match command {
+                .Create(a) => {
+                    let policy = vamp.core.KeyPolicy {
+                        models: a.model.clone(), connections: a.connection.clone(), upstream: a.upstream.clone()
+                        rpm: a.rpm, tpm: a.tpm, concurrent: a.concurrent, monthly_micros: a.monthly_cents.saturating_mul(10_000)
+                        allow_paid_fallback: a.allow_paid_fallback
+                    }
+                    say(vamp.store.issue_key(a.id, policy, a.days, by)?)
+                }
+                .Rotate(a) => say(vamp.store.rotate_key(a.id, by)?)
+                .Revoke(a) => { vamp.store.revoke_key(a.id, by)?; say("Key revoked.") }
+                .List(_) => say(std.json.encode(vamp.store.list_keys(by.now_ms)?))
+            }
+        }
+    } catch {
+        vamp.store.RepoError.AlreadyExists => fail problem("Choose a new key ID. Revoked IDs cannot be reused.")
+        vamp.store.RepoError.InvalidId => fail problem("Choose a valid key ID.")
+        vamp.store.RepoError.NotFound => fail problem("No matching connection or active key.")
+        vamp.store.RepoError.OutOfRange(_) => fail problem("Specify --model provider/model and --connection ID. Check expiry, rate and budget limits.")
+        _ => fail problem("Could not complete the key operation.")
+    }
+}

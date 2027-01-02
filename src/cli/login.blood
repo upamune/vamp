@@ -5,7 +5,7 @@ namespace vamp.cli
 priv const MAX_INPUT: u64 = 16_384
 
 /// 登録を終えた認証情報。
-priv struct Registered { ref_id: str, plan: Option<vamp.auth.Plan> }
+priv struct Registered { ref_id: str, plan: Option<vamp.auth.Plan>, connected: bool = false }
 
 priv fn login(c: LoginCommand)
     needs {
@@ -17,6 +17,9 @@ priv fn login(c: LoginCommand)
         .ClaudeCli { args: a } => (a.db.clone(), a.key_file.clone(), !a.no_connection)
         .Gemini { args: a } => (a.db.clone(), a.key_file.clone(), !a.no_connection)
         .GeminiKey { args: a } => (a.db.clone(), a.key_file.clone(), !a.no_connection)
+        .FireworksNexus { args: a } => (a.db.clone(), a.key_file.clone(), !a.no_connection)
+        .RouterplusPass { args: a } => (a.db.clone(), a.key_file.clone(), !a.no_connection)
+        .CustomUrl { args: a } => (a.db.clone(), a.key_file.clone(), false)
         .ApiKey { args: a } => (a.db.clone(), a.key_file.clone(), false)
     }
     let p = paths_of(db, key_file)?
@@ -27,11 +30,15 @@ priv fn login(c: LoginCommand)
         provide { sql.sqlite.Open(p.db, vamp.store.open_options()), http.DnsLookup, http.tls.Live } {
             vamp.store.configure_session()?
             let done = register(auth, c)?
+            if done.connected {
+                say("Connection `${done.ref_id}` is ready. Use ${done.ref_id}/<model> or choose the model in Model Selector.")
+                return
+            }
             say("Stored the credential `${done.ref_id}`.")
             if done.plan is .Some(plan) && connect {
                 let id = vamp.mcp.ensure_connection(auth, plan, done.ref_id, stamp())?
                 say("Connection `$id` uses it.")
-            } else { say("Add a connection that uses it with the MCP tool `add_connection`.") }
+            } else { say("Choose Connections → Custom URL or use the MCP tool `add_connection`.") }
         }
     } catch {
         Problem { message } => fail Problem { message }
@@ -70,6 +77,39 @@ priv fn register(auth: vamp.auth.AuthManager, c: LoginCommand) -> Registered
             auth.register_gemini_key(a.id, move key, stamp()) catch { e => fail problem(vamp.mcp.login_problem(e)) }
             Registered { ref_id: a.id.clone(), plan: .Some(.GeminiCredits) }
         }
+        .FireworksNexus { args: a } => {
+            say("Nexus Auto may use linked provider keys. Check billing in Nexus before sending requests.")
+            register_key_plan(auth, .FireworksNexus, a.id, "Fireworks Nexus API key: ", "fw_")?
+        }
+        .RouterplusPass { args: a } => {
+            say("Turn off pay as you go in RouterPlus Billing > RouterPlus Pass. Use a Pass key without a routing policy or credit-only setting.")
+            register_key_plan(auth, .RouterPlusPass, a.id, "RouterPlus Pass API key: ", "tm_vk_")?
+        }
+        .CustomUrl { args: a } => {
+            let key_ref: Option<str> = if a.no_auth { .None } else { .Some(a.id.clone()) }
+            for model in a.model { if !vamp.core.is_model_id(model) { fail problem("Pass one valid upstream ID per --model.") } }
+            let custom = vamp.mcp.CustomUrlArgs {
+                id: a.id.clone(), base_url: a.base_url.clone(), protocol: a.protocol.clone(), billing: a.billing.clone()
+                models: std.text.join(a.model, "\n"), credential_ref: key_ref
+            }
+            let spec = custom.connection(a.id) catch { e => fail problem(e.message) }
+            try {
+                if a.no_auth { vamp.store.add_connection(spec, .None, stamp())? }
+                else {
+                    let key = read_secret("API key: ")?
+                    defer std.crypto.Secret.wipe(move key)
+                    if !vamp.store.is_token(key.expose_bytes()) { fail problem("Expected one API key without whitespace.") }
+                    auth.vault.with { mut v => vamp.store.add_key_connection(v, spec, key.expose_bytes(), stamp())? }
+                }
+            } catch {
+                Problem { message } => fail Problem { message }
+                vamp.store.RepoError.AlreadyExists => fail problem("This ID is in use. Choose a new ID or edit the existing connection in the dashboard.")
+                vamp.store.VaultError.EmptySecret => fail problem("No key was given.")
+                vamp.store.RepoError.InvalidRule(e) => fail problem(e.message)
+                _ => fail problem("Could not save the custom connection.")
+            }
+            Registered { ref_id: a.id.clone(), plan: .None, connected: true }
+        }
         .ApiKey { args: a } => {
             check_id(a.id)?
             let spec = vamp.store.CredentialSpec { ref_id: a.id.clone(), provider: a.provider.clone(), origin: a.origin.clone() }
@@ -85,6 +125,29 @@ priv fn register(auth: vamp.auth.AuthManager, c: LoginCommand) -> Registered
             Registered { ref_id: a.id.clone(), plan: .None }
         }
     }
+}
+
+/// キーはプランの固定オリジンにだけ紐付ける。登録時の外部通信はない。
+priv fn register_key_plan(auth: vamp.auth.AuthManager, plan: vamp.auth.Plan, id: str, prompt: str, prefix: str) -> Registered
+    needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Tty } fails { Problem } {
+    check_id(id)?
+    let connection = vamp.auth.plan_connection(plan, id, id)
+    let origin = (vamp.store.url_origin(connection.base_url) ?? fail problem("Invalid plan origin.")).to_owned()
+    let spec = vamp.store.CredentialSpec { ref_id: id.clone(), provider: connection.provider.clone(), origin }
+    let key = read_secret(prompt)?
+    if !valid_plan_key(key.expose_bytes(), prefix) {
+        std.crypto.Secret.wipe(move key)
+        fail problem("Expected a single API key beginning with `$prefix`.")
+    }
+    auth.register_api_key(spec, move key, stamp()) catch {
+        vamp.store.RepoError.CredentialMismatch => fail problem("This ID already belongs to another provider or origin.")
+        _ => fail problem("The credential could not be stored.")
+    }
+    Registered { ref_id: id.clone(), plan: .Some(plan) }
+}
+
+priv fn valid_plan_key(key: [u8], prefix: [u8]) -> bool {
+    key.len() > prefix.len() && key[..prefix.len()] == prefix && vamp.store.is_token(key)
 }
 
 /// 秘密値を入力させる前に確かめる。

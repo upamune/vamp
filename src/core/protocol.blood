@@ -37,6 +37,7 @@ pub struct RequestInfo {
     pub max_output_tokens: u64
     /// Chat Completions のストリームの最後に使用量のイベントを求めている。
     pub include_usage: bool = false
+    pub default_effort: Option<Effort> = .None
 }
 
 /// Gemini はモデル名とストリームの指定をパスに持つ。
@@ -78,7 +79,11 @@ pub fn inspect_request(protocol: WireProtocol, body: [u8], gemini: Option<Gemini
 /// 上流に送る本文。同じプロトコルならモデル名だけを差し替え、違えば変換する。
 pub fn upstream_body(client: WireProtocol, upstream: WireProtocol, body: [u8], info: RequestInfo, upstream_model: str) -> std.bytes.Bytes fails { ProtocolError } {
     try {
-        if client == upstream { passthrough_body(client, body, upstream_model)? } else {
+        if client == upstream {
+            let raw = passthrough_body(client, body, upstream_model)?
+            if info.default_effort is .Some(e) { native_effort(client, move raw, upstream_model, info.max_output_tokens, e)? }
+            else { move raw }
+        } else {
             convert_request(client, upstream, body, info, upstream_model)?
         }
     } catch {

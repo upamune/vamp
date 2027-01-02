@@ -68,6 +68,7 @@ priv fn convert_request(client: WireProtocol, upstream: WireProtocol, body: [u8]
         .GoogleGenAi => read_gemini(v)?
     }
     if chat.turns.is_empty() { fail ProtocolError.Malformed("messages") }
+    if chat.effort.is_none() && present(v, "thinking").is_none() { chat.effort = info.default_effort }
     chat.check_choice()?
     let w = std.json.Writer.with_capacity(body.len() + 256)
     match upstream {
@@ -1374,4 +1375,46 @@ priv fn write_gemini_turn(mut w: std.json.Writer, t: Turn, mut calls: Map<str, s
     }
     w.end_array()
     w.end_object()
+}
+
+/// 同一形式ではクライアントの推論設定と未知のフィールドをそのまま残す。
+priv fn native_effort(protocol: WireProtocol, move body: std.bytes.Bytes, model: str, max: u64, effort: Effort) -> std.bytes.Bytes fails { std.json.Bad } {
+    let root = std.json.Cursor.new(body.view_of())
+    let group = match protocol {
+        .OpenAiChat => "reasoning_effort"
+        .OpenAiResponses => "reasoning"
+        .AnthropicMessages => "output_config"
+        .GoogleGenAi => if root.opt_field("generation_config")?.is_some() { "generation_config" } else { "generationConfig" }
+    }
+    if root.opt_field("thinking")?.is_some() { return move body }
+    if root.opt_field(group)? is .Some(config) {
+        if protocol is .OpenAiChat || !(config.kind()? is .Object) { return move body }
+        for key in ["effort", "thinkingConfig", "thinking_config"] {
+            if config.opt_field(key)?.is_some() { return move body }
+        }
+        if protocol is .AnthropicMessages { return move body }
+    }
+    let w = std.json.Writer.with_capacity(body.len() + 128)
+    w.begin_object()
+    let fields = root
+    while fields.next_field()? is .Some(f) {
+        let name = f.key_str()?
+        if name != group { w.field_raw(name, text_of(f.value.raw()?))? }
+    }
+    if protocol is .OpenAiChat { w.field_str(group, openai_effort(effort)) }
+    else if protocol is .AnthropicMessages {
+        let _ = write_claude_effort(mut w, Chat { effort: .Some(effort) }, claude_rules(model), max)
+    } else {
+        w.key(group)
+        w.begin_object()
+        if root.opt_field(group)? is .Some(config) {
+            let children = config
+            while children.next_field()? is .Some(f) { w.field_raw(f.key_str()?, text_of(f.value.raw()?))? }
+        }
+        if protocol is .GoogleGenAi { write_gemini_effort(mut w, effort, base_name(model).to_owned()) }
+        else { w.field_str("effort", openai_effort(effort)) }
+        w.end_object()
+    }
+    w.end_object()
+    w.finish_bytes()
 }

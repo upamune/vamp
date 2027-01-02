@@ -26,7 +26,7 @@ priv fn bench_table() -> RoutingTable {
         })
     }
     let key = std.crypto.SipKey.from_bytes([7u8; 16])
-    RoutingTable.with_catalog(move list, [], key) ?? RoutingTable { connections: [], indices: Map.new(), aliases: std.SecureMap.with_key<str, str>(key) }
+    RoutingTable.with_catalog(move list, [], key) ?? RoutingTable { connections: [], indices: Map.new(), paths: std.SecureMap.with_key<str, ModelPath>(key), features: std.SecureMap.with_key<str, Effort>(key), aliases: std.SecureMap.with_key<str, str>(key) }
 }
 
 /// 先頭の 2 接続が停止中。主経路が定額なので、従量課金の 8 接続は除外される。

@@ -10,6 +10,8 @@ pub fn migrations() -> Vec<sql.Migration> {
     [
         sql.Migration { version: 1, name: "initial_schema", up: INITIAL_SCHEMA }
         sql.Migration { version: 2, name: "model_aliases", up: MODEL_ALIASES }
+        sql.Migration { version: 3, name: "model_preferences", up: MODEL_PREFERENCES }
+        sql.Migration { version: 4, name: "client_keys", up: CLIENT_KEYS }
     ]
 }
 
@@ -156,5 +158,43 @@ CREATE TABLE model_aliases(
     alias TEXT PRIMARY KEY NOT NULL,
     target_model TEXT NOT NULL,
     updated_at_ms INTEGER NOT NULL
+) STRICT;
+"
+
+priv const MODEL_PREFERENCES: str = r"
+CREATE TABLE feature_efforts(
+    alias TEXT PRIMARY KEY NOT NULL REFERENCES model_aliases(alias) ON DELETE CASCADE,
+    effort TEXT NOT NULL CHECK(effort IN ('low','medium','high'))
+) STRICT;
+CREATE TABLE top_models(
+    model TEXT PRIMARY KEY NOT NULL,
+    position INTEGER NOT NULL CHECK(position BETWEEN 0 AND 31),
+    effort TEXT NOT NULL CHECK(effort IN ('auto','low','medium','high'))
+) STRICT;
+CREATE TABLE model_paths(
+    model TEXT PRIMARY KEY NOT NULL,
+    first_id TEXT NOT NULL,
+    first_model TEXT NOT NULL,
+    second_id TEXT NOT NULL,
+    second_model TEXT NOT NULL
+) STRICT;
+"
+
+priv const CLIENT_KEYS: str = r"
+CREATE TABLE client_keys(
+    id TEXT PRIMARY KEY NOT NULL,
+    digest TEXT UNIQUE NOT NULL,
+    policy TEXT NOT NULL,
+    created_ms INTEGER NOT NULL,
+    expires_ms INTEGER NOT NULL,
+    revoked INTEGER NOT NULL DEFAULT 0 CHECK(revoked IN (0,1)),
+    last_ms INTEGER NOT NULL DEFAULT 0,
+    requests INTEGER NOT NULL DEFAULT 0,
+    minute INTEGER NOT NULL DEFAULT 0,
+    hits INTEGER NOT NULL DEFAULT 0,
+    tokens INTEGER NOT NULL DEFAULT 0,
+    month INTEGER NOT NULL DEFAULT 0,
+    micros INTEGER NOT NULL DEFAULT 0,
+    denied INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 "

@@ -69,6 +69,11 @@ pub struct RoutingTable {
     priv connections: Vec<Connection>
     priv indices: Map<str, u16>
     priv aliases: std.SecureMap<str, str>
+    priv paths: std.SecureMap<str, ModelPath>
+    priv features: std.SecureMap<str, Effort>
+    priv pins: Vec<Pin> = []
+    /// 有効な接続の許可リストから得た正規 ID。許可判定は常に CEL を通す。
+    priv custom_models: Vec<str> = []
     /// 組み込みカタログより優先する単価。
     priv catalog: Vec<CatalogEntry> = []
 }
@@ -134,6 +139,7 @@ pub struct RouteSession {
     priv phase: RoutePhase = .Selecting
     /// この接続だけを使う。管理者が接続を指定した疎通確認のため。
     priv only: Option<u16> = .None
+    priv fixed: bool = false
 }
 
 @derive(Copy, Eq, Show)
@@ -191,7 +197,7 @@ pub enum Exclusion {
 pub enum ModelError { Invalid, Unknown }
 
 /// `catalog` は、ユーザーが追加・上書きしたモデルの単価。モデル名の正規化には使わない。
-pub fn RoutingTable.with_catalog(move connections: Vec<Connection>, move catalog: Vec<CatalogEntry>, key: std.crypto.SipKey) -> RoutingTable fails { RoutingConfigError } {
+pub fn RoutingTable.with_catalog(move connections: Vec<Connection>, move catalog: Vec<CatalogEntry>, key: std.crypto.SipKey, move custom_models: Vec<str> = []) -> RoutingTable fails { RoutingConfigError } {
     if connections.len() > MAX_CONNECTIONS { fail .TooManyConnections }
     // 同じ優先度でも順序が入力に依存しないよう、ID で決着をつける。
     connections.sort_by { a, b => match a.priority.cmp(b.priority) { .Equal => a.id.cmp(b.id), order => order } }
@@ -203,7 +209,7 @@ pub fn RoutingTable.with_catalog(move connections: Vec<Connection>, move catalog
         if indices.lookup(c.id).is_some() { fail .DuplicateId(c.id.clone()) }
         indices.insert(c.id.clone(), i.to_u16())
     }
-    RoutingTable { connections, indices, catalog, aliases: std.SecureMap.with_key<str, str>(key) }
+    RoutingTable { connections, indices, catalog, custom_models, paths: std.SecureMap.with_key<str, ModelPath>(key), features: std.SecureMap.with_key<str, Effort>(key), aliases: std.SecureMap.with_key<str, str>(key) }
 }
 
 pub fn RoutingTable.len(t: RoutingTable) -> u64 { t.connections.len() }
@@ -251,6 +257,9 @@ pub fn RoutingTable.begin_explanation(t: RoutingTable, req: RouteRequest) -> Rou
 priv fn blocks_paid(c: Connection) -> bool { !(c.billing is .Paid) && !c.allow_paid_fallback }
 
 priv fn RoutingTable.prepare(t: RoutingTable, req: RouteRequest, only: Option<u16>, explain: bool) -> RouteSession {
+    if only.is_none() && !t.paths.is_empty() && t.paths.get_view(req.model) is .Some(path) {
+        return t.prepare_path(req, path)
+    }
     let targets = Vec.with_capacity<Option<RouteTarget>>(t.len())
     let input = activation(req)
     let matched = false
@@ -337,6 +346,9 @@ pub fn RouteSession.record_failure(mut s: RouteSession, auth: AuthKind, mut cool
 priv struct Pick { priv connection: u16, priv sticky: bool, priv load: Load }
 
 priv fn RoutingTable.select(t: RoutingTable, runtime: [AccountRuntime], s: RouteSession, selection: Selection, now_ms: u64) -> Option<Pick> {
+    if s.fixed && s.primary is .Some(i) && t.assess(runtime, s, i, now_ms) is .Eligible(load) {
+        return .Some(Pick { connection: i, sticky: false, load })
+    }
     if selection.sticky is .Some(i) && t.assess(runtime, s, i, now_ms) is .Eligible(load) {
         return .Some(Pick { connection: i, sticky: true, load })
     }
@@ -413,7 +425,7 @@ priv fn paid_exclusion(policy: PaidPolicy, index: u16, pricing: Option<ModelPric
 }
 
 /// 送信先と単価を同じ判定から作る。リマップ先の単価が不明なら元の単価では代用しない。
-priv fn RoutingTable.evaluate_target(t: RoutingTable, c: Connection, model: str, a: cel.Activation) -> Option<RouteTarget> {
+pub fn RoutingTable.evaluate_target(t: RoutingTable, c: Connection, model: str, a: cel.Activation) -> Option<RouteTarget> {
     let pricing = c.pricing
     let upstream_model = match evaluate_rule(c.routing_rule, a) {
         .Deny => return .None
@@ -549,15 +561,50 @@ pub fn RoutingTable.catalog_models(t: RoutingTable) -> Vec<str> {
         let id = "${entry.provider}/${entry.model}"
         if !t.aliases.contains(id) && t.serves(id) { ids.push(move id) }
     }
+    for id in t.additional_models() {
+        if !t.aliases.contains(id) && t.serves(id) { ids.push(id.clone()) }
+    }
+    for id in t.paths.keys_view() {
+        if !t.aliases.contains(id) && !ids.contains(id) && t.serves(id) { ids.push(id.clone()) }
+    }
     let names = [name.clone() for name in t.aliases.keys_view()]
     names.sort_by { a, b => a.cmp(b) }
     for name in names {
         if t.aliases.get_view(name) is .Some(target) && t.serves(target) { ids.push(name.clone()) }
     }
+    if !t.pins.is_empty() {
+        let ordered: Vec<str> = []
+        for pin in t.pins {
+            if ids.contains(pin.model) || (!t.aliases.contains(pin.model) && t.serves(pin.model)) { ordered.push(pin.model.clone()) }
+        }
+        for id in ids { if t.effort(id).is_none() { ordered.push(id.clone()) } }
+        return ordered
+    }
+    ids
+}
+
+/// 有効なプランと Custom URL のモデルを一覧に加える。従量単価は設定しない。
+priv fn RoutingTable.additional_models(t: RoutingTable) -> Vec<str> {
+    let nexus = false
+    let pass = false
+    let ids = t.custom_models.clone()
+    for c in t.connections {
+        if c.state is .Disabled { continue }
+        match c.key_plan() {
+            .FireworksNexus => nexus = true
+            .RouterPlusPass => pass = true
+            .Standard => {}
+        }
+    }
+    if nexus { for id in NEXUS_MODELS { ids.push(id.clone()) } }
+    if pass { ids.push(PASS_MODEL.clone()) }
     ids
 }
 
 priv fn RoutingTable.serves(t: RoutingTable, model: str) -> bool {
+    if !t.paths.is_empty() && t.paths.contains(model) {
+        return t.begin(RouteRequest { model: model.clone() }).primary.is_some()
+    }
     let .Some(a) = activation(RouteRequest { model: model.clone() }) else { return false }
     for c in t.connections {
         if !(c.state is .Disabled) && t.evaluate_target(c, model, a).is_some() { return true }
@@ -576,6 +623,20 @@ pub fn RoutingTable.build_routing_graph(t: RoutingTable, model: Option<str> = .N
     } else {
         for entry in CATALOG {
             let e = t.explain_route(healthy, RouteRequest { model: "${entry.provider}/${entry.model}" }, 0)
+            if e.primary.is_some() { graph.push(move e) }
+        }
+        let other = t.additional_models()
+        for key in t.aliases.keys_view() {
+            if t.aliases.get_view(key) is .Some(id) && catalog_canonical(id).is_none() && !other.contains(id) { other.push(id.to_owned()) }
+        }
+        for key in t.paths.keys_view() {
+            if catalog_canonical(key).is_none() && !other.contains(key) { other.push(key.clone()) }
+        }
+        for p in t.pins {
+            if catalog_canonical(p.model).is_none() && !other.contains(p.model) { other.push(p.model.clone()) }
+        }
+        for id in other {
+            let e = t.explain_route(healthy, RouteRequest { model: id.clone() }, 0)
             if e.primary.is_some() { graph.push(move e) }
         }
     }

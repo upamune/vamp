@@ -11,7 +11,11 @@ priv struct Overview {
     pub requests: Vec<RequestOut>
     pub limits: Vec<LimitStatusOut>
     pub aliases: Vec<vamp.store.ModelAlias>
+    pub pins: Vec<vamp.store.PinRow>
+    pub features: Vec<vamp.store.FeatureEffort>
+    pub paths: Vec<vamp.core.ModelPath>
     pub credentials: Vec<CredentialOut>
+    pub keys: Vec<vamp.store.KeyView>
 }
 
 priv fn overview(state: ToolState, hub: vamp.store.Hub) -> str
@@ -33,7 +37,7 @@ priv fn overview(state: ToolState, hub: vamp.store.Hub) -> str
     } else { usage_view(vamp.store.sum_usage(usage)?) }
     let today = usage_report(UsageArgs { period: .Today }, now)?
     std.json.encode(Overview {
-        at_ms: now, policy, aliases: vamp.store.list_model_aliases()?, credentials, connections, limits, month
+        at_ms: now, keys: vamp.store.list_keys(now)?, policy, features: vamp.store.feature_efforts()?, pins: vamp.store.top_models()?, paths: vamp.store.model_paths()?, aliases: vamp.store.list_model_aliases()?, credentials, connections, limits, month
         today: move today.total, requests: move recent.requests
     })
 }
@@ -65,9 +69,18 @@ priv fn asset(path: str, mut socket: http.Socket) needs { std.sys.Fs, std.sys.Ne
     let mime = match path {
         "/assets/blood-boot.min.js" | "/assets/blood-net.min.js" | "/assets/blood-motion.min.js" => "text/javascript"
         "/assets/vamp_ui.wasm" => "application/wasm"
-        "/assets/vamp-light.svg" | "/assets/vamp-dark.svg" => "image/svg+xml"
+        "/assets/vamp-light.svg" | "/assets/vamp-dark.svg" | "/assets/route.svg" | "/assets/route-fallback.svg" => "image/svg+xml"
         "/assets/idle.gif" => "image/gif"
-        "/assets/vamp.css" => "text/css"
+        "/assets/basecoat.min.css" | "/assets/vamp.css" => "text/css"
+        "/assets/mark.svg" | "/assets/anthropic.svg" | "/assets/claude.svg" => "image/svg+xml"
+        "/assets/codex.svg" | "/assets/deepseek.svg" | "/assets/fireworks.svg" => "image/svg+xml"
+        "/assets/gemini.svg" | "/assets/kimi.svg" | "/assets/nav-bar.svg" => "image/svg+xml"
+        "/assets/nav-base.svg" | "/assets/nav-bolt.svg" | "/assets/nav-code.svg" => "image/svg+xml"
+        "/assets/nav-cube.svg" | "/assets/nav-grid.svg" | "/assets/nav-key.svg" => "image/svg+xml"
+        "/assets/nav-layers.svg" | "/assets/nav-menu.svg" | "/assets/nav-power.svg" => "image/svg+xml"
+        "/assets/nav-review.svg" | "/assets/nav-route.svg" | "/assets/ollama.svg" => "image/svg+xml"
+        "/assets/openai.svg" | "/assets/qwen.svg" | "/assets/routerplus.svg" => "image/svg+xml"
+        "/assets/zai.svg" => "image/svg+xml"
         _ => return ui_error(mut socket, 404, "Unknown asset.")
     }
     let exe = std.sys.Fs.read_link("/proc/self/exe") ?? ""
@@ -82,7 +95,7 @@ priv fn allowed_action(name: str, args: str) -> bool {
             let a = std.json.decode<AddConnectionArgs>(args) ?? return false
             a.credential_ref.is_some()
         }
-        "update_connection" | "remove_connection" | "set_connection_state" | "set_priority"
+        "revoke_key" | "add_custom_url" | "edit_custom_url" | "set_feature" | "change_top" | "save_path" | "clear_path" | "update_connection" | "remove_connection" | "set_connection_state" | "set_priority"
         | "list_model_aliases" | "set_model_alias" | "remove_model_alias"
         | "set_account_limits" | "set_routing_policy" | "get_routing_graph" | "explain_route"
         | "check_access" | "get_usage" | "get_limits_status" | "get_recent_requests" | "list_connections"

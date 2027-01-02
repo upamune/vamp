@@ -28,15 +28,15 @@
 
 ---
 
-**vamp** is a personal LLM gateway for Linux x86\_64 written entirely in pure [Blood](https://github.com/anomalyco/blood) with zero native FFI. Point Claude Code, Codex CLI, T3 Code, or any OpenAI / Anthropic / Google SDK at `http://127.0.0.1:8787`, and route across your API keys and ChatGPT / Claude / Gemini subscriptions with automatic protocol translation, smart failover, flat-rate cost guardrails, and a built-in Streamable HTTP MCP server.
+**vamp** is a personal LLM gateway for Linux x86\_64 written entirely in pure [Blood](https://github.com/anomalyco/blood) with zero native FFI. Point Claude Code, Codex CLI, T3 Code, or any OpenAI / Anthropic / Google SDK at `http://127.0.0.1:8787`, and route across your API keys and ChatGPT, Claude, Gemini, Fireworks Nexus, or RouterPlus Pass subscriptions with automatic protocol translation, smart failover, flat-rate cost guardrails, and a built-in Streamable HTTP MCP server.
 
 > [!WARNING]
-> **Experimental project.** vamp uses Blood v0.0.30 on a real systems workload. Both upstream TLS 1.3 and at-rest AES-256-GCM encryption use unaudited pure-Blood implementations, and all verification so far has run against mock upstreams and dummy credentials. Keep it strictly on loopback, do not expose it behind a reverse proxy, and verify live provider behavior and subscription terms before relying on it.
+> **Experimental project.** vamp uses Blood v0.0.30 on a real systems workload. Both upstream TLS 1.3 and at-rest AES-256-GCM encryption use unaudited pure-Blood implementations, and all verification so far has run against mock upstreams and dummy credentials. Keep every listener on loopback. Never proxy the dashboard port. Verify provider behavior and subscription terms before relying on it.
 
 ## Highlights
 
 - **Four wire protocols, one gateway** — Accepts OpenAI Chat Completions (`/v1/chat/completions`), OpenAI Responses (`/v1/responses`), Anthropic Messages (`/v1/messages`), and Google GenAI (`/v1beta/models/...`). Same-protocol requests pass through with zero loss; cross-protocol requests translate cleanly in pure code, including tool use, reasoning effort, and SSE streaming.
-- **API keys and subscriptions side by side** — Mix multiple API keys (OpenAI, Anthropic, Google, OpenRouter, custom/local endpoints) with ChatGPT (`codex`), Claude (`setup-token` / isolated `claude` CLI bridge), and Gemini (AI Pro/Ultra credit keys / Code Assist OAuth) accounts under one routing table.
+- **API keys and subscriptions side by side** — Mix multiple API keys (OpenAI, Anthropic, Google, OpenRouter, custom/local endpoints) with ChatGPT (`codex`), Claude (`setup-token` / isolated `claude` CLI bridge), Gemini (AI Pro/Ultra credit keys / Code Assist OAuth), Fireworks Nexus, and RouterPlus Pass accounts under one routing table.
 - **Proven routing & failover primitives** — per-connection [CEL routing](#cel-routing), LiteLLM-style cooldowns (`429`/`402` instant cooldown, `5xx` sliding window, `401` single-flight OAuth refresh), Magpie selection modes (`order`, `smart`, `least-used`), and sticky sessions for prompt cache locality.
 - **Hard flat-rate protection** — Paid fallback policy is locked from the configured primary route *before* checking cooldowns, budgets, or stickiness (enforced at the type level and exhaustively model-checked). A cooled-down or exhausted subscription will never silently spill over to a pay-as-you-go API key unless you explicitly opt in.
 - **Built-in Streamable HTTP MCP server (`POST /mcp`)** — Dual-era support for MCP `2026-07-28` (stateless) and `2025-11-25` / `2025-06-18` (session handshake), exposing 20 tools and 4 resources so AI agents can manage routes, inspect cooldowns, run live health checks, and query usage.
@@ -133,6 +133,10 @@ If that command fails, isolation is enforced.
 
 Open [http://127.0.0.1:8787/](http://127.0.0.1:8787/) directly. The dashboard and `/api/ui/*` work without logging in or sending an admin token. Overview refreshes every 15 seconds. Manage priority and budgets, test a route without sending a request, review usage and metadata, or import a local CLI login. **Check access** sends a real request and can incur charges.
 
+- **Model Selector** pins up to 32 models at the front of `/v1/models`. Open **…** on a row and choose **Move up** or **Move down** to reorder it. Each pinned model has a reasoning default (Auto, Low, Medium, High). An explicit client setting wins, followed by the feature setting and then the pinned model setting. Auto inherits the next setting or the provider default. Support depends on the upstream model. Unpinning removes the default.
+- Assign `default`, `coding`, `review` or `quick` to a model and optionally set a different reasoning effort for each use. Send that name in the client’s `model` field. Clients control their own picker and new threads. Set the client's starting model to `default` to follow the dashboard. Custom aliases appear under Feature Models too.
+- **Model Routing** shows the first two destinations with healthy accounts and default inputs. Select a model or switch to **By task** to preview its primary and fallback. Use **Test route** to inspect exclusions or **Edit route** to change destinations. A saved route applies to the canonical model and all its aliases. It overrides global selection and stickiness with one primary and an optional fallback. Each destination still has to pass its own CEL rule, limits and billing checks. A disabled or unmatched primary closes the route. Use **Restore automatic routing** to return to the global policy before deleting a referenced connection.
+
 To run without configuring `VAMP_ADMIN_TOKEN`, disable MCP. After `vamp init`, with `VAMP_CLIENT_TOKEN` set for inference, run
 
 ```sh
@@ -140,9 +144,20 @@ make build
 ./build/vamp serve --no-mcp
 ```
 
-With MCP enabled, `vamp serve` still requires its separate admin token. Keep `assets/` next to the executable when installing. The build compiles the shared Blood views to native HTML and a WebAssembly island and copies the official [blood-web runtime](https://github.com/anomalyco/blood-web/tree/7455e0ebf55a8fe4691380ed100dc1eef2054687/js). No Node.js or external asset server is needed.
+With MCP enabled, `vamp serve` still requires its separate admin token. Keep `assets/` next to the executable when installing. The build compiles the shared Blood views to native HTML and a WebAssembly island and copies the official [blood-web runtime](https://github.com/anomalyco/blood-web/tree/7455e0ebf55a8fe4691380ed100dc1eef2054687/js). The shared components in `ui/components.blood` use [Basecoat](https://basecoatui.com/) CSS and local SVGs. No Node.js or external asset server is needed.
 
 Use a trusted, single-user machine. **Any local process can manage the gateway.** Keep the listener on loopback and avoid proxies, tunnels and port forwarding. The server validates Host and Origin and requires JSON, `X-Vamp-UI: 1` and a local fetch context for browser writes. Register keys with `vamp login` first. The browser selects a credential reference and sees only a masked preview.
+
+### Service API keys
+
+Give each client its own key with an expiry, allowed models and connections, rate limits and a monthly budget. Paid routes are disabled by default. For an existing `lab` connection, run
+
+```sh
+vamp key create --id amp --model lab/org/fast --connection lab --days 30
+vamp serve --inference-only --port 8788
+```
+
+Save the secret when it appears. Only the dedicated listener accepts it, with `Host: vamp-inference.invalid`. Use `vamp key list`, `vamp key rotate --id amp` or `vamp key revoke --id amp`. To run the local dashboard alongside this listener in a single process, use `vamp serve --with-inference`. See the [local smoke test and Cloudflare Tunnel template](deploy/README.md) for client setup, billing limits and required edge protections.
 
 ## Accounts & CLI
 
@@ -155,9 +170,48 @@ Use a trusted, single-user machine. **Any local process can manage the gateway.*
 | **Claude (CLI bridge)** | `vamp login claude-cli --config-dir <abs> --binary <abs>` | Runs an isolated `claude` process per request with a 3-var env allowlist (`PATH`, `HOME`, `CLAUDE_CONFIG_DIR`) |
 | **Gemini (OAuth)** | `vamp login gemini` | Requires your own `VAMP_GEMINI_CLIENT_ID` and `VAMP_GEMINI_CLIENT_SECRET` |
 | **Gemini (AI Pro/Ultra credits)** | `vamp login gemini-key` | Reads API key from stdin; billed as `credits` |
+| **Fireworks Nexus** | `vamp login fireworks-nexus` | Use a Nexus API key (`fw_…`) |
+| **RouterPlus Pass** | `vamp login routerplus-pass` | Use a Pass-eligible API key (`tm_vk_…`) |
 | **Import existing CLIs** | `vamp import` | Imports credentials from Codex, Claude Code, and Gemini CLI (filter with `--vendor`) |
 
 Each command also creates a ready-to-use connection. Pass `--id <name>` to register multiple accounts for the same provider.
+
+#### Fireworks Nexus and RouterPlus Pass
+
+Run the login command above and paste the key at the prompt. Both presets use `subscription` billing in vamp and disable fallback to paid connections by default. **Check billing with the provider first.** vamp cannot see your remaining allowance or stop charges made within the same account.
+
+- **[Fireworks Nexus](https://docs.fireworks.ai/nexus/apis-and-sdks)** forwards Chat Completions, Responses, and Messages to their native endpoints. Use `fireworks/auto` to let Nexus choose a model. [Auto can use linked provider keys](https://docs.fireworks.ai/nexus/llm-gateways) and incur charges. To pin an [open model](https://docs.fireworks.ai/nexus/open-models), use an ID such as `fireworks/kimi-k3`.
+- **[RouterPlus Pass](https://app.routerplus.com/docs/pricing)** covers `routerplus/deepseek-v4.1-flash-1214`. In **Billing → RouterPlus Pass**, turn off **Pay as you go** to avoid spending prepaid credit when your allowance runs out. Use a key without a routing policy and leave **Use credit only** off. vamp sends [Chat Completions](https://app.routerplus.com/docs/api-chat-completions) as `deepseek/deepseek-v4.1-flash-1214`, allows local function tools, and rejects server tools.
+
+Check the selected connection and upstream model locally, without sending a request:
+
+```sh
+vamp graph --model fireworks/auto --explain
+vamp graph --model routerplus/deepseek-v4.1-flash-1214 --explain
+```
+
+### Custom URL
+
+Use any compatible API without adding a provider preset. Run this on the gateway host and paste the key at the prompt.
+
+```sh
+vamp login custom-url --id lab --base-url https://api.example.com/proxy/v1 \
+  --model org/fast --model reasoning
+vamp graph --model lab/org/fast --explain
+```
+
+The default is `openai-chat` with `paid` billing. Other `--protocol` values are `openai-responses`, `anthropic-messages` and `google-genai`. Set `--billing` to match your account. The label does not change how the upstream bills you. Supply the API base including its version, or the full Chat, Responses or Messages endpoint. Leave keys, query parameters and fragments out of the URL.
+
+For a server on the same machine, HTTP and `--no-auth` are available on `127.0.0.1` and `[::1]`.
+
+```sh
+vamp login custom-url --id local --base-url http://127.0.0.1:11434/v1 \
+  --no-auth --billing free --model llama3:8b
+```
+
+In the dashboard, choose **+ Custom URL** from Connections, Model Selector or Model Routing. For HTTPS, first register a key with `vamp login api-key` below. Choose the key matching the exact origin and enter upstream model IDs, one per line. To change the list or URL path later, use **Connections → Edit**.
+
+Only the listed models can use this connection. They appear in both model views and `/v1/models` without a network probe. The prefix is the key's provider, or the connection ID for a keyless server. Sending `lab/org/fast` forwards `org/fast`. Each connection accepts up to 128 unique IDs within the 4,096-byte CEL rule limit. Replacing the generated allowlist with arbitrary CEL switches back to advanced configuration.
 
 ### API Keys
 
@@ -189,7 +243,7 @@ Supported `protocol` values: `openai-chat`, `openai-responses`, `anthropic-messa
 | --- | --- |
 | `vamp init` | Generate the `0600` master key and initialize SQLite (idempotent) |
 | `vamp serve` | Start the loopback gateway (`--addr 127.0.0.1`, `--port 8787`, `--workers 32`) |
-| `vamp login <kind>` | Register a subscription (`codex`, `claude`, `claude-cli`, `gemini`, `gemini-key`) or `api-key` |
+| `vamp login <kind>` | Register a `custom-url`, a subscription (`codex`, `claude`, `claude-cli`, `gemini`, `gemini-key`, `fireworks-nexus`, `routerplus-pass`) or `api-key` |
 | `vamp import` | Import logins from Codex, Claude Code, and Gemini CLIs |
 | `vamp status` | Inspect connections, limits, quota windows, and cooldowns |
 | `vamp usage` | Aggregate tokens, estimated micro-USD cost, cache hits, and errors (`--period`, `--by`) |
@@ -205,7 +259,7 @@ Use `$VAMP_CLIENT_TOKEN` for all inference clients. Models use canonical `provid
 
 ### Model Aliases
 
-Use **Routing → Model Aliases** in the local dashboard or run the following commands.
+Use **Model Routing → Routing settings → Model Aliases** in the local dashboard or run the following commands.
 
 ```sh
 vamp alias set "DeepSeek V4.1 Flash Latest" deepseek/deepseek-v4.1-flash
@@ -217,7 +271,23 @@ vamp alias remove deepseek-v4.1-flash-latest
 
 Send the exact alias in the JSON `model` field. Names are case-sensitive and take precedence over built-in short names and full IDs. Removing an override restores normal lookup. Each of up to 1,024 aliases accepts 1–256 printable ASCII bytes with no leading or trailing spaces. Use a path-safe name for Gemini URLs.
 
-Targets must be valid `provider/model` IDs. Resolution stops after one mapping. CEL, sticky sessions, cooldowns, usage records and `x-vamp-model` use the canonical ID. For example, `provider == "deepseek"` matches both names above. `GET /v1/models` lists each reachable alias once in name order after the catalog, using the same default CEL inputs.
+Targets must be valid `provider/model` IDs. Resolution stops after one mapping. CEL, sticky sessions, cooldowns, usage records and `x-vamp-model` use the canonical ID. For example, `provider == "deepseek"` matches both names above. `GET /v1/models` lists each reachable alias once in name order after pinned and catalog models, using the same default CEL inputs.
+
+<details>
+<summary>Example · use RouterPlus Pass first and Nexus second for DeepSeek</summary>
+
+In **Model Routing**, search for `routerplus/deepseek-v4.1-flash-1214` and select it. Choose **Edit route** and keep `routerplus-pass` as primary. Select `fireworks-nexus` for fallback and choose `fireworks/deepseek-v4p1-flash-1214` as its destination model. Save the route. The two providers use different IDs for the same model.
+
+```sh
+vamp alias set deepseek routerplus/deepseek-v4.1-flash-1214
+vamp alias set coding fireworks/auto
+vamp alias set review fireworks/kimi-k3
+vamp graph --model deepseek --explain
+```
+
+The client sends `deepseek`, `coding`, or `review` as its model. Check that the dry run lists Pass first and Nexus second. Both are subscription routes, so blocking paid fallback still allows the second account. Only enable this route if you are comfortable sending the request to either provider.
+
+</details>
 
 ### Claude Code
 
@@ -270,7 +340,7 @@ client = genai.Client(api_key="<VAMP_CLIENT_TOKEN>", http_options={"base_url": "
 
 ### CEL routing
 
-Set one `routing_rule` per connection in the dashboard or via `add_connection` / `update_connection`. vamp uses [upamune/cel-blood](https://github.com/upamune/cel-blood/tree/57be04e7a724234417bb0a12b63dce83fa66bc3d) with no host functions, capabilities or native FFI. Configuration writes validate the expression. Each snapshot compiles it once and reuses it for every request. Login and import default to a provider check such as `provider == "openai"`.
+Set one `routing_rule` per connection in the dashboard or via `add_connection` / `update_connection`. vamp uses [upamune/cel-blood](https://github.com/upamune/cel-blood/tree/57be04e7a724234417bb0a12b63dce83fa66bc3d) with no host functions, capabilities or native FFI. Configuration writes validate the expression. Each snapshot compiles it once and reuses it for every request. Most presets default to a provider check such as `provider == "openai"`. Nexus and Pass use model allowlists.
 
 | CEL variable | Type | Value |
 | --- | --- | --- |
@@ -293,7 +363,7 @@ Each row below is a complete expression.
 
 A boolean `true` keeps the normal upstream ID (the name alone unless `keep_provider_prefix` is set). A string or optional string supplies the exact upstream ID. False, empty, absent or unsafe values deny the connection. The checker also permits `dyn`, with the same runtime checks. Other result types, parse errors and type errors reject the configuration. Rules are limited to 4,096 UTF-8 bytes, 2,000 cost units, depth 32 and 64 comprehension iterations. Errors, unknown results and exhausted limits deny the connection. The chosen IDs, prices and paid fallback policy stay fixed across retries.
 
-`vamp graph` and `/v1/models` evaluate the built-in catalog with healthy accounts, OpenAI Chat, zero tokens, no streaming and no thread. Use `--model provider/model` to evaluate a specific ID, including a custom one. For a dry run with request attributes, use the dashboard, `explain_route` or the command below. The output limit defaults to 16,384 for a dry run. Add `--live` for the running gateway's current state.
+`vamp graph` and `/v1/models` evaluate the built-in catalog, plan models and configured custom models with healthy accounts, OpenAI Chat, zero tokens, no streaming and no thread. Use `--model provider/model` to evaluate a specific ID, including a custom one. For a dry run with request attributes, use the dashboard, `explain_route` or the command below. The output limit defaults to 16,384 for a dry run. Add `--live` for the running gateway's current state.
 
 ```sh
 vamp graph --explain --model anthropic/claude-opus-5-6 --protocol anthropic-messages \

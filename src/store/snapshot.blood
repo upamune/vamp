@@ -25,6 +25,7 @@ pub struct Snapshot {
 
 /// プロセスに 1 つ。タスク間で共有するため `linear` にはできないので、使い終えたら忘れずに `release` する。
 pub struct Hub {
+    priv inflight: std.sync.Mutex<Map<str, u64>>
     priv current: std.sync.Mutex<std.sync.Shared<Snapshot>>
     priv runtime: std.sync.Mutex<Runtime>
     /// 最後に読み込んだ版。読み込みを 1 つずつ行い、古い設定で上書きしないようにする。
@@ -44,6 +45,7 @@ pub fn Hub.open(now_ms: u64) -> Hub needs { sql.Db, std.sys.Random } fails { sql
     reconcile(mut runtime, data, now_ms)
     let models = data.table.catalog_models()
     Hub {
+        inflight: std.sync.Mutex.new(Map.new())
         current: std.sync.Mutex.new(std.sync.Shared.new(snapshot_of(move data, 1, move models)))
         runtime: std.sync.Mutex.new(move runtime)
         reload_gate: std.sync.Mutex.new(1)
@@ -56,7 +58,8 @@ pub fn Hub.open(now_ms: u64) -> Hub needs { sql.Db, std.sys.Random } fails { sql
 
 /// 残っている使用量は書かない。先に `close` と `flush` を済ませる。
 pub fn Hub.release(move h: Hub) {
-    let Hub { current, runtime, reload_gate, queue, wake, writer, .. } = move h
+    let Hub { inflight, current, runtime, reload_gate, queue, wake, writer, .. } = move h
+    let _ = std.sync.Mutex.into_inner(move inflight)
     std.sync.Shared.release(std.sync.Mutex.into_inner(move current))
     let _ = std.sync.Mutex.into_inner(move runtime)
     let _ = std.sync.Mutex.into_inner(move reload_gate)

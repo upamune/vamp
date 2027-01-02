@@ -1,29 +1,37 @@
 namespace dashboard
 
 priv fn routing(mut v: web.View<Msg>, s: State, data: std.json.Value) {
-    let p = get(data, "policy")
-    line(mut v, "h2", "Selection policy")
-    form(mut v, "set_routing_policy", "Save policy") { mut v =>
-        choose(mut v, "mode", "Selection", ["order", "smart", "least-used"], text_of(p, "mode"))
-        input(mut v, "allowed_fails", "Allowed failures · 1–8", text_of(p, "allowed_fails"), "number")
-        input(mut v, "cooldown_sec", "Cooldown · seconds", text_of(p, "cooldown_sec"), "number")
-        choose(mut v, "sticky_enabled", "Sticky sessions", ["true", "false"], text_of(p, "sticky_enabled"))
+    if s.editor == "dry" || !s.result.is_empty() {
+        v.div(.{ class: "row" }) { mut v =>
+            line(mut v, "h2", "Test route")
+            action(mut v, "close-test", "Close", .Edit("", ""))
+        }
+        line(mut v, "p", "Dry run only. No request is sent upstream.", "quiet")
+        form(mut v, "explain_route", "Run dry test") { mut v =>
+            input(mut v, "model", "Model · provider/model or alias", s.id)
+            choose(mut v, "protocol", "Client protocol", ["openai-chat", "openai-responses", "anthropic-messages", "google-genai"])
+            choose(mut v, "stream", "Streaming", ["false", "true"])
+            input(mut v, "input_tokens", "Estimated input tokens", "0", "number")
+            input(mut v, "max_output_tokens", "Maximum output tokens · optional", "", "number", false)
+            input(mut v, "thread_id", "Thread ID · optional", "", "text", false)
+        }
+        if !s.result.is_empty() { graph(mut v, json(s.result)) }
+        return
     }
-    model_aliases(mut v, s, data)
-    line(mut v, "h2", "Explain route")
-    form(mut v, "explain_route", "Run dry test") { mut v =>
-        input(mut v, "model", "Model · provider/model or alias")
-        choose(mut v, "protocol", "Client protocol", ["openai-chat", "openai-responses", "anthropic-messages", "google-genai"])
-        choose(mut v, "stream", "Streaming", ["false", "true"])
-        input(mut v, "input_tokens", "Estimated input tokens", "0", "number")
-        input(mut v, "max_output_tokens", "Maximum output tokens · optional", "", "number", false)
-        input(mut v, "thread_id", "Thread ID · optional", "", "text", false)
+    route_map(mut v, s, data)
+    if s.editor == "path" { return }
+    v.el("details", .{ class: "compact-disclosure" }) { mut v =>
+        line(mut v, "summary", "Routing settings")
+        let p = get(data, "policy")
+        line(mut v, "h2", "Selection policy")
+        form(mut v, "set_routing_policy", "Save policy") { mut v =>
+            choose(mut v, "mode", "Selection", ["order", "smart", "least-used"], text_of(p, "mode"))
+            input(mut v, "allowed_fails", "Allowed failures · 1–8", text_of(p, "allowed_fails"), "number")
+            input(mut v, "cooldown_sec", "Cooldown · seconds", text_of(p, "cooldown_sec"), "number")
+            choose(mut v, "sticky_enabled", "Sticky sessions", ["true", "false"], text_of(p, "sticky_enabled"))
+        }
+        model_aliases(mut v, s, data)
     }
-    if !s.result.is_empty() { graph(mut v, json(s.result)) }
-    line(mut v, "h2", "Routing graph")
-    let models = rows(json(s.graph), "models")
-    if models.is_empty() { line(mut v, "p", "No catalog routes match the default inputs. Use Explain route to test other CEL inputs.", "quiet") }
-    for model in models { graph(mut v, model) }
 }
 
 priv fn model_aliases(mut v: web.View<Msg>, s: State, data: std.json.Value) {
@@ -44,25 +52,25 @@ priv fn model_aliases(mut v: web.View<Msg>, s: State, data: std.json.Value) {
         }
         input(mut v, "target_model", "Target · provider/model", target, "text", true, "deepseek/deepseek-v4.1-flash")
     }
-    if editing { v.button("cancel-alias", "Cancel", .Edit("", "")) }
-    if aliases.is_empty() { return }
-    v.div(.{ class: "scroll aliases" }) { mut v =>
-        v.el("table") { mut v =>
-            table_head(mut v, ["Alias", "Target", "Actions"])
-            v.el("tbody") { mut v =>
-                for a in aliases {
-                    let name = text_of(a, "alias")
-                    v.el("tr", .{ key: name }) { mut v =>
-                        line(mut v, "td", name)
-                        line(mut v, "td", text_of(a, "target_model"))
-                        v.el("td") { mut v =>
-                            let edit_label = "Edit $name"
-                            let remove_label = "Remove $name"
-                            v.button("edit", "Edit", .Edit("alias", name.clone()), .{ label: edit_label })
-                            let w = std.json.Writer.new()
-                            w.object { mut w => w.field_str("alias", name) }
-                            v.button("remove", "Remove", .Run("remove_model_alias", w.finish()), .{ class: "danger", label: remove_label })
-                        }
+    if editing { action(mut v, "cancel-alias", "Cancel", .Edit("", "")) }
+    let page = alias_page(mut v, s, aliases, false)
+    if page.is_empty() { return }
+    data_table(mut v, "Model aliases") { mut v =>
+        table_head(mut v, ["Alias", "Target", "Actions"])
+        v.el("tbody") { mut v =>
+            for i in page {
+                let a = aliases[i]
+                let name = text_of(a, "alias")
+                v.el("tr", .{ key: name }) { mut v =>
+                    line(mut v, "td", name)
+                    line(mut v, "td", text_of(a, "target_model"))
+                    v.el("td") { mut v =>
+                        let edit_label = "Edit $name"
+                        let remove_label = "Remove $name"
+                        action(mut v, "edit", "Edit", .Edit("alias", name.clone()), .{ label: edit_label })
+                        let w = std.json.Writer.new()
+                        w.object { mut w => w.field_str("alias", name) }
+                        action(mut v, "remove", "Remove", .Run("remove_model_alias", w.finish()), .{ variant: .Danger, label: remove_label })
                     }
                 }
             }
@@ -80,8 +88,7 @@ priv fn graph(mut v: web.View<Msg>, model: std.json.Value) {
                     line(mut v, "strong", text_of(step, "connection_id"))
                     line(mut v, "small", text_of(step, "reason"))
                     line(mut v, "code", text_of(step, "upstream_model"))
-                    badge(mut v, text_of(step, "protocol"))
-                    badge(mut v, text_of(step, "billing"))
+                    line(mut v, "small", "${text_of(step, "protocol")} · ${text_of(step, "billing")}")
                 }
             }
         }
@@ -101,26 +108,38 @@ priv fn excluded(mut v: web.View<Msg>, model: std.json.Value) {
 }
 
 priv fn usage_view(mut v: web.View<Msg>, s: State, data: std.json.Value) {
-    v.div(.{ class: "row filters" }) { mut v =>
-        for (key, label) in [("today", "Today"), ("last_7_days", "Week"), ("this_month", "Month"), ("all", "All")] {
-            v.button(key, label, .Usage(key.clone(), s.group.clone()), .{ class: if key == s.period { "primary" } else { "" } })
+    form(mut v, "usage_filter", "Apply") { mut v =>
+        select_field(mut v, "period", "Period") { mut v =>
+            v.attr("required", "")
+            for (key, label) in [("today", "Today"), ("last_7_days", "Week"), ("this_month", "Month"), ("all", "All")] {
+                v.el("option") { mut v =>
+                    v.attr("value", key)
+                    if key == s.period { v.attr("selected", "") }
+                    v.text(label)
+                }
+            }
         }
-        for key in ["connection", "model"] {
-            v.button(key, "By $key", .Usage(s.period.clone(), key.clone()), .{ class: if key == s.group { "primary" } else { "" } })
+        select_field(mut v, "group_by", "Group by") { mut v =>
+            v.attr("required", "")
+            for (key, label) in [("connection", "Connection"), ("model", "Model")] {
+                v.el("option") { mut v =>
+                    v.attr("value", key)
+                    if key == s.group { v.attr("selected", "") }
+                    v.text(label)
+                }
+            }
         }
     }
     let report = json(s.result)
     let total = get(report, "total")
-    v.div(.{ class: "scroll" }) { mut v =>
-        v.el("table") { mut v =>
-            usage_head(mut v, s.group)
-            v.el("tbody") { mut v =>
-                for g in rows(report, "groups") { usage_row(mut v, text_of(g, "key"), get(g, "usage")) }
-                if !total.is_null() { usage_row(mut v, "Total", total) }
-            }
+    data_table(mut v, "Usage") { mut v =>
+        usage_head(mut v, s.group)
+        v.el("tbody") { mut v =>
+            for g in rows(report, "groups") { usage_row(mut v, text_of(g, "key"), get(g, "usage")) }
+            if !total.is_null() { usage_row(mut v, "Total", total) }
         }
     }
-    if count(total, "unpriced_requests") > 0 { line(mut v, "p", "Spend excludes ${count(total, "unpriced_requests")} unpriced requests.") }
+    if count(total, "unpriced_requests") > 0 { line(mut v, "p", "Spend excludes ${request_count(count(total, "unpriced_requests"), true)}.") }
     line(mut v, "h2", "Budgets and quotas")
     let accounts = rows(data, "limits")
     if accounts.is_empty() { line(mut v, "p", "Add a connection to track its limits.", "quiet") }
@@ -147,7 +166,7 @@ priv fn usage_view(mut v: web.View<Msg>, s: State, data: std.json.Value) {
 priv fn meter(mut v: web.View<Msg>, label: str, used: f64) {
     v.label { mut v =>
         v.text(label)
-        v.el("progress") { mut v => v.attr("value", "$used"); v.attr("max", "1") }
+        v.el("progress", .{ class: "progress" }) { mut v => v.attr("value", "$used"); v.attr("max", "1") }
     }
 }
 
@@ -155,13 +174,17 @@ priv fn subscriptions(mut v: web.View<Msg>, s: State) {
     let result = json(s.result)
     line(mut v, "h2", "Local CLI accounts")
     line(mut v, "p", "Importing creates a connection or refreshes a previous import. Credentials stay in the local vault.")
+    let found = std.json.decode<Vec<str>>(s.result) ?? []
     v.div(.{ class: "row" }) { mut v =>
-        v.button("discover", "Scan again", .Run("discover", "{}"))
-        let found = std.json.decode<Vec<str>>(s.result) ?? []
-        for vendor in ["codex", "claude", "gemini"] {
-            v.button(vendor, "Import $vendor", .Run("import_cli_subscriptions", "{\"vendors\":[\"$vendor\"]}"), .{ disabled: !found.contains(vendor) })
-        }
+        action(mut v, "discover", "Scan again", .Run("discover", "{}"))
         if result.is_array() && found.is_empty() { line(mut v, "small", "No local CLI accounts found.") }
+    }
+    for vendor in ["codex", "claude", "gemini"] {
+        if !found.contains(vendor) { continue }
+        v.div(.{ class: "vendor-line" }) { mut v =>
+            symbol(mut v, provider_brand(vendor))
+            action(mut v, vendor, "Import $vendor", .Run("import_cli_subscriptions", "{\"vendors\":[\"$vendor\"]}"))
+        }
     }
     for item in rows(result, "results") {
         line(mut v, "p", "${text_of(item, "vendor")} · ${text_of(item, "status")} ${text_of(item, "reason")}")

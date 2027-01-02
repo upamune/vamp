@@ -20,3 +20,6 @@
 *.key
 *.pem
 /credentials*.json
+
+# Local OpenCode provider configuration (may contain credentials)
+/opencode.json

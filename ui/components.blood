@@ -1,0 +1,146 @@
+namespace dashboard
+
+priv fn input(mut v: web.View<Msg>, name: str, label: str, value: str = "", kind: str = "text", required: bool = true, placeholder: str = "") {
+    v.label { mut v =>
+        v.text(label)
+        v.el(if kind == "textarea" { "textarea" } else { "input" }, .{ key: name, class: if kind == "textarea" { "textarea" } else { "input" } }) { mut v =>
+            v.attr("name", name)
+            v.attr("autocomplete", "off")
+            if kind != "textarea" { v.attr("type", kind) }
+            else if placeholder.is_empty() { v.attr("placeholder", "provider == 'openai' && input_tokens <= 100000") }
+            if !placeholder.is_empty() { v.attr("placeholder", placeholder) }
+            if required { v.attr("required", "") }
+            if kind == "number" { v.attr("min", "0"); v.attr("step", "any") }
+            v.value(value)
+        }
+    }
+}
+
+priv fn hidden(mut v: web.View<Msg>, name: str, value: str) {
+    v.el("input", .{ key: name }) { mut v => v.attr("type", "hidden"); v.attr("name", name); v.attr("value", value) }
+}
+
+priv fn select_field(mut v: web.View<Msg>, name: str, label: str, options: (mut web.View<Msg>) -> ()) {
+    v.label { mut v =>
+        v.text(label)
+        v.el("select", .{ key: name, class: "select" }) { mut v =>
+            v.attr("name", name)
+            options(mut v)
+        }
+    }
+}
+
+priv fn choose(mut v: web.View<Msg>, name: str, label: str, options: [str], current: str = "") {
+    select_field(mut v, name, label) { mut v =>
+        v.attr("required", "")
+        for opt in options {
+            v.el("option") { mut v =>
+                v.attr("value", opt)
+                if current == opt { v.attr("selected", "") }
+                v.text(if opt == "true" { "Enabled" } else if opt == "false" { "Disabled" } else { opt.clone() })
+            }
+        }
+    }
+}
+
+priv fn form(mut v: web.View<Msg>, name: str, button: str, body: (mut web.View<Msg>) -> ()) {
+    v.form(name, "/api/ui/$name", { move fields => .Submit(name.clone(), move fields) }) { mut v =>
+        body(mut v)
+        v.submit(button, .{ class: if name == "remove_connection" { "btn destructive" } else { "btn" } })
+    }
+}
+
+@derive(Copy, Eq)
+priv enum ActionStyle { Primary, Outline, Danger, Assignment }
+
+@derive(Copy)
+priv struct ActionOptions {
+    menu: view str = ""
+    variant: ActionStyle = .Outline
+    disabled: bool = false
+    label: view str = ""
+}
+
+priv fn action(mut v: web.View<Msg>, key: str, title: str, msg: Msg, o: ActionOptions = ActionOptions {}) {
+    let variant = if o.variant == .Danger { "destructive" } else if o.variant == .Primary { "primary" } else { "outline" }
+    let classes = if o.variant == .Assignment { "btn assign" } else { "btn" }
+    v.el("button", .{ key, class: classes, disabled: o.disabled, label: o.label }) { mut v =>
+        v.attr("type", "button")
+        v.attr("data-variant", variant)
+        if !o.menu.is_empty() { dismiss(mut v, o.menu) }
+        if !o.disabled { v.on_click(msg.clone()) }
+        v.text(title)
+    }
+}
+
+priv fn dismiss(mut v: web.View<Msg>, target: str) {
+    v.attr("popovertarget", target)
+    v.attr("popovertargetaction", "hide")
+}
+
+priv fn more_actions(mut v: web.View<Msg>, id: str, body: (mut web.View<Msg>, str) -> ()) {
+    let label = "More actions for $id"
+    let menu = "actions-$id"
+    v.div(.{ class: "more-actions" }) { mut v =>
+        v.el("button", .{ class: "btn", label }) { mut v =>
+            v.attr("type", "button")
+            v.attr("popovertarget", menu)
+            v.attr("data-variant", "outline")
+            v.text("…")
+        }
+        v.div(.{ class: "action-list" }) { mut v =>
+            v.attr("id", menu)
+            v.attr("popover", "auto")
+            body(mut v, menu)
+        }
+    }
+}
+
+priv fn request_count(n: u64, unpriced: bool = false) -> str {
+    let unit = if n == 1 { "request" } else { "requests" }
+    if unpriced { "$n unpriced $unit" } else { "$n $unit" }
+}
+
+/// Pick a local asset from the model family, never from an arbitrary path or host.
+priv fn model_brand(model: str) -> str {
+    let parts = model.split("/")
+    if parts.is_empty() { return "nav-cube" }
+    let name = parts[parts.len() - 1].ascii_lower_str()
+    for (prefix, icon) in [("deepseek", "deepseek"), ("kimi", "kimi"), ("glm", "zai"), ("qwen", "qwen"), ("claude", "claude"), ("gemini", "gemini"), ("gpt", "openai"), ("chatgpt", "openai")] {
+        if !name.starts_with(prefix) { continue }
+        if name.len() == prefix.len() { return icon.clone() }
+        let b = name.byte(prefix.len())
+        if (b >= '0' && b <= '9') || b == '-' || b == '.' || b == '_' || b == ':' || b == ' ' { return icon.clone() }
+    }
+    "nav-cube"
+}
+
+priv fn provider_brand(provider: str) -> str {
+    match provider {
+        "fireworks" | "fireworks-ai" => "fireworks"
+        "routerplus" => "routerplus"
+        "ollama" => "ollama"
+        "openai" => "openai"
+        "anthropic" => "anthropic"
+        "claude" => "claude"
+        "codex" => "codex"
+        "google" | "gemini" => "gemini"
+        _ => "nav-power"
+    }
+}
+
+priv fn symbol(mut v: web.View<Msg>, icon: str) {
+    let image_class = if icon.starts_with("nav-") || icon == "ollama" || icon == "anthropic" || icon == "zai" || icon == "openai" || icon == "kimi" { "symbol mono-icon" } else { "symbol" }
+    v.el("img", .{ class: image_class, decorative: true }) { mut v =>
+        v.attr("src", "/assets/$icon.svg")
+        v.attr("alt", "◇")
+        v.attr("width", "20")
+        v.attr("height", "20")
+    }
+}
+
+priv fn data_table(mut v: web.View<Msg>, label: str, body: (mut web.View<Msg>) -> ()) {
+    v.div(.{ class: "table-container", role: "region", label }) { mut v =>
+        v.el("table", .{ class: "table", label }) { mut v => body(mut v) }
+    }
+}

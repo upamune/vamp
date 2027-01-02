@@ -1,0 +1,69 @@
+namespace vamp.mcp
+
+/// URL を登録しても、モデルの探索や疎通確認は行わない。
+pub fn CustomUrlArgs.connection(a: CustomUrlArgs, provider: str)
+    -> vamp.store.ConnectionSpec fails { Refusal } {
+    if !vamp.store.is_ref_id(a.id) { fail refuse("Use letters, digits, dashes, underscores or dots for the ID. Start with a letter or digit.") }
+    let wire = vamp.store.protocol_from(a.protocol) ?? fail refuse("Choose a supported wire protocol.")
+    let rate = vamp.store.billing_from(a.billing) ?? fail refuse("Choose a billing type.")
+    let .Some(origin) = vamp.store.url_origin(a.base_url) else { fail refuse("Use a base URL without credentials, query parameters or a fragment.") }
+    let local = is_local_origin(origin) && !origin.starts_with("http://localhost")
+    if !local && (!a.base_url.starts_with("https://") || a.credential_ref.is_none()) {
+        fail refuse("Use HTTPS with a registered API key, or HTTP on 127.0.0.1 or [::1].")
+    }
+    if origin == vamp.core.CLAUDE_CLI_ORIGIN || !(vamp.core.backend_of(wire, a.base_url) is .Standard) {
+        fail refuse("This address is reserved for subscription login. Use a standard API endpoint.")
+    }
+    if provider == "fireworks" || provider == "routerplus" { fail refuse("Use the plan login or register a key with a different provider ID.") }
+    if a.models.len() > 4096 { fail refuse("The model list exceeds 4096 bytes.") }
+    let models: Vec<str> = []
+    for raw in a.models.replace(",", "\n").split("\n") {
+        let name = raw.trim()
+        if !name.is_empty() { models.push(move name) }
+    }
+    let rule = vamp.store.custom_rule(provider, models) catch {
+        vamp.store.RepoError.OutOfRange("models_size") => fail refuse("The model list exceeds the 4096-byte rule limit. Use fewer IDs.")
+        _ => fail refuse("Enter 1–128 distinct upstream model IDs. Use canonical IDs without spaces or path traversal.")
+    }
+    vamp.store.ConnectionSpec {
+        id: a.id.clone(), provider: provider.clone(), protocol: wire, billing: rate, base_url: a.base_url.clone()
+        credential_ref: a.credential_ref.clone(), routing_rule: move rule, allow_private_host: local
+    }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct CustomUrlArgs {
+    pub id: str
+    pub base_url: str
+    pub protocol: str
+    pub billing: str
+    pub credential_ref: Option<str> = .None
+    pub models: str
+}
+
+priv fn custom_tool(state: ToolState, hub: vamp.store.Hub, a: CustomUrlArgs, edit: bool, by: vamp.store.Stamp)
+    -> ChangeOut needs { sql.Db } fails { sql.Error, vamp.store.RepoError, Refusal } {
+    state.gate.with { mut _ =>
+        let provider = a.id.clone()
+        if a.credential_ref is .Some(ref_id) {
+            let .Some(k) = vamp.store.credential_info(ref_id)? else { fail vamp.store.RepoError.NotFound }
+            if k.kind != "api_key" { fail vamp.store.RepoError.CredentialMismatch }
+            provider = k.provider.clone()
+        }
+        let spec = a.connection(provider)?
+        if edit {
+            let old = vamp.store.get_connection(a.id)?.spec.clone()
+            if old.custom_models().is_empty() || old.provider != provider || old.credential_ref != a.credential_ref {
+                fail refuse("This connection has changed. Reload Connections and try again.")
+            }
+            spec.pricing = old.pricing
+            spec.allow_paid_fallback = old.allow_paid_fallback
+            spec.max_cost_multiplier_permille = old.max_cost_multiplier_permille
+            vamp.store.update_connection(spec, by)?
+        } else {
+            vamp.store.add_connection(spec, .None, by)?
+        }
+    }
+    applied(hub, .Some(a.id.clone()), by.now_ms)?
+}

@@ -1,0 +1,145 @@
+/// Cloudflare Tunnel が転送する推論専用の入口。Host はトンネル側で固定する。
+namespace vamp.proxy
+
+priv fn scoped_token(lines: [u8]) -> Option<str> {
+    let token: Option<str> = .None
+    for name in ["authorization", "x-api-key", "x-goog-api-key"] {
+        match vamp.mcp.find_header(lines, name) {
+            .Absent => {}
+            .Bad => return .None
+            .One(value) => {
+                if token.is_some() { return .None }
+                if name == "authorization" {
+                    if !value.starts_with("Bearer ") { return .None }
+                    token = .Some(value[7..].clone())
+                } else { token = .Some(value.clone()) }
+            }
+        }
+    }
+    token
+}
+
+priv fn scoped_error(mut socket: http.Socket, status: u16, message: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let _ = send_error_reply(mut socket, .OpenAiChat, status, message, RouteHeaders {})
+}
+
+priv fn serve_scoped(mut socket: http.Socket, req: http.Request, endpoint: Endpoint, timeouts: Timeouts, hub: vamp.store.Hub)
+    needs { sql.Db, AuthProvider, http.HostLookup, http.Tls, tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let lines = vamp.mcp.header_lines(req)
+    let h = vamp.mcp.read_headers(lines)
+    if !(endpoint is .Infer { .. } | .Models) || h.host != .One("vamp-inference.invalid") || !(h.origin is .Absent) {
+        return scoped_error(mut socket, 404, "Unknown path.")
+    }
+    let query = std.text.from_utf8_slice(req.query()) ?? "invalid"
+    let streaming = endpoint is .Infer { gemini: .Some(g), .. } && g.stream
+    if query != (if streaming { "alt=sse" } else { "" }) || !(vamp.mcp.find_header(lines, "content-encoding") is .Absent) {
+        return scoped_error(mut socket, 400, "Unsupported request.")
+    }
+    let now = vamp.store.now_ms()
+    let token = scoped_token(lines) ?? return scoped_error(mut socket, 401, "Invalid API key.")
+    let access = vamp.store.authenticate_key(token, now) ?? return scoped_error(mut socket, 503, "Unavailable.")
+    let .Some(k) = access else { return scoped_error(mut socket, 401, "Invalid API key.") }
+    if !(k.admit(now) ?? false) || !hub.acquire_key(k) {
+        k.denied()
+        return scoped_error(mut socket, 429, "Key limit reached.")
+    }
+    defer hub.release_key(k)
+    if endpoint is .Infer { protocol, gemini } {
+        if !vamp.mcp.is_json(h) { return scoped_error(mut socket, 415, "Use application/json.") }
+        execute(hub, mut socket, req, Inference { protocol, gemini: gemini.clone() }, timeouts, access)
+        return
+    }
+    if !req.body_bytes().is_empty() { return scoped_error(mut socket, 400, "Unexpected body.") }
+    let s = hub.snapshot()
+    defer std.sync.Shared.release(move s)
+    let body = s.with { snap =>
+        let ids: Vec<str> = []
+        for id in snap.models {
+            if k.policy.models.contains(id) && (try snap.table.resolve_model(id)) == .Ok(id.clone()) { ids.push(id.clone()) }
+        }
+        encode_models(ids, snap.table)
+    }
+    let _ = send_body(mut socket, 200, "application/json", body, RouteHeaders {})
+}
+
+/// 複数生成、別プロバイダーへの指示、上流の有料ツールは外部キーからは扱わない。
+priv fn safe_payload(body: [u8], protocol: vamp.core.WireProtocol, bounded: bool) -> bool {
+    check_payload(std.json.Cursor.new(body), protocol, bounded) ?? false
+}
+
+priv fn check_payload(root: std.json.Cursor, protocol: vamp.core.WireProtocol, bounded: bool) -> bool fails { std.json.Bad } {
+    let c = root
+    let limit = false
+    let seen: Vec<str> = []
+    while c.next_field()? is .Some(f) {
+        let name = f.key_str()?
+        if seen.len() >= 128 || seen.contains(name) { return false }
+        seen.push(name.clone())
+        match name {
+            "model" => if protocol is .GoogleGenAi { return false }
+            "n" => if f.value.as_u64()? != 1 { return false }
+            "max_tokens" | "max_completion_tokens" | "max_output_tokens" => {
+                if limit || f.value.as_u64()? == 0 { return false }
+                limit = match protocol {
+                    .OpenAiChat => name != "max_output_tokens"
+                    .AnthropicMessages => name == "max_tokens"
+                    .OpenAiResponses => name == "max_output_tokens"
+                    .GoogleGenAi => false
+                }
+                if !limit { return false }
+            }
+            "generationConfig" | "generation_config" => {
+                if !(protocol is .GoogleGenAi) || seen.contains("generationConfig") && seen.contains("generation_config") { return false }
+                let gen = f.value
+                while gen.next_field()? is .Some(field) {
+                    let key = field.key_str()?
+                    match key {
+                        "maxOutputTokens" | "max_output_tokens" => {
+                            if limit || field.value.as_u64()? == 0 || field.value.as_u64()? > 65_536 { return false }
+                            limit = true
+                        }
+                        "candidateCount" | "candidate_count" => if field.value.as_u64()? != 1 { return false }
+                        "temperature" | "topP" | "topK" | "stopSequences" | "responseMimeType" | "responseSchema" | "thinkingConfig" => {}
+                        _ => return false
+                    }
+                }
+            }
+            "tools" => {
+                let tools = f.value
+                while tools.next_elem()? is .Some(tool) {
+                    let fields = tool
+                    let function = false
+                    while fields.next_field()? is .Some(field) {
+                        let key = field.key_str()?
+                        if key.eq_ignore_ascii_case("type") {
+                            if key != "type" || function || field.value.as_str()? != "function" { return false }
+                            function = true
+                        }
+                        if protocol is .AnthropicMessages && key != "name" && key != "description" && key != "input_schema" && key != "cache_control" { return false }
+                    }
+                    if !(protocol is .AnthropicMessages) && !function { return false }
+                }
+            }
+            "stream" | "stream_options" | "messages" | "input" | "instructions" | "system" | "contents" | "systemInstruction"
+            | "temperature" | "top_p" | "top_k" | "stop" | "stop_sequences" | "seed" | "frequency_penalty" | "presence_penalty"
+            | "tool_choice" | "parallel_tool_calls" | "reasoning" | "reasoning_effort" | "thinking" | "text" | "response_format"
+            | "metadata" | "user" | "cache_control" | "safetySettings" | "output_config" => {}
+            "store" => if f.value.as_bool()? { return false }
+            _ => return false
+        }
+    }
+    !bounded || limit
+}
+
+@derive(Copy)
+priv enum KeyRefusal { Quota, Policy, Unavailable }
+
+priv fn reserve_scoped(k: vamp.store.KeyAccess, t: vamp.store.Ticket, model: str, info: vamp.core.RequestInfo, now: u64)
+    -> vamp.store.KeyHold needs { sql.Db } fails { KeyRefusal } {
+    if vamp.core.backend_of(t.target.protocol, t.target.base_url) is .ClaudeCli { fail .Policy }
+    try { k.reserve(t, model, info.input_tokens, info.max_output_tokens, now)? } catch {
+        vamp.store.RepoError.OutOfRange("quota") => fail KeyRefusal.Quota
+        vamp.store.RepoError.OutOfRange(_) => fail KeyRefusal.Policy
+        _ => fail KeyRefusal.Unavailable
+    }
+}

@@ -56,6 +56,7 @@ pub linear struct ActiveRoute {
     priv request: vamp.core.RouteRequest
     priv selection: vamp.core.Selection
     priv session: vamp.core.RouteSession
+    pub default_effort: Option<vamp.core.Effort>
 }
 
 /// 1 回の送信の予約と、その送信先。
@@ -80,6 +81,7 @@ pub struct Target {
     pub auth: vamp.core.AuthKind
     pub credential_ref: Option<str>
     pub allow_private_host: bool
+    pub key_plan: vamp.core.KeyPlan = .Standard
 }
 
 /// 失敗を記録した後の動作。
@@ -128,8 +130,10 @@ priv fn Hub.start_route(h: Hub, move input: RouteInput, now_ms: u64, explain: bo
     let snapshot = h.snapshot()
     errdefer std.sync.Shared.release(move snapshot)
     let resolved = snapshot.with { s => try s.table.resolve_model(input.model) }
+    let model = match move resolved { .Ok(id) => id, .Err(e) => fail e }
+    let default_effort = snapshot.with { s => s.table.default_effort(input.model, model) }
     let request = vamp.core.RouteRequest {
-        model: match move resolved { .Ok(id) => id, .Err(e) => fail e }
+        model: move model
         thread: move input.thread
         protocol: input.protocol
         stream: input.stream
@@ -155,7 +159,7 @@ priv fn Hub.start_route(h: Hub, move input: RouteInput, now_ms: u64, explain: bo
             sticky: if bound is .Some(id) { s.table.index_of(id) } else { .None }
         }
     }
-    ActiveRoute { snapshot: move snapshot, request: move request, selection, session: move session }
+    ActiveRoute { snapshot: move snapshot, request: move request, selection, session: move session, default_effort }
 }
 
 pub fn ActiveRoute.release(move route: ActiveRoute) {
@@ -195,7 +199,10 @@ pub fn Hub.dispatch(h: Hub, mut route: ActiveRoute, now_ms: u64) -> Ticket fails
         h.runtime.with { mut r => try next_ticket(mut r, s, route.request.model, route.selection, mut route.session, now_ms) }
     }
     match move picked {
-        .Ok(ticket) => ticket
+        .Ok(ticket) => {
+            ticket.target.protocol = ticket.target.key_plan.wire(ticket.target.protocol, route.request.protocol)
+            move ticket
+        }
         .Err(stop) => fail stop
     }
 }
@@ -459,6 +466,7 @@ priv fn target_of(s: Snapshot, index: u16, c: vamp.core.Connection, upstream: st
         base_url: m.base_url.clone()
         upstream_model: upstream.clone()
         protocol: c.protocol
+        key_plan: c.key_plan()
         auth: c.auth
         credential_ref: m.credential_ref.clone()
         allow_private_host: m.allow_private_host

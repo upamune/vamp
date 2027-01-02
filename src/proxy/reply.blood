@@ -9,6 +9,8 @@ priv const WRITE_TIMEOUT_NS: u64 = 30_000_000_000
 pub struct RouteHeaders { pub connection_id: str = "", pub model: str = "", pub fallback_count: u8 = 0 }
 
 priv fn RouteHeaders.write(h: RouteHeaders, w: http.ResponseWriter, mut tx: std.bytes.Bytes) {
+    let _ = w.header(mut tx, "cache-control", "private, no-store")
+    let _ = w.header(mut tx, "x-content-type-options", "nosniff")
     if h.model.is_empty() { return }
     let _ = w.header(mut tx, "x-vamp-model", h.model)
     if h.connection_id.is_empty() { return }

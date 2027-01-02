@@ -823,3 +823,41 @@ test "aliases shadow built-ins exactly, do not chain and list only reachable nam
     assert t.catalog_models() == ["A Model", MODEL, "claude-opus-4-6"]
     assert t.build_routing_graph(.Some("A Model"))[0].model == "custom/first"
 }
+
+priv fn custom_path() -> ModelPath {
+    ModelPath { model: MODEL.clone(), first: "c1", first_model: "p/first", second: "c0", second_model: "p/next" }
+}
+
+test "custom order is per model and still evaluates CEL and the paid guard" {
+    let t = table_of([conn(0, .Paid), mapped(conn(1, .Subscription), "model == 'p/first' && !stream")?, conn(2, .Free)])?
+    assert t.add_path(custom_path())
+    assert order_of(t, healthy(3), Selection { sticky: .Some(0) }) == "c1"
+    assert why(t, healthy(3), ask(.Smart), "c0") == .Some(.PaidFallbackDenied)
+    let rt = healthy(3)
+    rt[1].cooldown = cooling()
+    assert order_of(t, rt, ask(.LeastUsed)).is_empty()
+    assert t.explain_route(rt, RouteRequest { model: MODEL, stream: true }, NOW).routes.is_empty()
+    assert t.explain_route(rt, RouteRequest { model: "another/model" }, NOW).primary == .Some("c0")
+    let enabled = table_of([conn(0, .Paid), paid_ok(conn(1, .Subscription))])?
+    assert enabled.add_path(custom_path())
+    assert order_of(enabled, healthy(2), Selection { sticky: .Some(0) }) == "c1 c0"
+    assert order_of(enabled, rt, ask(.Order)) == "c0"
+    let e = enabled.explain_route(healthy(2), RouteRequest { model: MODEL }, NOW)
+    assert e.routes[0].upstream_model == "first" && e.routes[1].upstream_model == "next"
+}
+
+test "custom routes cannot promote a paid backup or retry after streaming" (seed: u64, mut t: std.Tape) {
+    let state: ConnectionState = match t.pick(3) { 0 => .Active, 1 => .Paused, _ => .Disabled }
+    let .Ok(table) = try table_of([conn(0, .Paid), in_state(conn(1, .Subscription), state)]) else { assert false; return }
+    assert table.add_path(custom_path())
+    let rt = healthy(2)
+    if t.pick(2) == 1 { rt[1].cooldown = cooling() }
+    let session = table.begin(RouteRequest { model: MODEL })
+    let request = Selection { mode: match t.pick(3) { 0 => .Order, 1 => .Smart, _ => .LeastUsed }, sticky: .Some(0) }
+    if (try table.next_dispatch(rt, mut session, request, NOW)) is .Ok(d) {
+        assert d.connection == 1 && state is .Active
+        if t.pick(2) == 1 { session.stream_started() }
+        let _ = session.record_failure(.ApiKey, mut rt[1].cooldown, CooldownPolicy {}, .Transient, NOW)
+    }
+    assert (try table.next_dispatch(rt, mut session, request, NOW)) is .Err(_)
+}

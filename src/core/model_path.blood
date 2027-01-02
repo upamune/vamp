@@ -1,0 +1,87 @@
+/// 表示名の解決後に適用する経路。各候補は別名や別の経路を再帰的に引かない。
+namespace vamp.core
+
+@derive(std.Json, Eq, Show)
+pub struct Pin { pub model: str, pub effort: str }
+
+@derive(std.Json, Eq, Show)
+pub struct ModelPath {
+    pub model: str
+    pub first: str
+    pub first_model: str
+    pub second: str
+    pub second_model: str
+}
+
+pub fn valid_effort(e: str) -> bool { e == "auto" || e == "low" || e == "medium" || e == "high" }
+
+pub fn RoutingTable.add_pin(mut t: RoutingTable, move pin: Pin) -> bool {
+    if !is_alias_target(pin.model) || !valid_effort(pin.effort) || t.pins.len() >= 32 || t.effort(pin.model).is_some() { return false }
+    t.pins.push(move pin)
+    true
+}
+
+pub fn RoutingTable.effort(t: RoutingTable, model: str) -> Option<view str> from { t } {
+    for p in t.pins { if p.model == model { return .Some(p.effort) } }
+    .None
+}
+
+pub fn ModelPath.valid(p: ModelPath) -> bool {
+    is_alias_target(p.model) && !p.first.is_empty() && is_alias_target(p.first_model)
+        && (if p.second.is_empty() { p.second_model.is_empty() } else { p.first != p.second && is_alias_target(p.second_model) })
+}
+
+pub fn RoutingTable.add_path(mut t: RoutingTable, move path: ModelPath) -> bool {
+    if !path.valid() || t.paths.contains(path.model) || t.paths.len() >= MAX_MODEL_ALIASES { return false }
+    let name = path.model.clone()
+    t.paths.insert(move name, move path)
+    true
+}
+
+/// 全接続の優先度は変更せず、実際のリクエスト条件で送信先の CEL と単価を検査する。
+priv fn RoutingTable.path_target(t: RoutingTable, index: u16, model: str, req: RouteRequest) -> Option<RouteTarget> {
+    let c = t.connections[index.to_u64()]
+    if c.state is .Disabled { return .None }
+    let input = activation(RouteRequest {
+        model: model.clone(), protocol: req.protocol, stream: req.stream, thread: req.thread.clone()
+        input_tokens: req.input_tokens, max_output_tokens: req.max_output_tokens
+    }) ?? return .None
+    t.evaluate_target(c, model, input)
+}
+
+/// 設定済みの主経路が消えた場合や条件を満たさない場合、別の接続を課金基準に昇格させない。
+pub fn RoutingTable.prepare_path(t: RoutingTable, req: RouteRequest, p: ModelPath) -> RouteSession {
+    let s = RouteSession {
+        targets: Vec.filled<Option<RouteTarget>>(t.len(), .None), primary: .None, flat_primary: false
+        policy: .Denied, fixed: true, input_tokens: req.input_tokens, max_output_tokens: req.max_output_tokens
+    }
+    let first = t.index_of(p.first) ?? return s
+    let i = first.to_u64()
+    s.targets[i] = t.path_target(first, p.first_model, req)
+    if s.targets[i].is_none() { return s }
+    s.primary = .Some(first)
+    let c = t.connections[i]
+    s.flat_primary = !(c.billing is .Paid)
+    if !p.second.is_empty() && t.index_of(p.second) is .Some(second) {
+        s.targets[second.to_u64()] = t.path_target(second, p.second_model, req)
+    }
+    if c.billing is .Paid && s.targets[i] is .Some(target) {
+        s.policy = .Allowed(.Some(PaidBaseline { connection: first, pricing: target.pricing, max_multiplier_permille: c.max_cost_multiplier_permille }))
+    } else if c.allow_paid_fallback {
+        let (_, _, policy) = paid_policy(t, s.targets)
+        s.policy = policy
+    }
+    s
+}
+
+pub fn RoutingTable.add_feature_effort(mut t: RoutingTable, alias: str, effort: str) -> bool {
+    if !is_alias_name(alias) || !valid_effort(effort) || t.features.len() >= MAX_MODEL_ALIASES { return false }
+    let value = parse_effort(effort) ?? return false
+    t.features.insert(alias.clone(), value)
+    true
+}
+
+pub fn RoutingTable.default_effort(t: RoutingTable, name: str, canonical: str) -> Option<Effort> {
+    if !t.features.is_empty() && t.aliases.contains(name) && t.features.get_view(name) is .Some(e) { return .Some(e.clone()) }
+    if t.effort(canonical) is .Some(level) { parse_effort(level) } else { .None }
+}

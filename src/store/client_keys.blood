@@ -1,0 +1,165 @@
+/// 推論専用のキー。秘密値は発行・交換の呼び出し元だけに返す。
+/// 乱数 256 ビットのダイジェストを索引にし、管理用の問い合わせには含めない。
+namespace vamp.store
+
+@derive(sql.Row)
+priv struct KeyRow {
+    id: str, policy: str, created_ms: u64, expires_ms: u64, revoked: bool
+    last_ms: u64, requests: u64, month: u64, micros: u64, denied: u64
+}
+
+@derive(std.Json)
+pub struct KeyView {
+    pub id: str, pub policy: vamp.core.KeyPolicy, pub created_ms: u64, pub expires_ms: u64, pub revoked: bool
+    pub last_ms: u64, pub requests: u64, pub micros: u64, pub denied: u64
+}
+
+pub struct KeyAccess { pub id: str, pub policy: vamp.core.KeyPolicy, priv digest: str }
+
+priv fn key_digest(token: str) -> str { std.enc.base64_str(std.crypto.sha256(token), .UrlNoPad) }
+
+priv fn fresh_key() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let random = std.sys.Random.bytes(32)?
+    "vamp_sk_${std.enc.base64_str(random, .UrlNoPad)}"
+}
+
+pub fn issue_key(id: str, policy: vamp.core.KeyPolicy, days: u64, by: Stamp) -> str
+    needs { sql.Db, std.sys.Random } fails { sql.Error, RepoError, std.os.Errno } {
+    if !is_ref_id(id) { fail RepoError.InvalidId }
+    if !policy.valid() || days < 1 || days > 365 { fail RepoError.OutOfRange("policy") }
+    let expires = by.now_ms.saturating_add(days * 86_400_000)
+    let token = fresh_key()?
+    let hash = key_digest(token)
+    let encoded = std.json.encode(policy)
+    sql.tx_write { mut tx =>
+        if tx.scalar<u64>(sql"SELECT count(*) FROM client_keys WHERE id = $id")? != 0 { fail RepoError.AlreadyExists }
+        for name in policy.connections {
+            if !is_ref_id(name) || tx.scalar<u64>(sql"SELECT count(*) FROM connections WHERE id = $name")? != 1 { fail RepoError.NotFound }
+        }
+        let _ = tx.exec(sql"INSERT INTO client_keys(id,digest,policy,created_ms,expires_ms) VALUES($id,$hash,$encoded,${by.now_ms},$expires)")?
+        write_audit(tx, by, .KeyIssued, id, .Empty)?
+    }?
+    token
+}
+
+/// 交換しても権限・有効期限・消費済みの予算を引き継ぐ。失効済みの ID は再利用しない。
+pub fn rotate_key(id: str, by: Stamp) -> str needs { sql.Db, std.sys.Random } fails { sql.Error, RepoError, std.os.Errno } {
+    let token = fresh_key()?
+    let hash = key_digest(token)
+    sql.tx_write { mut tx =>
+        if tx.exec(sql"UPDATE client_keys SET digest=$hash WHERE id=$id AND revoked=0 AND expires_ms>${by.now_ms}")? != 1 { fail RepoError.NotFound }
+        write_audit(tx, by, .KeyRotated, id, .Empty)?
+    }?
+    token
+}
+
+pub fn revoke_key(id: str, by: Stamp) needs { sql.Db } fails { sql.Error, RepoError } {
+    sql.tx_write { mut tx =>
+        if tx.exec(sql"UPDATE client_keys SET revoked=1 WHERE id=$id AND revoked=0")? != 1 { fail RepoError.NotFound }
+        write_audit(tx, by, .KeyRevoked, id, .Empty)?
+    }?
+}
+
+pub fn list_keys(now: u64) -> Vec<KeyView> needs { sql.Db } fails { sql.Error, RepoError } {
+    let rows = sql"SELECT id,policy,created_ms,expires_ms,revoked,last_ms,requests,month,micros,denied FROM client_keys ORDER BY created_ms DESC,id".query_as<KeyRow>()?
+    let out: Vec<KeyView> = []
+    for k in rows {
+        let policy = std.json.decode<vamp.core.KeyPolicy>(k.policy) ?? fail RepoError.Corrupt { table: "client_keys", id: k.id.clone() }
+        out.push(KeyView {
+            id: k.id.clone(), policy, created_ms: k.created_ms, expires_ms: k.expires_ms, revoked: k.revoked
+            last_ms: k.last_ms, requests: k.requests, denied: k.denied, micros: if k.month == vamp.core.month_index(now) { k.micros } else { 0 }
+        })
+    }
+    out
+}
+
+@derive(sql.Row)
+priv struct KeyMatch { id: str, policy: str }
+
+pub fn authenticate_key(token: str, now: u64) -> Option<KeyAccess> needs { sql.Db } fails { sql.Error } {
+    if token.len() != 51 || !token.starts_with("vamp_sk_") || !is_token(token) { return .None }
+    let digest = key_digest(token)
+    let .Some(k) = sql"SELECT id,policy FROM client_keys WHERE digest=$digest AND revoked=0 AND created_ms<=$now AND expires_ms>$now".query_opt<KeyMatch>()? else { return .None }
+    let policy = std.json.decode<vamp.core.KeyPolicy>(k.policy) ?? return .None
+    if !policy.valid() { return .None }
+    .Some(KeyAccess { id: k.id.clone(), digest, policy })
+}
+
+/// 固定 UTC 分窓。認証から更新までに交換・失効したキーも拒否。
+pub fn KeyAccess.admit(k: KeyAccess, now: u64) -> bool needs { sql.Db } fails { sql.Error } {
+    let m = now / 60_000
+    sql"UPDATE client_keys SET hits=CASE WHEN minute<$m THEN 1 ELSE hits+1 END,
+        tokens=CASE WHEN minute<$m THEN 0 ELSE tokens END,minute=$m,last_ms=$now,requests=requests+1
+        WHERE digest=${k.digest} AND revoked=0 AND expires_ms>$now AND minute<=$m AND (minute<$m OR hits<${k.policy.rpm})".exec()? == 1
+}
+
+pub fn KeyAccess.denied(k: KeyAccess) needs { sql.Db } {
+    let _ = (try sql"UPDATE client_keys SET denied=denied+1 WHERE id=${k.id}".exec()).ok()
+}
+
+/// 同時実行枠はプロセス内だけで管理。再起動時に孤立した予約を残さない。
+pub fn Hub.acquire_key(h: Hub, k: KeyAccess) -> bool {
+    h.inflight.with { mut counts =>
+        let n = counts.lookup(k.id) ?? 0
+        if n >= k.policy.concurrent { return false }
+        counts.insert(k.id.clone(), n + 1)
+        true
+    }
+}
+
+pub fn Hub.release_key(h: Hub, k: KeyAccess) {
+    h.inflight.with { mut counts =>
+        let n = counts.remove(k.id) ?? 0
+        if n > 1 { counts.insert(k.id.clone(), n - 1) }
+    }
+}
+
+@derive(Copy)
+pub struct KeyHold { priv month: u64, priv micros: u64 }
+
+/// ディスパッチ後、上流に送信する前に各試行の費用上限とトークン予約を永続化。
+/// 使用量の報告がない、送信後にクラッシュした、精算できない場合は予約額を残す。
+pub fn KeyAccess.reserve(k: KeyAccess, ticket: Ticket, model: str, input: u64, output: u64, now: u64)
+    -> KeyHold needs { sql.Db } fails { sql.Error, RepoError } {
+    let paid = ticket.billing is .Paid | .Credits
+    let charge: vamp.core.KeyCharge = if !paid { .Included }
+        else if ticket.fallback_count > 0 || !(ticket.reason is .Primary) { .PaidFallback }
+        else { .PaidPrimary }
+    if !k.policy.permits(model, ticket.connection_id, ticket.target.upstream_model, charge) {
+        fail RepoError.OutOfRange("scope")
+    }
+    let cost: u64 = 0
+    if paid {
+        let .Some(price) = ticket.pricing else { fail RepoError.OutOfRange("price") }
+        cost = price.max_cost_micros(input, output) ?? fail RepoError.OutOfRange("price")
+    }
+    let tokens = input.saturating_add(output)
+    if !vamp.core.key_fits(0, tokens, k.policy.tpm) || !vamp.core.key_fits(0, cost, k.policy.monthly_micros) { fail RepoError.OutOfRange("quota") }
+    let month = vamp.core.month_index(now)
+    let m = now / 60_000
+    let room = k.policy.monthly_micros - cost
+    let left = k.policy.tpm - tokens
+    let changed = sql"UPDATE client_keys SET micros=CASE WHEN month<$month THEN $cost ELSE micros+$cost END, month=$month,
+        tokens=CASE WHEN minute<$m THEN $tokens ELSE tokens+$tokens END,
+        hits=CASE WHEN minute<$m THEN 0 ELSE hits END, minute=$m
+        WHERE digest=${k.digest} AND revoked=0 AND expires_ms>$now AND minute<=$m AND month<=$month
+        AND (minute<$m OR tokens<=$left) AND (month<$month OR micros<=$room)".exec()?
+    if changed != 1 { fail RepoError.OutOfRange("quota") }
+    KeyHold { month, micros: cost }
+}
+
+pub fn KeyAccess.settle(k: KeyAccess, held: KeyHold, actual: Option<u64>) needs { sql.Db } {
+    let .Some(n) = actual else { return }
+    if n == held.micros { return }
+    let charge = std.num.min(n, 1_000_000_000_001)
+    let _ = (try sql"UPDATE client_keys SET micros=micros-${held.micros}+$charge
+        WHERE id=${k.id} AND month=${held.month} AND micros>=${held.micros}".exec()).ok()
+}
+
+/// 同じ接続 ID を再利用したとき、発行済みキーが別の上流に権限を持たないようにする。
+priv fn check_key_references(tx: sql.Tx, id: str, now: u64) needs { sql.Db } fails { sql.Error, RepoError } {
+    for row in tx.query_as<KeyMatch>(sql"SELECT id,policy FROM client_keys WHERE revoked=0 AND expires_ms>$now")? {
+        let policy = std.json.decode<vamp.core.KeyPolicy>(row.policy) ?? fail RepoError.Corrupt { table: "client_keys", id: row.id.clone() }
+        if policy.connections.contains(id) { fail RepoError.OutOfRange("key_in_use") }
+    }
+}

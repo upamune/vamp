@@ -234,7 +234,7 @@ priv fn permille(used: u64, limit: Option<u64>) -> u64 {
 priv fn day_index(now_ms: u64) -> u64 { now_ms / MS_PER_DAY }
 
 /// 西暦 0 年 1 月からの通算月。
-priv fn month_index(now_ms: u64) -> u64 {
+pub fn month_index(now_ms: u64) -> u64 {
     let date = std.time.civil_from_days(day_index(now_ms).to_i64())
     date.year.to_u64() * 12 + date.month.to_u64() - 1
 }

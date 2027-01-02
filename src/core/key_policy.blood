@@ -1,0 +1,38 @@
+/// 外部クライアントの権限。空の許可リストや「全件」を表す特殊名はない。
+namespace vamp.core
+
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields: true)
+pub struct KeyPolicy {
+    pub models: Vec<str>
+    pub connections: Vec<str>
+    pub upstream: Vec<str> = []
+    pub rpm: u64 = 30
+    pub tpm: u64 = 100_000
+    pub concurrent: u64 = 2
+    pub monthly_micros: u64 = 0
+    pub allow_paid_fallback: bool = false
+}
+
+pub fn KeyPolicy.valid(p: KeyPolicy) -> bool {
+    if p.models.is_empty() || p.models.len() > 128 || p.connections.is_empty() || p.connections.len() > 64 || p.upstream.len() > 128 { return false }
+    for name in p.models { if !is_alias_target(name) { return false } }
+    for name in p.upstream { if !is_model_id(name) { return false } }
+    for id in p.connections { if id.is_empty() { return false } }
+    p.rpm > 0 && p.rpm <= 10_000 && p.tpm > 0 && p.tpm <= 1_000_000_000 && p.concurrent > 0 && p.concurrent <= 256
+        && p.monthly_micros <= 1_000_000_000_000 && (!p.allow_paid_fallback || p.monthly_micros > 0)
+}
+
+@derive(Copy)
+pub enum KeyCharge { Included, PaidPrimary, PaidFallback }
+
+pub fn KeyPolicy.permits(p: KeyPolicy, model: str, connection: str, upstream: str, charge: KeyCharge) -> bool {
+    if !p.models.contains(model) || !p.connections.contains(connection) { return false }
+    if !(charge is .Included) && (p.monthly_micros == 0 || charge is .PaidFallback && !p.allow_paid_fallback) { return false }
+    upstream == model || upstream == model[name_start(model)..] || p.upstream.contains(upstream)
+}
+
+/// 上限に達した場合はゼロ費用の送信だけが可能。足し算のオーバーフローを避ける。
+pub fn key_fits(used: u64, amount: u64, limit: u64) -> bool {
+    used <= limit && amount <= limit - used
+}

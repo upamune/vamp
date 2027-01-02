@@ -1,0 +1,47 @@
+# System unit. Use a dedicated unprivileged account and a separate database.
+[Unit]
+Description=vamp scoped inference listener
+After=network.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=exec
+User=vamp
+Group=vamp
+StateDirectory=vamp
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/vamp
+Environment=HOME=/var/lib/vamp
+UnsetEnvironment=VAMP_CLIENT_TOKEN VAMP_ADMIN_TOKEN VAMP_MASTER_KEY
+ExecStart=/usr/local/bin/vamp serve --inference-only --addr 127.0.0.1 --port 8788 --workers 8
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+UMask=0077
+LimitCORE=0
+TasksMax=128
+MemoryMax=1G
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

@@ -23,6 +23,8 @@ priv fn key_of(i: u64) -> str { "sk-dummy-upstream-$i-0123456789" }
 priv struct Plan {
     /// 上流ごとに、接続を受けるたびに順に返す応答。
     priv upstreams: Vec<Vec<str>>
+    /// 先頭から順に、プランの接続をモックのオリジンで登録する。
+    priv key_plans: Vec<vamp.auth.Plan> = []
     /// 上流 0 を Claude のサブスクリプションの送信先とみなし、認証情報 `key-0` を OAuth にする。
     priv claude_oauth: bool = false
     /// トークンエンドポイントが順に返す応答。
@@ -66,7 +68,7 @@ priv fn with_gateway(plan: Plan, body: (Site, Vec<vamp.proxy.Mock>, vamp.proxy.M
         vamp.store.configure_session()?
         let auth = vamp.auth.AuthManager.new(vamp.store.Vault.from_text(VAULT_KEY)?, config)
         defer auth.close()
-        register_keys(auth, ports, plan.claude_oauth)?
+        register_keys(auth, ports, plan.claude_oauth, plan.key_plans)?
         let hub = vamp.store.Hub.open(vamp.store.now_ms())?
         defer hub.release()
         let server = vamp.proxy.Server.bind(vamp.proxy.ServerConfig { workers: 8, timeouts })?
@@ -102,11 +104,21 @@ priv fn cancel_all(move tasks: Vec<std.tasks.Task<(), std.tasks.NoError>>) needs
 priv fn origin_of(port: u16) -> str { "http://127.0.0.1:$port" }
 
 /// 接続を作る前に、上流ごとの認証情報 `key-0`、`key-1`、… を暗号化して保存する。
-priv fn register_keys(auth: vamp.auth.AuthManager, ports: [u16], oauth_first: bool) needs { sql.Db, std.sys.Random } fails { sql.Error, vamp.store.RepoError, vamp.store.VaultError } {
+priv fn register_keys(auth: vamp.auth.AuthManager, ports: [u16], oauth_first: bool, plans: [vamp.auth.Plan]) needs { sql.Db, std.sys.Random } fails { sql.Error, vamp.store.RepoError, vamp.store.VaultError } {
     let by = vamp.store.Stamp { actor: .Cli, now_ms: 1_000 }
     for i in 0..ports.len() {
         let spec = vamp.store.CredentialSpec { ref_id: "key-$i", provider: "test", origin: origin_of(ports[i]) }
-        if i == 0 && oauth_first {
+        if i < plans.len() {
+            let c = vamp.auth.plan_connection(plans[i], "plan-$i", spec.ref_id)
+            let origin = vamp.store.url_origin(c.base_url) ?? ""
+            assert origin.starts_with("https://")
+            let local = c.base_url.replace(origin, spec.origin)
+            c.base_url = move local
+            c.allow_private_host = true
+            spec.provider = c.provider.clone()
+            auth.register_api_key(spec, std.crypto.Secret.new(std.bytes.Bytes.from_vec(std.bytes.of_str(key_of(i)))), by)?
+            vamp.store.add_connection(c, .None, by)?
+        } else if i == 0 && oauth_first {
             auth.vault.with { mut v => vamp.store.save_oauth_tokens(v, spec, vamp.store.OAuthInfo { expires_at_ms: .None, account_id: "", scope: "" }, OLD_ACCESS, .Some(OLD_REFRESH), by)? }
         } else { auth.register_api_key(spec, std.crypto.Secret.new(std.bytes.Bytes.from_vec(std.bytes.of_str(key_of(i)))), by)? }
     }

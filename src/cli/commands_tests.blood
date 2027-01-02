@@ -280,3 +280,121 @@ test "alias commands persist exact names, update and remove them" {
         }
     }
 }
+
+test "Nexus and Pass keys create model-scoped subscriptions without printing secrets" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
+        provide { std.sys.Env.Test } {
+        with_home() { _ =>
+            let nexus = ["login", "fireworks-nexus"]
+            let pass = ["login", "routerplus-pass"]
+            let wrong = vamp_with(nexus, "tm_vk_$DUMMY_KEY\n")?
+            assert wrong.code == 1 && !wrong.err.contains(DUMMY_KEY)
+            assert vamp_with(pass, "fw_$DUMMY_KEY\n")?.code == 1
+            assert vamp_with(pass, "tm_vk_\n")?.code == 1
+            let a = vamp_with(nexus, "fw_$DUMMY_KEY\n")?
+            let b = vamp_with(pass, "tm_vk_$DUMMY_KEY\n")?
+            assert a.code == 0 && a.out.contains("Connection `fireworks-nexus`") && !a.out.contains(DUMMY_KEY)
+            assert b.code == 0 && b.out.contains("Connection `routerplus-pass`") && !b.out.contains(DUMMY_KEY)
+            assert vamp_with(nexus, "fw_$DUMMY_KEY-2\n")?.code == 0
+            assert vamp_with(["login", "routerplus-pass", "--id", "spare", "--no-connection"], "tm_vk_$DUMMY_KEY-2\n")?.code == 0
+            let graph = vamp_with(["graph"], "")?.out
+            assert graph.contains("fireworks/auto") && graph.contains("fireworks/glm-latest") && graph.contains(vamp.core.PASS_MODEL) && !graph.contains("spare")
+            assert vamp_with(["graph", "--model", "fireworks/auto", "--explain"], "")?.out.contains("1. fireworks-nexus -> auto  subscription")
+            assert vamp_with(["graph", "--model", vamp.core.PASS_MODEL.clone(), "--explain"], "")?.out.contains("1. routerplus-pass -> deepseek/deepseek-v4.1-flash-1214  subscription")
+        }?
+        }
+    }
+}
+
+test "custom URL login publishes exact models and leaves no key after a conflicting insert" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
+        provide { std.sys.Env.Test } {
+        with_home() { _ =>
+            let cmd = "login custom-url --id lab --base-url https://api.example.test/proxy/v1 --model org/fast --model small"
+            assert vamp_with(cmd.split(" "), "bad\nkey")?.code == 1
+            assert vamp_with("$cmd --no-auth".split(" "), "")?.code == 1
+            let local = "login custom-url --id lab --base-url http://127.0.0.1:11434/v1 --model llama:8b --no-auth --billing free"
+            assert vamp_with(local.split(" "), "")?.code == 0
+            assert vamp_with(cmd.split(" "), DUMMY_KEY)?.code == 1
+            assert vamp_with("login api-key --id lab --provider other --origin https://other.test".split(" "), DUMMY_KEY)?.code == 0
+            let r = vamp_with(cmd.replace("--id lab", "--id cloud").split(" "), "$DUMMY_KEY\n")?
+            assert r.code == 0 && !r.out.contains(DUMMY_KEY) && !r.err.contains(DUMMY_KEY)
+            let graph = vamp_with(["graph"], "")?.out
+            assert graph.contains("lab/llama:8b") && graph.contains("cloud/org/fast") && graph.contains("cloud/small")
+            assert vamp_with(["graph", "--model", "cloud/org/fast", "--explain"], "")?.out.contains("1. cloud -> org/fast  paid")
+        }?
+        }
+    }
+}
+
+test "service keys isolate the inference listener from local administration" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
+        provide { std.sys.Env.Test } {
+        with_home() { _ =>
+            let mock = vamp.proxy.Mock.open()?
+            defer vamp.proxy.close_mock(move mock)
+            let cmd = "login custom-url --id lab --base-url http://127.0.0.1:${mock.port()?}/v1 --no-auth --billing free --model org/fast --model private"
+            assert vamp_with(cmd.split(" "), "")?.code == 0
+            let issued = vamp_with("key create --id amp --model lab/org/fast --connection lab".split(" "), "")?
+            assert issued.code == 0
+            let token = issued.out.trim()
+            assert token.len() == 51
+            let listed = vamp_with(["key", "list"], "")?
+            assert listed.code == 0 && listed.out.contains("amp") && !listed.out.contains(token) && !listed.out.contains("digest")
+            let live_issued = vamp_with("key create --id live --model lab/org/fast --connection lab".split(" "), "")?
+            let live_token = live_issued.out.trim()
+            assert live_issued.code == 0 && live_token.len() == 51
+            std.sys.Env.Test.set("VAMP_CLIENT_TOKEN", CLIENT)
+            std.sys.Env.Test.set("VAMP_ADMIN_TOKEN", ADMIN)
+            let seen: Vec<str> = []
+            scope {
+                let peer = fork { vamp.proxy.run_mock(mock, [vamp.proxy.reply(200, PONG)]) }
+                defer std.tasks.Task.cancel(move peer)
+                serve(ServeArgs { addr: "127.0.0.1", port: 0, workers: 3, inference_only: true, db: .None, key_file: .None }) { url =>
+                    let port = (std.num.parse_u64(url[(url.rfind(":") ?? 0) + 1..]) ?? 0).to_u16()
+                    let host = "host: vamp-inference.invalid\r\n"
+                    let auth = "authorization: Bearer $token\r\n"
+                    for path in ["/", "/mcp", "/healthz", "/api/ui/overview", "/assets/vamp.css"] {
+                        seen.push(vamp.proxy.status_of(vamp.proxy.call(port, "GET $path HTTP/1.1\r\n$host$auth\r\n")))
+                    }
+                    for headers in ["host: 127.0.0.1:$port\r\n$auth", "$host$auth$auth", "$host${auth}origin: https://example.com\r\n",
+                        "${host}x-api-key: $CLIENT\r\n", "${host}x-api-key: $ADMIN\r\n"] {
+                        seen.push(vamp.proxy.status_of(vamp.proxy.call(port, "GET /v1/models HTTP/1.1\r\n$headers\r\n")))
+                    }
+                    let models = vamp.proxy.call(port, "GET /v1/models HTTP/1.1\r\n$host$auth\r\n")
+                    seen.push(if models.contains("lab/org/fast") && !models.contains("lab/private") { "catalog" } else { "wrong" })
+                    for model in ["lab/private", "lab/org/fast"] {
+                        let body = "{\"model\":\"$model\",\"messages\":[{\"role\":\"user\",\"content\":\"ping\"}],\"max_tokens\":16}"
+                        let answer = vamp.proxy.call(port, "POST /v1/chat/completions HTTP/1.1\r\n$host${auth}content-type: application/json\r\ncontent-length: ${body.len()}\r\n\r\n$body")
+                        seen.push(if answer.contains("x-vamp-") || !answer.contains("no-store") { "headers" } else { vamp.proxy.status_of(answer) })
+                    }
+                    let revoke_body = "{\"id\":\"amp\"}"
+                    let revoke_attempt = vamp.proxy.call(port, "POST /api/ui/revoke_key HTTP/1.1\r\n$host${auth}content-type: application/json\r\nx-vamp-ui: 1\r\ncontent-length: ${revoke_body.len()}\r\n\r\n$revoke_body")
+                    seen.push(vamp.proxy.status_of(revoke_attempt))
+                    seen.push(vamp.proxy.status_of(vamp.proxy.call(port, "GET /v1/models HTTP/1.1\r\n$host$auth\r\n")))
+                    seen.push(vamp.proxy.status_of(vamp.proxy.call(port, "GET /v1/models?key=dummy-query-credential HTTP/1.1\r\n$host$auth\r\n")))
+                    let live_auth = "authorization: Bearer $live_token\r\n"
+                    let rotated = try vamp_with("key rotate --id live".split(" "), "")
+                    let rotated_token = if rotated is .Ok(done) {
+                        if done.code == 0 { done.out.trim() } else { "" }
+                    } else { "" }
+                    assert rotated_token.len() == 51
+                    seen.push(vamp.proxy.status_of(vamp.proxy.call(port, "GET /v1/models HTTP/1.1\r\n$host$live_auth\r\n")))
+                    let rotated_auth = "authorization: Bearer $rotated_token\r\n"
+                    seen.push(vamp.proxy.status_of(vamp.proxy.call(port, "GET /v1/models HTTP/1.1\r\n$host$rotated_auth\r\n")))
+                    let revoked = try vamp_with("key revoke --id live".split(" "), "")
+                    let revoked_code = if revoked is .Ok(done) { done.code } else { 255 }
+                    assert revoked_code == 0
+                    seen.push(vamp.proxy.status_of(vamp.proxy.call(port, "GET /v1/models HTTP/1.1\r\n$host$rotated_auth\r\n")))
+                }?
+            }
+            assert std.text.join(seen, ",") == "404,404,404,404,404,404,401,404,401,401,catalog,403,200,404,200,400,401,200,401"
+            let upstream = mock.requests()
+            assert upstream.len() == 1 && upstream[0].contains("org/fast") && !upstream[0].contains(token)
+            assert vamp_with("key rotate --id amp".split(" "), "")?.code == 0
+            assert vamp_with("key revoke --id amp".split(" "), "")?.code == 0
+            assert vamp_with("key rotate --id amp".split(" "), "")?.code == 1
+        }?
+        }
+    }
+}

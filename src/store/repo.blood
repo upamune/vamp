@@ -177,33 +177,36 @@ priv struct CatalogRow { priv provider: str, priv model: str, priv pricing_json:
 /// `position` の位置に加え、以降を後ろへずらす。`.None` なら末尾。
 pub fn add_connection(spec: ConnectionSpec, position: Option<u32>, by: Stamp) needs { sql.Db } fails { sql.Error, RepoError } {
     let _ = validate_spec(spec)?
-    sql.tx_write { mut tx =>
-        let (ids, priorities) = ordered_ids(tx)?
-        if ids.contains(spec.id) { fail RepoError.AlreadyExists }
-        if ids.len() >= MAX_CONNECTIONS { fail RepoError.OutOfRange("connections") }
-        check_credential(tx, spec)?
-        let at = std.num.min((position ?? std.u32.MAX).to_u64(), ids.len()).to_u32()
-        let protocol = protocol_name(spec.protocol)
-        let auth = auth_name(spec.auth)
-        let billing = billing_name(spec.billing)
-        let pricing = encode_pricing(spec.pricing)
-        let _ = tx.exec(sql"INSERT INTO connections(
-                id, provider, protocol, auth_kind, billing_kind, state, pause_until_ms, priority, routing_rule, base_url,
-                allow_private_host, keep_provider_prefix, allow_paid_fallback, max_cost_multiplier_permille,
-                credential_ref, custom_pricing_json, created_at_ms, updated_at_ms)
-            VALUES(
-                ${spec.id}, ${spec.provider}, $protocol, $auth, $billing, 'active', NULL, $at, ${spec.routing_rule}, ${spec.base_url},
-                ${spec.allow_private_host}, ${spec.keep_provider_prefix}, ${spec.allow_paid_fallback}, ${spec.max_cost_multiplier_permille},
-                ${spec.credential_ref}, $pricing, ${by.now_ms}, ${by.now_ms})")?
-        renumber(tx, move_to(ids, spec.id, at.to_u64()), priorities)?
-        write_audit(tx, by, .ConnectionAdded, spec.id, .Priority(at))?
-    }?
+    sql.tx_write { mut tx => insert_connection(tx, spec, position, by)? }?
+}
+
+priv fn insert_connection(tx: sql.Tx, spec: ConnectionSpec, position: Option<u32>, by: Stamp) needs { sql.Db } fails { sql.Error, RepoError } {
+    let (ids, priorities) = ordered_ids(tx)?
+    if ids.contains(spec.id) { fail RepoError.AlreadyExists }
+    if ids.len() >= MAX_CONNECTIONS { fail RepoError.OutOfRange("connections") }
+    check_credential(tx, spec)?
+    let at = std.num.min((position ?? std.u32.MAX).to_u64(), ids.len()).to_u32()
+    let protocol = protocol_name(spec.protocol)
+    let auth = auth_name(spec.auth)
+    let billing = billing_name(spec.billing)
+    let pricing = encode_pricing(spec.pricing)
+    let _ = tx.exec(sql"INSERT INTO connections(
+            id, provider, protocol, auth_kind, billing_kind, state, pause_until_ms, priority, routing_rule, base_url,
+            allow_private_host, keep_provider_prefix, allow_paid_fallback, max_cost_multiplier_permille,
+            credential_ref, custom_pricing_json, created_at_ms, updated_at_ms)
+        VALUES(
+            ${spec.id}, ${spec.provider}, $protocol, $auth, $billing, 'active', NULL, $at, ${spec.routing_rule}, ${spec.base_url},
+            ${spec.allow_private_host}, ${spec.keep_provider_prefix}, ${spec.allow_paid_fallback}, ${spec.max_cost_multiplier_permille},
+            ${spec.credential_ref}, $pricing, ${by.now_ms}, ${by.now_ms})")?
+    renumber(tx, move_to(ids, spec.id, at.to_u64()), priorities)?
+    write_audit(tx, by, .ConnectionAdded, spec.id, .Priority(at))?
 }
 
 /// 設定をまとめて置き換える。状態と優先度は変えない。
 pub fn update_connection(spec: ConnectionSpec, by: Stamp) needs { sql.Db } fails { sql.Error, RepoError } {
     let _ = validate_spec(spec)?
     sql.tx_write { mut tx =>
+        check_key_references(tx, spec.id, by.now_ms)?
         check_credential(tx, spec)?
         let protocol = protocol_name(spec.protocol)
         let auth = auth_name(spec.auth)
@@ -224,6 +227,10 @@ pub fn update_connection(spec: ConnectionSpec, by: Stamp) needs { sql.Db } fails
 /// 上限と稼働状態も消し、残りの優先度を詰める。使用量と監査の記録は残す。
 pub fn remove_connection(id: str, by: Stamp) needs { sql.Db } fails { sql.Error, RepoError } {
     sql.tx_write { mut tx =>
+        if tx.scalar<u64>(sql"SELECT count(*) FROM model_paths WHERE first_id = $id OR second_id = $id")? > 0 {
+            fail RepoError.OutOfRange("route_in_use")
+        }
+        check_key_references(tx, id, by.now_ms)?
         if tx.exec(sql"DELETE FROM connections WHERE id = $id")? == 0 { fail RepoError.NotFound }
         let (ids, priorities) = ordered_ids(tx)?
         renumber(tx, ids, priorities)?
@@ -511,8 +518,9 @@ pub fn list_model_aliases() -> Vec<ModelAlias> needs { sql.Db } fails { sql.Erro
     rows
 }
 
-pub fn set_model_alias(alias: str, target_model: str, by: Stamp) needs { sql.Db } fails { sql.Error, RepoError } {
+pub fn set_model_alias(alias: str, target_model: str, by: Stamp, effort: str = "auto") needs { sql.Db } fails { sql.Error, RepoError } {
     if !vamp.core.is_alias_name(alias) { fail .OutOfRange("alias") }
+    if !vamp.core.valid_effort(effort) { fail .OutOfRange("effort") }
     if !vamp.core.is_alias_target(target_model) { fail .OutOfRange("target_model") }
     sql.tx_write { mut tx =>
         // 同じ名前の更新は上限に達した後でも可。件数の確認と書き込みを直列化する。
@@ -522,6 +530,12 @@ pub fn set_model_alias(alias: str, target_model: str, by: Stamp) needs { sql.Db 
         let _ = tx.exec(sql"INSERT INTO model_aliases(alias, target_model, updated_at_ms)
             VALUES($alias, $target_model, ${by.now_ms})
             ON CONFLICT(alias) DO UPDATE SET target_model = excluded.target_model, updated_at_ms = excluded.updated_at_ms")?
+        if effort == "auto" {
+            let _ = tx.exec(sql"DELETE FROM feature_efforts WHERE alias = $alias")?
+        } else {
+            let _ = tx.exec(sql"INSERT INTO feature_efforts(alias, effort) VALUES($alias, $effort)
+                ON CONFLICT(alias) DO UPDATE SET effort = excluded.effort")?
+        }
         write_audit(tx, by, .AliasSet, alias, .Empty)?
     }?
 }
@@ -636,6 +650,9 @@ pub fn load_snapshot_data(now_ms: u64, key: std.crypto.SipKey) -> SnapshotData n
     let connection_rows: Vec<ConnectionRow> = []
     let limit_rows: Vec<LimitsRow> = []
     let aliases: Vec<ModelAlias> = []
+    let pins: Vec<PinRow> = []
+    let features: Vec<FeatureEffort> = []
+    let paths: Vec<PathRow> = []
     let catalog_rows: Vec<CatalogRow> = []
     let runtime_rows: Vec<RuntimeRow> = []
     let settings_row: Option<SettingsRow> = .None
@@ -645,6 +662,9 @@ pub fn load_snapshot_data(now_ms: u64, key: std.crypto.SipKey) -> SnapshotData n
         connection_rows = tx.query_as<ConnectionRow>(select_connections(sql""))?
         limit_rows = tx.query_as<LimitsRow>(sql"SELECT connection_id, daily_micros, monthly_micros, rpm, itpm, otpm FROM account_limits")?
         aliases = tx.query_as<ModelAlias>(select_aliases())?
+        pins = tx.query_as<PinRow>(select_pins())?
+        features = tx.query_as<FeatureEffort>(select_features())?
+        paths = tx.query_as<PathRow>(select_paths())?
         catalog_rows = tx.query_as<CatalogRow>(sql"SELECT provider, model, pricing_json FROM model_catalog ORDER BY provider, model")?
         runtime_rows = tx.query_as<RuntimeRow>(select_runtime())?
         settings_row = tx.query_opt<SettingsRow>(select_settings())?
@@ -653,6 +673,8 @@ pub fn load_snapshot_data(now_ms: u64, key: std.crypto.SipKey) -> SnapshotData n
     let limits: Map<str, vamp.core.AccountLimits> = Map.new()
     for r in limit_rows { limits.insert(r.connection_id.clone(), limits_of(r)) }
     let connections: Vec<vamp.core.Connection> = []
+    let custom_models: Vec<str> = []
+    let seen = std.SecureMap.with_key<str, bool>(key)
     let meta_by_id: Map<str, ConnectionMeta> = Map.new()
     let resumes_at_ms: Option<u64> = .None
     for r in connection_rows {
@@ -671,6 +693,15 @@ pub fn load_snapshot_data(now_ms: u64, key: std.crypto.SipKey) -> SnapshotData n
         })
         // DB を直接書き換えた行も、登録時と同じ検証を通らなければ使わない。
         let routing_rule = try { validate_spec(c.spec)? } catch { _ => fail corrupt_connection(id) }
+        if !(state is .Disabled) {
+            for name in c.spec.custom_models() {
+                let model = "${c.spec.provider}/$name"
+                if !seen.contains(model) && vamp.core.catalog_canonical(model).is_none() {
+                    seen.insert(model.clone(), true)
+                    custom_models.push(move model)
+                }
+            }
+        }
         connections.push(vamp.core.Connection {
             limits: limits.lookup(id) ?? vamp.core.AccountLimits {}
             id: move id
@@ -687,11 +718,20 @@ pub fn load_snapshot_data(now_ms: u64, key: std.crypto.SipKey) -> SnapshotData n
             pricing: c.spec.pricing
         })
     }
-    let table = try { vamp.core.RoutingTable.with_catalog(move connections, decode_catalog(catalog_rows)?, key)? } catch {
+    let table = try { vamp.core.RoutingTable.with_catalog(move connections, decode_catalog(catalog_rows)?, key, move custom_models)? } catch {
         vamp.core.RoutingConfigError.DuplicateId(id) => fail corrupt_connection(id)
         vamp.core.RoutingConfigError.InvalidProvider(id) => fail corrupt_connection(id)
         vamp.core.RoutingConfigError.EmptyId | vamp.core.RoutingConfigError.TooManyConnections => fail corrupt_connection("")
         _ => ?
+    }
+    for f in features {
+        if !table.add_feature_effort(f.alias, f.effort) { fail .Corrupt { table: "feature_efforts", id: "" } }
+    }
+    for p in pins {
+        if !table.add_pin(vamp.core.Pin { model: p.model.clone(), effort: p.effort.clone() }) { fail .Corrupt { table: "top_models", id: "" } }
+    }
+    for p in paths {
+        if !table.add_path(p.path()) { fail .Corrupt { table: "model_paths", id: "" } }
     }
     for a in aliases {
         if !table.add_alias(a.alias, a.target_model) { fail .Corrupt { table: "model_aliases", id: "" } }

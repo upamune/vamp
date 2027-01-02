@@ -46,7 +46,7 @@ pub fn connections_view(hub: vamp.store.Hub, now_ms: u64) -> Vec<ConnectionOut> 
 }
 
 priv fn credential_view(c: vamp.store.CredentialInfo) -> CredentialOut {
-    CredentialOut { ref_id: c.ref_id.clone(), kind: c.kind.clone(), preview: c.masked_preview.clone(), updated_at_ms: c.updated_at_ms }
+    CredentialOut { provider: c.provider.clone(), origin: c.origin.clone(), ref_id: c.ref_id.clone(), kind: c.kind.clone(), preview: c.masked_preview.clone(), updated_at_ms: c.updated_at_ms }
 }
 
 priv fn credentials_view() -> Vec<CredentialOut> needs { sql.Db } fails { sql.Error } {
@@ -95,6 +95,7 @@ priv fn connection_out(c: vamp.store.StoredConnection, move credential: Option<C
     // 期限の過ぎた一時停止は解けている。
     let resumed = if c.pause_until_ms is .Some(at) { at <= now_ms } else { false }
     ConnectionOut {
+        custom_models: c.spec.custom_models()
         id: c.spec.id.clone()
         provider: c.spec.provider.clone()
         protocol: vamp.store.protocol_name(c.spec.protocol)

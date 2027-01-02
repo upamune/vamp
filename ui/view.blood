@@ -39,51 +39,104 @@ priv fn line(mut v: web.View<Msg>, tag: str, label: str, class: str = "") {
     v.el(tag, .{ class }) { mut v => v.text(label) }
 }
 
-priv fn badge(mut v: web.View<Msg>, label: str) { line(mut v, "span", label, "badge $label") }
+priv fn navigation(mut v: web.View<Msg>, s: State, busy: bool, mobile: bool = false) {
+    v.el("nav", .{ key: if mobile { "mobile-nav" } else { "desktop-nav" }, class: "navigation", label: "Gateway" }) { mut v =>
+        for (tab, icon) in [("Overview", "grid"), ("Model Selector", "cube"), ("Routing", "route"), ("Connections", "power"), ("API Keys", "key"), ("Usage", "bar"), ("Subscriptions", "layers")] {
+            let current = s.tab == tab
+            v.el("button", .{ key: tab, class: "btn nav-item", disabled: busy && !mobile }) { mut v =>
+                v.attr("type", "button")
+                v.attr("data-variant", "ghost")
+                if current { v.attr("aria-current", "page") }
+                // A disabled button cancels the native hide action during the click.
+                // The update loop already ignores further input while a request is pending.
+                if mobile {
+                    dismiss(mut v, "mobile-menu")
+                    if busy { v.attr("aria-disabled", "true") }
+                }
+                v.on_click(.Tab(tab.clone()))
+                symbol(mut v, "nav-$icon")
+                v.text(if tab == "Routing" { "Routing" } else { tab.clone() })
+            }
+        }
+    }
+}
 
 priv fn draw(s: State, mut v: web.View<Msg>) {
     let data = json(s.data)
     let busy = !s.pending.is_empty()
-    v.header { mut v =>
-        v.div(.{ class: "bar wrap" }) { mut v =>
-            for theme in ["light", "dark"] {
-                v.el("img", .{ class: theme }) { mut v =>
-                    v.attr("src", "/assets/vamp-$theme.svg")
-                    v.attr("alt", "vamp")
-                    v.attr("width", "146")
-                    v.attr("height", "34")
+    v.div(.{ class: "shell" }) { mut v =>
+        v.el("aside", .{ class: "side" }) { mut v =>
+            v.div(.{ class: "brand" }) { mut v =>
+                for theme in ["light", "dark"] {
+                    v.el("img", .{ class: if theme == "light" { "logo-light" } else { "logo-dark" } }) { mut v =>
+                        v.attr("src", "/assets/vamp-$theme.svg")
+                        v.attr("alt", "vamp")
+                        v.attr("width", "124")
+                        v.attr("height", "29")
+                    }
                 }
             }
-            v.nav { mut v =>
-                for tab in ["Overview", "Connections", "Routing", "Usage", "Subscriptions"] {
-                    v.button(tab, tab, .Tab(tab.clone()), .{ class: if s.tab == tab { "current" } else { "" }, disabled: busy })
+            navigation(mut v, s, busy)
+            v.div(.{ class: "side-foot" }) { mut v =>
+                line(mut v, "span", "Local gateway", "state active")
+                v.el("img", .{ class: "mascot" }) { mut v =>
+                    v.attr("src", "/assets/idle.gif")
+                    v.attr("alt", "")
+                    v.attr("width", "40")
+                    v.attr("height", "36")
                 }
             }
-            line(mut v, "span", "Loopback", "local")
         }
-    }
-    v.main(.{ class: "wrap" }) { mut v =>
-        v.div(.{ class: "heading" }) { mut v =>
-            line(mut v, "h1", s.tab)
-            if s.tab == "Overview" {
-                line(mut v, "small", "${stamp(count(data, "at_ms"))} UTC · 15s", "clock")
-                v.button("refresh", "↻ Refresh", .Refresh, .{ disabled: busy })
+        v.el("header", .{ class: "mobile-bar" }) { mut v =>
+            v.el("img") { mut v => v.attr("src", "/assets/mark.svg"); v.attr("alt", "vamp"); v.attr("width", "48") }
+            v.el("button", .{ class: "btn", label: "Navigation" }) { mut v =>
+                v.attr("type", "button")
+                v.attr("popovertarget", "mobile-menu")
+                v.attr("data-variant", "outline")
+                symbol(mut v, "nav-menu")
             }
-            if s.tab == "Connections" && s.editor.is_empty() {
-                v.button("add", "+ Add connection", .Edit("add", ""), .{ class: "primary", disabled: busy })
+            v.div(.{ class: "mobile-menu" }) { mut v =>
+                v.attr("id", "mobile-menu")
+                v.attr("popover", "auto")
+                navigation(mut v, s, busy, true)
             }
         }
-        v.div(.{ role: "status", class: "notice" }) { mut v =>
-            if !s.error.is_empty() { line(mut v, "strong", s.error, "danger") }
-            else if busy { v.text("Updating…") } else { v.text(s.notice) }
-        }
-        v.div(.{ key: s.tab }) { mut v =>
-            match s.tab {
-                "Connections" => connections(mut v, s, data)
-                "Routing" => routing(mut v, s, data)
-                "Usage" => usage_view(mut v, s, data)
-                "Subscriptions" => subscriptions(mut v, s)
-                _ => overview(mut v, data)
+        v.el("main", .{ class: "pane" }) { mut v =>
+            v.div(.{ class: "page" }) { mut v =>
+                v.div(.{ class: "heading" }) { mut v =>
+                    if s.editor == "custom" {
+                        line(mut v, "h1", if s.id.is_empty() { "Custom URL" } else { "Edit ${s.id}" }, "endpoint")
+                        action(mut v, "back", "← ${tab_title(s.tab)}", .Edit("", ""))
+                    } else {
+                        line(mut v, "h1", tab_title(s.tab))
+                        if s.tab == "Overview" { line(mut v, "small", "${stamp(count(data, "at_ms"))} UTC", "clock") }
+                        if s.tab == "Overview" { action(mut v, "refresh", "↻ Refresh", .Refresh, .{ disabled: busy }) }
+                        if s.tab == "API Keys" && !rows(data, "keys").is_empty() { action(mut v, "refresh-keys", "Refresh usage", .Refresh, .{ disabled: busy }) }
+                        if (s.tab == "Connections" || s.tab == "Model Selector" || s.tab == "Routing") && s.editor.is_empty() {
+                            action(mut v, "custom", "+ Custom URL", .Edit("custom", ""), .{ disabled: busy })
+                        }
+                        if s.tab == "Routing" && s.editor.is_empty() { action(mut v, "test", "Test route", .Edit("dry", ""), .{ disabled: busy }) }
+                        if s.tab == "Connections" && s.editor.is_empty() {
+                            action(mut v, "add", "+ Add connection", .Edit("add", ""), .{ variant: .Primary, disabled: busy })
+                        }
+                    }
+                }
+                v.div(.{ role: "status", class: "notice" }) { mut v =>
+                    if !s.error.is_empty() { line(mut v, "strong", s.error, "danger") }
+                    else if busy { v.text("Updating…") } else { v.text(s.notice) }
+                }
+                v.div(.{ key: s.tab }) { mut v =>
+                    if s.editor == "custom" { custom_editor(mut v, s, data); return }
+                    match s.tab {
+                        "Connections" => connections(mut v, s, data)
+                        "Model Selector" => selector(mut v, s, data)
+                        "Routing" => routing(mut v, s, data)
+                        "API Keys" => key_view(mut v, s, data)
+                        "Usage" => usage_view(mut v, s, data)
+                        "Subscriptions" => subscriptions(mut v, s)
+                        _ => overview(mut v, data)
+                    }
+                }
             }
         }
     }
@@ -102,12 +155,6 @@ priv fn overview(mut v: web.View<Msg>, data: std.json.Value) {
         if text_of(c, "auth_error") == "true" { errors += 1 }
     }
     v.section(.{ class: "strip" }) { mut v =>
-        v.el("img") { mut v =>
-            v.attr("src", "/assets/idle.gif")
-            v.attr("alt", "")
-            v.attr("width", "80")
-            v.attr("height", "72")
-        }
         for (label, value) in [("Active", "$active"), ("Paused", "$paused"), ("Cooling", "$cooling"), ("Auth errors", "$errors"), ("Routing", text_of(get(data, "policy"), "mode"))] {
             v.div { mut v => line(mut v, "small", label); line(mut v, "strong", value) }
         }
@@ -116,18 +163,16 @@ priv fn overview(mut v: web.View<Msg>, data: std.json.Value) {
         v.div(.{ class: "empty" }) { mut v =>
             line(mut v, "h2", "Connect your first account")
             line(mut v, "p", "Import a local CLI subscription or use a credential registered with vamp login.")
-            v.button("import", "Find subscriptions", .Tab("Subscriptions"), .{ class: "primary" })
-            v.button("manage", "Manage connections", .Tab("Connections"))
+            action(mut v, "import", "Find subscriptions", .Tab("Subscriptions"), .{ variant: .Primary })
+            action(mut v, "manage", "Manage connections", .Tab("Connections"))
         }
     }
     line(mut v, "h2", "Gateway usage")
-    v.div(.{ class: "scroll" }) { mut v =>
-        v.el("table") { mut v =>
-            usage_head(mut v, "Period · UTC")
-            v.el("tbody") { mut v =>
-                usage_row(mut v, "Today", get(data, "today"))
-                usage_row(mut v, "This month", get(data, "month"))
-            }
+    data_table(mut v, "Usage") { mut v =>
+        usage_head(mut v, "Period · UTC")
+        v.el("tbody") { mut v =>
+            usage_row(mut v, "Today", get(data, "today"))
+            usage_row(mut v, "This month", get(data, "month"))
         }
     }
     recent(mut v, data)
@@ -155,21 +200,21 @@ priv fn recent(mut v: web.View<Msg>, data: std.json.Value) {
     line(mut v, "h2", "Recent requests")
     let events = rows(data, "requests")
     if events.is_empty() { line(mut v, "p", "No requests yet. Only metadata will appear here.", "quiet"); return }
-    v.div(.{ class: "scroll" }) { mut v =>
-        v.el("table") { mut v =>
-            table_head(mut v, ["Time · UTC", "Connection", "Model", "Status", "Fallbacks", "TTFT · ms", "Latency · ms", "In / Out", "USD"])
-            v.el("tbody") { mut v =>
-                for e in events {
-                    v.el("tr") { mut v =>
-                        line(mut v, "td", stamp(count(e, "ts_ms")))
-                        for k in ["connection_id", "model", "status", "fallback_count", "ttft_ms", "latency_ms"] {
-                            line(mut v, "td", if get(e, k).is_null() { "—" } else { text_of(e, k) })
-                        }
-                        line(mut v, "td", "${count(e, "input_tokens")} / ${count(e, "output_tokens")}")
-                        line(mut v, "td", if get(e, "cost_usd").is_null() { "—" } else { money(amount(e, "cost_usd")) })
+    data_table(mut v, "Recent requests") { mut v =>
+        table_head(mut v, ["Time · UTC", "Connection", "Model", "Status", "Fallbacks", "TTFT · ms", "Latency · ms", "In / Out", "USD"])
+        v.el("tbody") { mut v =>
+            for e in events {
+                v.el("tr") { mut v =>
+                    line(mut v, "td", stamp(count(e, "ts_ms")))
+                    for k in ["connection_id", "model", "status", "fallback_count", "ttft_ms", "latency_ms"] {
+                        line(mut v, "td", if get(e, k).is_null() { "—" } else { text_of(e, k) })
                     }
+                    line(mut v, "td", "${count(e, "input_tokens")} / ${count(e, "output_tokens")}")
+                    line(mut v, "td", if get(e, "cost_usd").is_null() { "—" } else { money(amount(e, "cost_usd")) })
                 }
             }
         }
     }
 }
+
+priv fn tab_title(name: str) -> str { if name == "Routing" { "Model Routing" } else { name.clone() } }
