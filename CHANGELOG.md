@@ -2,6 +2,13 @@
 
 ## [v0.1.2](https://github.com/upamune/vamp/compare/v0.1.1...v0.1.2) - 2027-01-02
 
+### Gateway and dashboard
+
+- Choose pinned models and reasoning effort in Model Selector. Preview primary and fallback connections by model or task in Model Routing.
+- Connect Fireworks Nexus, RouterPlus Pass and custom upstream URLs.
+- Issue revocable service keys with limits on models, connections and spend. The separate inference listener is opt-in. Keep the dashboard on loopback.
+- Back up the database and master key before upgrading. The first start applies the new schema.
+
 ### Other Changes
 - chore: upgrade Blood toolchain from 0.0.28 to 0.0.29 by @upamune in https://github.com/upamune/vamp/pull/4
 - chore: upgrade Blood toolchain from 0.0.29 to 0.0.30 by @upamune in https://github.com/upamune/vamp/pull/6
