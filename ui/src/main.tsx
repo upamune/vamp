@@ -166,16 +166,18 @@ function NavFooter({ onNavigate, onHelp }: { onNavigate?: () => void; onHelp: ()
   }
   return (
     <div className="border-t border-border pt-3">
-      <button
+      <Button
+        variant="plain"
+        size="content"
         type="button"
-        className="flex w-full items-center gap-2.5 rounded-md px-3 py-1.5 text-sm text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        className="flex w-full justify-start gap-2.5 rounded-md border-0 px-3 py-1.5 font-normal text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
         onClick={onHelp}
         aria-keyshortcuts="Shift+/"
       >
         <Keyboard aria-hidden size={16} />
         <span>Shortcuts</span>
         <KeyHint name="help" className="ml-auto" />
-      </button>
+      </Button>
       <a
         href="/admin/passkeys"
         onClick={onNavigate}
@@ -184,15 +186,17 @@ function NavFooter({ onNavigate, onHelp }: { onNavigate?: () => void; onHelp: ()
         <Fingerprint size={16} aria-hidden="true" />
         <span>Passkeys</span>
       </a>
-      <button
+      <Button
+        variant="plain"
+        size="content"
         type="button"
         disabled={logout === "pending"}
         onClick={signOut}
-        className="flex w-full items-center gap-2.5 rounded-md px-3 py-1.5 text-sm text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        className="flex w-full justify-start gap-2.5 rounded-md border-0 px-3 py-1.5 font-normal text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
       >
         <LogOut size={16} aria-hidden="true" />
         <span>Sign out</span>
-      </button>
+      </Button>
       {logout === "failed" && (
         <p role="alert" className="px-3 text-xs text-destructive">
           Sign out failed. Try again.
@@ -214,15 +218,17 @@ function SkeletonContent() {
 
 function CommandButton({ onOpen }: { onOpen: () => void }) {
   return (
-    <button
+    <Button
+      variant="plain"
+      size="content"
       type="button"
       onFocus={loadShortcuts}
       onPointerEnter={loadShortcuts}
       onClick={onOpen}
-      className="mb-5 flex w-full items-center gap-2 rounded-md border border-border bg-background px-3 py-2 text-sm text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      className="mb-5 flex w-full justify-start gap-2 rounded-md border-border bg-background px-3 py-2 font-normal text-muted-foreground hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
     >
       <Search size={15} aria-hidden /> Commands <KeyHint name="palette" className="ml-auto" />
-    </button>
+    </Button>
   );
 }
 

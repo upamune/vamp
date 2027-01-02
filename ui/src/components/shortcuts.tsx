@@ -54,7 +54,7 @@ export function restoreShortcuts() {
 // Evaluate on the key event so portal menus and drag handles can take priority.
 export function canRunShortcut() {
   return !document.querySelector(
-    "dialog[open], [role=menu], [role=listbox]:not(dialog *), [data-dragging=true]",
+    "dialog[open], [role=dialog]:not([data-closed]), [role=alertdialog]:not([data-closed]), [role=menu], [role=listbox], [data-dragging=true]",
   );
 }
 

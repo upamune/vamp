@@ -1,6 +1,8 @@
 import { KeyHint, shortcuts } from "@/components/shortcuts";
 import { SelectField } from "@/components/ui/select";
 import { ConnectionStatus, ProviderIcon } from "@/components/connection";
+import { Checkbox } from "@/components/ui/checkbox";
+import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { Badge } from "@/components/ui/badge";
@@ -93,6 +95,56 @@ export const Actions: Story = {
       <Button variant="ghost">Ghost</Button>
       <Button variant="destructive">Destructive</Button>
       <Button disabled>Disabled</Button>
+    </div>
+  ),
+};
+
+export const Choices: Story = {
+  render: () => (
+    <div className="stack max-w-sm">
+      <label>
+        <Checkbox defaultChecked />
+        Keep provider prefix
+      </label>
+      <label>
+        <Checkbox />
+        <span className="mono min-w-0 wrap-anywhere">
+          demo/very-long-model-name-{"a".repeat(64)}
+        </span>
+      </label>
+      <label>
+        <Checkbox defaultChecked="indeterminate" />
+        Select all models
+      </label>
+      <label>
+        <Checkbox disabled />
+        Allow paid fallback
+      </label>
+      <RadioGroup className="row" name="credential" aria-label="Credential" defaultValue="none">
+        <label>
+          <RadioGroupItem value="saved" disabled /> Saved key
+        </label>
+        <label>
+          <RadioGroupItem value="new" /> New key
+        </label>
+        <label>
+          <RadioGroupItem value="none" /> No key (local)
+        </label>
+      </RadioGroup>
+      <RadioGroup
+        className="grid grid-cols-3 gap-1"
+        name="expiry"
+        aria-label="Expiration"
+        defaultValue="0"
+      >
+        <RadioGroupItem value="0">Never</RadioGroupItem>
+        <RadioGroupItem value="7">7 days</RadioGroupItem>
+        <RadioGroupItem value="30">30 days</RadioGroupItem>
+      </RadioGroup>
+      <label>
+        Priority
+        <Input type="number" defaultValue="0" />
+      </label>
     </div>
   ),
 };

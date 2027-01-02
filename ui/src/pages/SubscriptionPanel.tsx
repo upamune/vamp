@@ -1,6 +1,7 @@
 import { SelectField } from "@/components/ui/select";
 import { ProviderIcon } from "@/components/connection";
 import { Input } from "@/components/ui/input";
+import { ConfirmDialog } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
@@ -28,7 +29,8 @@ export default function SubscriptionPanel({ credentials }: { credentials: string
   const [detected, setDetected] = useState<string[]>([]);
   const [scanned, setScanned] = useState(false);
   const [scanning, setScanning] = useState(false);
-  const [importing, setImporting] = useState<string | null>(null);
+  const [pendingImport, setPendingImport] = useState<Vendor | null>(null);
+  const [importing, setImporting] = useState<Vendor | null>(null);
   const [imported, setImported] = useState<Record<string, string>>({});
   const [scanError, setScanError] = useState("");
   const [importError, setImportError] = useState("");
@@ -62,14 +64,8 @@ export default function SubscriptionPanel({ credentials }: { credentials: string
     }
   }
 
-  async function doImport(vendor: string) {
+  async function doImport(vendor: Vendor) {
     if (importing) return;
-    if (
-      !window.confirm(
-        `Import ${VENDOR_LABEL[vendor as Vendor]} from the gateway? This replaces any saved "${vendor}-import" credential.`,
-      )
-    )
-      return;
     setImporting(vendor);
     setImportError("");
     try {
@@ -85,7 +81,7 @@ export default function SubscriptionPanel({ credentials }: { credentials: string
         ...prev,
         [vendor]: ok ? "Imported." : r?.status === "not_found" ? "Not found." : "failed",
       }));
-      if (!ok && r?.reason) setImportError(`${VENDOR_LABEL[vendor as Vendor]}: ${r.reason}`);
+      if (!ok && r?.reason) setImportError(`${VENDOR_LABEL[vendor]}: ${r.reason}`);
     } catch (e) {
       setImportError(`Import failed for ${vendor}. ${(e as Error).message}`);
     } finally {
@@ -159,14 +155,17 @@ export default function SubscriptionPanel({ credentials }: { credentials: string
         className="inline-flex rounded-md border border-border bg-muted/40 p-0.5"
       >
         {(["import", "signin"] as const).map((f) => (
-          <button
+          <Button
             key={f}
+            type="button"
+            variant="ghost"
+            size="sm"
             aria-pressed={flow === f}
             onClick={() => setFlow(f)}
             className={cn(
-              "inline-flex items-center gap-1.5 rounded-sm px-3 py-1.5 text-xs font-medium transition-colors",
+              "rounded-sm px-3 text-xs",
               flow === f
-                ? "bg-background text-foreground shadow-xs"
+                ? "bg-background text-foreground shadow-xs hover:bg-background"
                 : "text-muted-foreground hover:text-foreground",
             )}
           >
@@ -176,7 +175,7 @@ export default function SubscriptionPanel({ credentials }: { credentials: string
               <LogIn className="size-3.5" aria-hidden="true" />
             )}
             {f === "import" ? "Import from CLI" : "Sign in"}
-          </button>
+          </Button>
         ))}
       </div>
 
@@ -237,8 +236,8 @@ export default function SubscriptionPanel({ credentials }: { credentials: string
                         <Button
                           size="sm"
                           variant="outline"
-                          onClick={() => doImport(v)}
-                          disabled={importing !== null}
+                          onClick={() => setPendingImport(v)}
+                          disabled={scanning || importing !== null}
                           className="h-7 gap-1.5 px-2.5 text-xs"
                         >
                           <Download className="size-3.5" aria-hidden="true" />
@@ -250,6 +249,15 @@ export default function SubscriptionPanel({ credentials }: { credentials: string
                 })}
               </ul>
             ))}
+          {pendingImport && (
+            <ConfirmDialog
+              title={`Import ${VENDOR_LABEL[pendingImport]} from the gateway?`}
+              description={`This replaces any saved "${pendingImport}-import" credential.`}
+              confirmLabel="Import"
+              onClose={() => setPendingImport(null)}
+              onConfirm={() => void doImport(pendingImport)}
+            />
+          )}
           {importError && (
             <p role="alert" className="text-xs text-destructive">
               {importError}

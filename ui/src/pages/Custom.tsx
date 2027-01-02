@@ -1,4 +1,7 @@
+import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
+import { Input } from "@/components/ui/input";
 import { SelectField } from "@/components/ui/select";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Button } from "@/components/ui/button";
 import { useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
@@ -191,7 +194,7 @@ export default function Custom({
         <div className="grid2">
           <label>
             <span>Connection ID</span>
-            <input
+            <Input
               type="text"
               value={id}
               readOnly={isEdit}
@@ -201,7 +204,7 @@ export default function Custom({
           </label>
           <label>
             <span>Base URL</span>
-            <input
+            <Input
               type="url"
               value={baseUrl}
               required
@@ -249,45 +252,31 @@ export default function Custom({
             )
           ) : (
             <>
-              <div className="row">
+              <RadioGroup<KeyMode>
+                className="row"
+                aria-label="Credential"
+                name="keyMode"
+                disabled={pending}
+                value={keyMode}
+                onValueChange={(mode) => {
+                  if (mode === null || mode === keyMode) return;
+                  setKeyMode(mode);
+                  resetLoaded();
+                }}
+              >
                 <label>
-                  <input
-                    type="radio"
-                    name="keyMode"
-                    checked={keyMode === "saved"}
-                    disabled={savedCredentials.length === 0}
-                    onChange={() => {
-                      setKeyMode("saved");
-                      resetLoaded();
-                    }}
-                  />
-                  <span>Saved key</span>
+                  <RadioGroupItem value="saved" disabled={savedCredentials.length === 0} />
+                  Saved key
                 </label>
                 <label>
-                  <input
-                    type="radio"
-                    name="keyMode"
-                    checked={keyMode === "new"}
-                    onChange={() => {
-                      setKeyMode("new");
-                      resetLoaded();
-                    }}
-                  />
-                  <span>New key</span>
+                  <RadioGroupItem value="new" />
+                  New key
                 </label>
                 <label>
-                  <input
-                    type="radio"
-                    name="keyMode"
-                    checked={keyMode === "none"}
-                    onChange={() => {
-                      setKeyMode("none");
-                      resetLoaded();
-                    }}
-                  />
-                  <span>No key (local)</span>
+                  <RadioGroupItem value="none" />
+                  No key (local)
                 </label>
-              </div>
+              </RadioGroup>
               {keyMode === "saved" && (
                 <div className="flex flex-col gap-1.5">
                   <label htmlFor="custom-saved-credential">Saved credential</label>
@@ -310,7 +299,7 @@ export default function Custom({
               {keyMode === "new" && (
                 <label>
                   <span>API key</span>
-                  <input
+                  <Input
                     ref={apiKeyRef}
                     onChange={resetLoaded}
                     type="password"
@@ -343,7 +332,7 @@ export default function Custom({
         <div className="stack">
           <label>
             <span>Filter models</span>
-            <input type="text" value={filter} onChange={(e) => setFilter(e.target.value)} />
+            <Input type="text" value={filter} onChange={(e) => setFilter(e.target.value)} />
           </label>
           <div className="stack">
             {rendered.length === 0 && <span className="muted">No models match.</span>}
@@ -352,13 +341,12 @@ export default function Custom({
               const atLimit = !checked && selectedModels.size >= MAX_SELECTED;
               return (
                 <label key={m} className="mono">
-                  <input
-                    type="checkbox"
+                  <Checkbox
                     checked={checked}
                     disabled={pending || atLimit}
-                    onChange={() => toggleModel(m)}
+                    onCheckedChange={() => toggleModel(m)}
                   />
-                  <span>{m}</span>
+                  <span className="min-w-0 wrap-anywhere">{m}</span>
                 </label>
               );
             })}

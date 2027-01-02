@@ -39,7 +39,6 @@ const meta = {
   ],
   beforeEach: () => {
     const originalFetch = window.fetch;
-    const originalConfirm = window.confirm;
 
     const fetchMock = fn(
       async (input: RequestInfo | URL, _init?: RequestInit): Promise<Response> => {
@@ -64,13 +63,10 @@ const meta = {
       },
     );
 
-    const confirmMock = fn(() => true);
     window.fetch = fetchMock as unknown as typeof window.fetch;
-    window.confirm = confirmMock;
 
     return () => {
       window.fetch = originalFetch;
-      window.confirm = originalConfirm;
     };
   },
 } satisfies Meta<typeof Connections>;
@@ -96,24 +92,34 @@ export const ProbeSendsOneCheckAccess: Story = {
     const popup = within(document.body);
     await userEvent.click(await popup.findByRole("menuitem", { name: "Test" }));
     const sendButton = await canvas.findByRole("button", { name: /send probe/i });
-    await userEvent.click(sendButton);
+    const fetchMock = window.fetch as unknown as ReturnType<typeof fn>;
+    const probeCalls = () =>
+      fetchMock.mock.calls.filter(
+        ([path]) => typeof path === "string" && path.endsWith("/check_access"),
+      );
+    const openConfirmation = async () => {
+      await userEvent.click(sendButton);
+      const dialog = within(await popup.findByRole("alertdialog", { name: /real probe request/i }));
+      await expect(dialog.getByText(/may incur charges/i)).toBeInTheDocument();
+      const cancel = dialog.getByRole("button", { name: "Cancel" });
+      await waitFor(() => expect(cancel).toHaveFocus());
+      await expect(probeCalls()).toHaveLength(0);
+      return dialog;
+    };
 
+    await openConfirmation();
+    await userEvent.keyboard("{Escape}");
+    await waitFor(() => expect(sendButton).toHaveFocus());
+
+    const cancelled = await openConfirmation();
+    await userEvent.click(cancelled.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(sendButton).toHaveFocus());
+
+    const confirmed = await openConfirmation();
+    await userEvent.click(confirmed.getByRole("button", { name: "Send probe" }));
     await canvas.findByText("mock-model");
-    await waitFor(() => {
-      const fetchMock = window.fetch as unknown as ReturnType<typeof fn>;
-      const checkCalls = fetchMock.mock.calls.filter(([input]) => {
-        const url =
-          typeof input === "string"
-            ? input
-            : input instanceof URL
-              ? input.toString()
-              : (input as Request).url;
-        return url.endsWith("/check_access");
-      });
-      expect(checkCalls).toHaveLength(1);
-    });
-
-    await expect(canvas.getByText("mock-model")).toBeInTheDocument();
+    await expect(probeCalls()).toHaveLength(1);
+    await expect(probeCalls()[0][1]).toMatchObject({ method: "POST" });
     await expect(canvas.getByText("200")).toBeInTheDocument();
   },
 };

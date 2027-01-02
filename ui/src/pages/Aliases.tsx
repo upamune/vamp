@@ -27,6 +27,9 @@ import { ModelPicker } from "../components/model-picker";
 import { ProviderIcon } from "../components/connection";
 import { SelectField } from "../components/ui/select";
 import { Button } from "../components/ui/button";
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "../components/ui/collapsible";
+import { Input } from "../components/ui/input";
+import { Tooltip } from "../components/ui/tooltip";
 import { useGraph, post, type Overview, type PathTarget, type RouteModel } from "../api";
 
 type Props = { data: Overview };
@@ -85,16 +88,18 @@ function SortableTarget({
       className={isDragging ? "relative z-10 rounded-md bg-card shadow-md ring-1 ring-border" : ""}
     >
       <div className="flex items-start gap-2 py-1.5">
-        <button
+        <Button
           type="button"
+          variant="ghost"
+          size="icon-sm"
           ref={setActivatorNodeRef}
           {...attributes}
           {...listeners}
           aria-label={`Reorder target ${index + 1}`}
-          className="mt-1 flex h-7 w-7 shrink-0 touch-none cursor-grab items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground active:cursor-grabbing"
+          className="mt-1 touch-none cursor-grab rounded text-muted-foreground active:cursor-grabbing"
         >
           <GripVertical size={15} aria-hidden />
-        </button>
+        </Button>
         <span className="mt-1.5 w-4 shrink-0 text-right text-xs font-medium tabular-nums text-muted-foreground">
           {index + 1}
         </span>
@@ -117,15 +122,17 @@ function SortableTarget({
             disabled={!target.connection}
           />
         </div>
-        <button
+        <Button
           type="button"
+          variant="ghost"
+          size="icon-sm"
           aria-label={`Remove target ${index + 1}`}
           onClick={() => onRemove(target.key)}
           disabled={!canRemove}
-          className="mt-1 flex h-7 w-7 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-destructive disabled:opacity-40"
+          className="mt-1 rounded text-muted-foreground hover:text-destructive disabled:opacity-40"
         >
           <X size={15} aria-hidden />
-        </button>
+        </Button>
       </div>
     </li>
   );
@@ -232,14 +239,14 @@ function InlineEditor({
       <div className="flex flex-wrap items-end gap-2">
         <label className="flex min-w-0 max-w-sm flex-1 flex-col gap-1 text-xs">
           <span className="text-muted-foreground">Alias name</span>
-          <input
+          <Input
             type="text"
             value={state.alias}
             onChange={(e) => onChange({ ...state, alias: e.target.value, error: null })}
             readOnly={state.mode === "edit"}
             autoFocus={state.mode === "create"}
             placeholder="e.g. fast"
-            className="h-8 rounded-md border border-input bg-background px-2 text-sm text-foreground shadow-xs focus-visible:border-ring focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 read-only:opacity-70"
+            className="rounded-md bg-background px-2 text-sm text-foreground shadow-xs read-only:opacity-70"
           />
           {taken && (
             <span role="alert" className="text-destructive">
@@ -526,22 +533,26 @@ export default function Aliases({ data }: Props) {
               >
                 <div className="min-w-0 flex-1">
                   <div className="flex min-w-0 items-center gap-1">
-                    <button
-                      type="button"
-                      title="Copy alias name"
-                      onClick={() => {
-                        clipboard.copy(model);
-                        setNotice(`Copied "${model}".`);
-                      }}
-                      className="inline-flex min-w-0 items-center gap-1 rounded-sm px-0.5 text-left text-sm font-medium text-foreground hover:text-primary"
-                    >
-                      <span className="min-w-0 wrap-anywhere">{model}</span>
-                      {clipboard.copied && notice === `Copied "${model}".` ? (
-                        <Check size={13} aria-hidden className="shrink-0 text-primary" />
-                      ) : (
-                        <Copy size={12} aria-hidden className="shrink-0 text-muted-foreground" />
-                      )}
-                    </button>
+                    <Tooltip content="Copy alias name">
+                      <Button
+                        type="button"
+                        variant="plain"
+                        size="content"
+                        aria-label={`Copy alias name ${model}`}
+                        onClick={() => {
+                          clipboard.copy(model);
+                          setNotice(`Copied "${model}".`);
+                        }}
+                        className="max-w-full gap-1 rounded-sm border-0 px-0.5 text-left text-foreground hover:text-primary"
+                      >
+                        <span className="min-w-0 wrap-anywhere">{model}</span>
+                        {clipboard.copied && notice === `Copied "${model}".` ? (
+                          <Check size={13} aria-hidden className="shrink-0 text-primary" />
+                        ) : (
+                          <Copy size={12} aria-hidden className="shrink-0 text-muted-foreground" />
+                        )}
+                      </Button>
+                    </Tooltip>
                   </div>
                   <ol className="mt-1 space-y-0.5">
                     {targets.map((t, i) => (
@@ -578,24 +589,26 @@ function SingleAliases({ aliases }: { aliases: Overview["aliases"] }) {
   const pages = Math.ceil(aliases.length / 20);
   const cursor = Math.min(page, pages - 1);
   return (
-    <details className="group rounded-lg border px-4">
-      <summary className="flex cursor-pointer list-none items-center gap-2 py-3 text-sm font-medium">
-        <ChevronRight aria-hidden className="size-4 group-open:rotate-90" />
+    <Collapsible className="rounded-lg border px-4">
+      <CollapsibleTrigger className="group flex w-full items-center gap-2 rounded-md py-3 text-left text-sm font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+        <ChevronRight aria-hidden className="size-4 shrink-0 group-aria-expanded:rotate-90" />
         Single-model aliases ({aliases.length})
-      </summary>
-      <p className="text-sm text-muted-foreground">
-        Manage these shortcuts with <code>vamp alias</code>. Each uses the target model’s connection
-        order.
-      </p>
-      <dl className="my-3 divide-y text-sm">
-        {aliases.slice(cursor * 20, cursor * 20 + 20).map((a) => (
-          <div key={a.alias} className="grid gap-1 py-2 wrap-anywhere sm:grid-cols-2">
-            <dt className="font-medium">{a.alias}</dt>
-            <dd className="text-muted-foreground">{a.target_model}</dd>
-          </div>
-        ))}
-      </dl>
-      <Pagination page={cursor} pages={pages} onPage={setPage} />
-    </details>
+      </CollapsibleTrigger>
+      <CollapsibleContent>
+        <p className="text-sm text-muted-foreground">
+          Manage these shortcuts with <code>vamp alias</code>. Each uses the target model’s
+          connection order.
+        </p>
+        <dl className="my-3 divide-y text-sm">
+          {aliases.slice(cursor * 20, cursor * 20 + 20).map((a) => (
+            <div key={a.alias} className="grid gap-1 py-2 wrap-anywhere sm:grid-cols-2">
+              <dt className="font-medium">{a.alias}</dt>
+              <dd className="text-muted-foreground">{a.target_model}</dd>
+            </div>
+          ))}
+        </dl>
+        <Pagination page={cursor} pages={pages} onPage={setPage} />
+      </CollapsibleContent>
+    </Collapsible>
   );
 }

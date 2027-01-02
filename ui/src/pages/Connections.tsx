@@ -7,6 +7,9 @@ import Custom from "./Custom";
 import { useMemo, useState, useRef, useLayoutEffect, type FormEvent, type ReactNode } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Plus, Search, KeyRound, X, LogIn } from "lucide-react";
+import { ConfirmDialog } from "@/components/ui/alert-dialog";
+import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
+import { PauseDialog } from "@/components/ui/pause-dialog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { post, type Connection, type Overview } from "../api";
@@ -98,33 +101,8 @@ export default function Connections({ data }: Props) {
   const [page, setPage] = useState(0);
   const pages = Math.max(1, Math.ceil(list.length / 20));
   const cursor = Math.min(page, pages - 1);
-  const pause = (c: Connection) => {
-    const raw = prompt(
-      `Pause ${c.id} for how many seconds? Leave blank to pause indefinitely.`,
-      "",
-    );
-    if (raw === null) return;
-    const body: { id: string; action: "pause"; pause_seconds?: number } = {
-      id: c.id,
-      action: "pause",
-    };
-    const n = num(raw);
-    if (n !== undefined) {
-      if (!Number.isSafeInteger(n) || n < 1)
-        return setErr("Enter a positive whole number of seconds.");
-      body.pause_seconds = n;
-    }
-    void run("pause-" + c.id, "set_connection_state", body);
-  };
-
   const resume = (c: Connection) =>
     void run("resume-" + c.id, "set_connection_state", { id: c.id, action: "resume" });
-
-  const remove = (c: Connection) => {
-    if (confirm(`Remove ${c.id} from routing? The credential stays registered.`)) {
-      void run("rm-" + c.id, "remove_connection", { id: c.id });
-    }
-  };
 
   const move = async (c: Connection, priority: number) => {
     if (busy || priority === c.priority || priority < 0 || priority >= data.connections.length)
@@ -151,21 +129,22 @@ export default function Connections({ data }: Props) {
       setBusy(null);
     }
   };
-  const [position, setPosition] = useState<Connection | null>(null);
+  const [dialog, setDialog] = useState<{
+    kind: "pause" | "remove" | "position";
+    conn: Connection;
+  } | null>(null);
+  const closeDialog = () => setDialog(null);
   const act = (c: Connection, action: string) => {
     switch (action) {
       case "pause":
-        return pause(c);
+      case "remove":
+      case "position":
+        return setDialog({ kind: action, conn: c });
       case "resume":
         return resume(c);
-      case "remove":
-        return remove(c);
       case "activate":
       case "deactivate":
         return void run("state-" + c.id, "set_connection_state", { id: c.id, action });
-      case "position":
-        setPosition(c);
-        break;
       case "probe":
         openProbe(c);
         break;
@@ -354,14 +333,42 @@ export default function Connections({ data }: Props) {
         onMove={move}
         onAction={act}
       />
-      {position && (
+      {dialog?.kind === "pause" && (
+        <PauseDialog
+          name={dialog.conn.id}
+          onClose={closeDialog}
+          onPause={(seconds) => {
+            closeDialog();
+            const { id } = dialog.conn;
+            void run("pause-" + id, "set_connection_state", {
+              id,
+              action: "pause",
+              pause_seconds: seconds,
+            });
+          }}
+        />
+      )}
+      {dialog?.kind === "remove" && (
+        <ConfirmDialog
+          title={`Remove ${dialog.conn.id} from routing?`}
+          description="The credential stays registered."
+          confirmLabel="Remove"
+          destructive
+          onClose={closeDialog}
+          onConfirm={() => {
+            const { id } = dialog.conn;
+            void run("rm-" + id, "remove_connection", { id });
+          }}
+        />
+      )}
+      {dialog?.kind === "position" && (
         <PositionDialog
-          conn={position}
+          conn={dialog.conn}
           count={data.connections.length}
-          onClose={() => setPosition(null)}
+          onClose={closeDialog}
           onMove={(index) => {
-            void move(position, index);
-            setPosition(null);
+            closeDialog();
+            void move(dialog.conn, index);
           }}
         />
       )}
@@ -381,39 +388,40 @@ function PositionDialog({
   onMove: (index: number) => void;
 }) {
   return (
-    <dialog
-      ref={(node) => {
-        if (node && !node.open) node.showModal();
+    <Dialog
+      defaultOpen
+      onOpenChange={(open) => {
+        if (!open) onClose();
       }}
-      onCancel={onClose}
-      className="fixed inset-0 m-auto w-80 max-w-[calc(100%-2rem)] rounded-xl border bg-card text-foreground p-5 shadow-xl backdrop:bg-black/30"
     >
-      <form
-        className="stack"
-        onSubmit={(e) => {
-          e.preventDefault();
-          onMove(Number(new FormData(e.currentTarget).get("position")) - 1);
-        }}
-      >
-        <h3 className="wrap-anywhere">Move {conn.id}</h3>
-        <Field label={`Position (1 to ${count})`}>
-          <Input
-            type="number"
-            name="position"
-            min={1}
-            max={count}
-            defaultValue={String(conn.priority + 1)}
-            required
-          />
-        </Field>
-        <div className="flex justify-end gap-2">
-          <Button type="button" variant="outline" onClick={onClose}>
-            Cancel
-          </Button>
-          <Button type="submit">Move</Button>
-        </div>
-      </form>
-    </dialog>
+      <DialogContent className="w-80" initialFocus="input">
+        <form
+          className="stack"
+          onSubmit={(e) => {
+            e.preventDefault();
+            onMove(Number(new FormData(e.currentTarget).get("position")) - 1);
+          }}
+        >
+          <DialogTitle className="font-semibold">Move {conn.id}</DialogTitle>
+          <Field label={`Position (1 to ${count})`}>
+            <Input
+              type="number"
+              name="position"
+              min={1}
+              max={count}
+              defaultValue={String(conn.priority + 1)}
+              required
+            />
+          </Field>
+          <div className="flex justify-end gap-2">
+            <Button type="button" variant="outline" onClick={onClose}>
+              Cancel
+            </Button>
+            <Button type="submit">Move</Button>
+          </div>
+        </form>
+      </DialogContent>
+    </Dialog>
   );
 }
 
@@ -493,11 +501,10 @@ function ProbePanel({
   busy: boolean;
 }) {
   const [model, setModel] = useState("");
+  const [confirming, setConfirming] = useState(false);
   const submit = (e: FormEvent) => {
     e.preventDefault();
-    if (!confirm(`Send a real probe request for ${conn.id}? It may incur charges.`)) return;
-    setResult(null);
-    onRun(model.trim() ? { model: model.trim() } : {});
+    if (!busy) setConfirming(true);
   };
   return (
     <div className="rounded-lg border border-border bg-card p-3">
@@ -530,6 +537,18 @@ function ProbePanel({
           </Button>
         </div>
       </form>
+      {confirming && (
+        <ConfirmDialog
+          title={`Send a real probe request for ${conn.id}?`}
+          description="It may incur charges."
+          confirmLabel="Send probe"
+          onClose={() => setConfirming(false)}
+          onConfirm={() => {
+            setResult(null);
+            onRun(model.trim() ? { model: model.trim() } : {});
+          }}
+        />
+      )}
       {result && result.attempts.length > 0 && (
         <div className="mt-2 overflow-x-auto">
           <table className="w-full text-xs">

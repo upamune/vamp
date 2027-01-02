@@ -9,6 +9,7 @@ import {
   ComboboxItem,
   ComboboxItemIndicator,
 } from "@ui-sdk/react/combobox";
+import { Tooltip } from "./ui/tooltip";
 import type { RouteModel } from "../api";
 
 export interface ModelPickerProps {
@@ -49,17 +50,18 @@ export function ModelPicker({ models, label, value, onValueChange, disabled }: M
       }}
       filter={false}
     >
-      <ComboboxTrigger
-        ref={setButton}
-        aria-label={label}
-        type="button"
-        disabled={disabled}
-        title={value || label}
-        className="flex h-9 w-full min-w-0 items-center justify-between rounded-md border border-input bg-transparent px-3 gap-2 py-1 text-sm shadow-sm transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
-      >
-        <span className="truncate text-left">{value || "Select model"}</span>
-        <ChevronDown aria-hidden className="h-4 w-4 shrink-0 opacity-50" />
-      </ComboboxTrigger>
+      <Tooltip content={value || label} disabled={disabled}>
+        <ComboboxTrigger
+          ref={setButton}
+          aria-label={label}
+          type="button"
+          disabled={disabled}
+          className="flex h-9 w-full min-w-0 items-center justify-between rounded-md border border-input bg-transparent px-3 gap-2 py-1 text-sm shadow-sm transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
+        >
+          <span className="truncate text-left">{value || "Select model"}</span>
+          <ChevronDown aria-hidden className="h-4 w-4 shrink-0 opacity-50" />
+        </ComboboxTrigger>
+      </Tooltip>
       <ComboboxContent
         anchor={button}
         sideOffset={5}

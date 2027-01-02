@@ -61,15 +61,18 @@
     font-size: 0.875rem;
     font-weight: 600;
   }
-  input[type="checkbox"],
-  input[type="radio"] {
-    accent-color: var(--primary);
-  }
   @media (pointer: coarse) {
-    :is(main, header, nav) :is(button, a, input:not([type="checkbox"], [type="radio"])) {
+    :is(main, header, nav, [role="dialog"])
+      :is(
+        button:not([role="checkbox"], [role="radio"]),
+        a,
+        input:not([type="checkbox"], [type="radio"])
+      ),
+    label:has(> :is([role="checkbox"], [role="radio"])),
+    [role="radiogroup"] > [role="radio"] {
       min-height: 44px;
     }
-    main :is(input, textarea) {
+    :is(main, [role="dialog"]) :is(input, textarea) {
       font-size: 16px;
     }
   }
@@ -193,11 +196,16 @@
     color: var(--foreground);
   }
 
-  label:has(> input[type="checkbox"], > input[type="radio"]) {
+  label:has(> :is([role="checkbox"], [role="radio"])) {
     flex-direction: row;
     align-items: center;
     gap: 8px;
     font-weight: 400;
+  }
+
+  label:has(> :is([role="checkbox"], [role="radio"])[data-disabled]) {
+    color: var(--muted-foreground);
+    cursor: not-allowed;
   }
 
   input:not([type="checkbox"], [type="radio"]),

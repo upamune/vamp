@@ -1,10 +1,13 @@
+import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { KeyHint, useShortcut } from "@/components/shortcuts";
-import { useLayoutEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { useMemo, useState, type FormEvent } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Ban, Check, Copy, KeyRound, Plus, RotateCw, X } from "lucide-react";
 import { post, fmt, money, stamp, type Overview } from "../api";
 import { useClipboard } from "@mantine/hooks";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { ActionMenu } from "@/components/action-menu";
 
@@ -146,10 +149,9 @@ export default function Keys({ data }: Props) {
             <div className="flex flex-wrap items-center gap-3">
               {revoked.length > 0 && (
                 <label className="flex flex-row! items-center gap-2 text-sm">
-                  <input
-                    type="checkbox"
+                  <Checkbox
                     checked={showRevoked}
-                    onChange={(e) => setShowRevoked(e.target.checked)}
+                    onCheckedChange={(checked) => setShowRevoked(checked === true)}
                   />
                   Show revoked ({revoked.length})
                 </label>
@@ -248,21 +250,10 @@ function CreateKeyDialog({
   onCreated: (secret: string) => void | Promise<void>;
   onBusy: (b: boolean) => void;
 }) {
-  const dialogRef = useRef<HTMLDialogElement | null>(null);
-  const nameRef = useRef<HTMLInputElement | null>(null);
-
   const [name, setName] = useState("");
   const [days, setDays] = useState(0);
   const [localErr, setLocalErr] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
-
-  useLayoutEffect(() => {
-    const dlg = dialogRef.current;
-    if (!dlg) return;
-    dlg.showModal();
-    nameRef.current?.focus();
-    return () => dlg.close();
-  }, []);
 
   async function submit(e: FormEvent) {
     e.preventDefault();
@@ -293,80 +284,78 @@ function CreateKeyDialog({
   }
 
   return (
-    <dialog
-      ref={dialogRef}
-      onCancel={(e) => {
-        e.preventDefault();
-        if (!submitting) onClose();
+    <Dialog
+      open
+      dismissible={!submitting}
+      closeOnOutsidePress={false}
+      onOpenChange={(open) => {
+        if (!open && !submitting) onClose();
       }}
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="create-key-title"
-      className="fixed inset-0 m-auto h-fit w-[min(32rem,calc(100vw-2rem))] rounded-lg border bg-background p-0 text-foreground shadow-lg backdrop:bg-black/50 open:flex open:flex-col"
     >
-      <form onSubmit={submit} className="flex flex-col gap-4 p-4">
-        <div className="flex items-center justify-between gap-2">
-          <h2 id="create-key-title" className="flex items-center gap-2 text-base font-semibold">
-            <KeyRound aria-hidden="true" size={16} /> New API key
-          </h2>
-          <Button
-            type="button"
-            variant="ghost"
-            aria-label="Close"
-            disabled={submitting}
-            onClick={onClose}
-          >
-            <X aria-hidden="true" size={16} />
-          </Button>
-        </div>
+      <DialogContent initialFocus="#ck-name" className="w-lg p-0">
+        <form onSubmit={submit} className="flex flex-col gap-4 p-4">
+          <div className="flex items-center justify-between gap-2">
+            <DialogTitle className="flex items-center gap-2 text-base font-semibold">
+              <KeyRound aria-hidden="true" size={16} /> New API key
+            </DialogTitle>
+            <Button
+              type="button"
+              variant="ghost"
+              aria-label="Close"
+              disabled={submitting}
+              onClick={onClose}
+            >
+              <X aria-hidden="true" size={16} />
+            </Button>
+          </div>
 
-        <div className="flex flex-col gap-1">
-          <label htmlFor="ck-name" className="text-sm font-medium">
-            Name
-          </label>
-          <Input
-            ref={nameRef}
-            id="ck-name"
-            name="name"
-            className="mono"
-            autoComplete="off"
-            spellCheck={false}
-            maxLength={128}
-            disabled={submitting}
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-            placeholder="laptop"
-            required
-            aria-describedby="ck-name-help"
-          />
-          <p id="ck-name-help" className="text-xs text-muted-foreground">
-            This key can use all models without per-key limits.
-          </p>
-        </div>
+          <div className="flex flex-col gap-1">
+            <label htmlFor="ck-name" className="text-sm font-medium">
+              Name
+            </label>
+            <Input
+              id="ck-name"
+              name="name"
+              className="mono"
+              autoComplete="off"
+              spellCheck={false}
+              maxLength={128}
+              disabled={submitting}
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder="laptop"
+              required
+              aria-describedby="ck-name-help"
+            />
+            <p id="ck-name-help" className="text-xs text-muted-foreground">
+              This key can use all models without per-key limits.
+            </p>
+          </div>
 
-        <div className="flex flex-col gap-1">
-          <label htmlFor="ck-days" className="text-sm font-medium">
-            Expiration
-          </label>
-          <ExpiryPicker id="ck-days" value={days} onChange={setDays} disabled={submitting} />
-        </div>
+          <div className="flex flex-col gap-1">
+            <span id="ck-days-label" className="text-sm font-medium">
+              Expiration
+            </span>
+            <ExpiryPicker id="ck-days" value={days} onChange={setDays} disabled={submitting} />
+          </div>
 
-        {localErr && (
-          <p role="alert" className="text-sm text-destructive">
-            {localErr}
-          </p>
-        )}
+          {localErr && (
+            <p role="alert" className="text-sm text-destructive">
+              {localErr}
+            </p>
+          )}
 
-        <div className="flex flex-wrap items-center justify-end gap-2">
-          <Button type="button" variant="outline" disabled={submitting} onClick={onClose}>
-            Cancel
-          </Button>
-          <Button type="submit" variant="default" disabled={submitting}>
-            {submitting ? "Creating…" : "Create key"}
-          </Button>
-        </div>
-      </form>
-    </dialog>
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            <Button type="button" variant="outline" disabled={submitting} onClick={onClose}>
+              Cancel
+            </Button>
+            <Button type="submit" variant="default" disabled={submitting}>
+              {submitting ? "Creating…" : "Create key"}
+            </Button>
+          </div>
+        </form>
+      </DialogContent>
+    </Dialog>
   );
 }
 
@@ -382,37 +371,23 @@ function ExpiryPicker({
   disabled?: boolean;
 }) {
   return (
-    <div
+    <RadioGroup
       id={id}
-      role="radiogroup"
-      aria-label="Expiration"
+      name={`${id}-opt`}
+      aria-labelledby={`${id}-label`}
+      value={String(value)}
+      onValueChange={(days) => {
+        if (days !== null) onChange(Number(days));
+      }}
+      disabled={disabled}
       className="grid grid-cols-3 gap-1 sm:grid-cols-5"
     >
-      {EXPIRY_OPTIONS.map((opt) => {
-        const checked = value === opt.value;
-        return (
-          <label
-            key={opt.value}
-            className={`flex cursor-pointer focus-within:ring-2 focus-within:ring-ring items-center justify-center rounded-md border px-1 py-2 text-center text-sm transition-colors ${
-              checked
-                ? "border-primary bg-primary/10 font-medium"
-                : "border-border hover:bg-accent/50"
-            } ${disabled ? "pointer-events-none opacity-50" : ""}`}
-          >
-            <input
-              type="radio"
-              name={`${id}-opt`}
-              className="sr-only"
-              value={opt.value}
-              checked={checked}
-              disabled={disabled}
-              onChange={() => onChange(opt.value)}
-            />
-            <span>{opt.label}</span>
-          </label>
-        );
-      })}
-    </div>
+      {EXPIRY_OPTIONS.map((opt) => (
+        <RadioGroupItem key={opt.value} value={String(opt.value)}>
+          {opt.label}
+        </RadioGroupItem>
+      ))}
+    </RadioGroup>
   );
 }
 

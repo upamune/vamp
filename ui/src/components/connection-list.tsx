@@ -32,6 +32,8 @@ import {
 
 import { ConnectionStatus, ProviderIcon } from "@/components/connection";
 import { fmt, money, stamp, type Connection } from "../api";
+import { Button } from "./ui/button";
+import { Tooltip } from "./ui/tooltip";
 import { ActionMenu } from "./action-menu";
 
 export type ConnectionListProps = {
@@ -94,33 +96,38 @@ function ConnectionRow({ c, busy, draggable, expanded, onToggle, onAction }: Row
       }
     >
       <div className="flex items-center gap-1 px-1 py-2 sm:gap-3 sm:px-3 sm:py-3">
-        <button
+        <Tooltip content="Drag to reorder" disabled={!draggable || busy || isDragging}>
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon"
+            ref={setActivatorNodeRef}
+            {...attributes}
+            {...listeners}
+            disabled={!draggable || busy}
+            aria-label={`Reorder ${c.id}`}
+            className="h-10 touch-none cursor-grab rounded-md text-muted-foreground active:cursor-grabbing disabled:opacity-40 disabled:cursor-default pointer-coarse:w-11"
+          >
+            <GripVertical size={17} aria-hidden />
+          </Button>
+        </Tooltip>
+        <Button
           type="button"
-          ref={setActivatorNodeRef}
-          {...attributes}
-          {...listeners}
-          disabled={!draggable || busy}
-          aria-label={`Reorder ${c.id}`}
-          title={draggable ? "Drag to reorder" : undefined}
-          className="flex h-10 w-8 shrink-0 touch-none cursor-grab items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground active:cursor-grabbing disabled:opacity-40 disabled:cursor-default pointer-coarse:w-11"
-        >
-          <GripVertical size={17} aria-hidden />
-        </button>
-        <button
-          type="button"
+          variant="plain"
+          size="content"
           aria-label={`Details for ${c.id}`}
           onClick={onToggle}
           aria-expanded={expanded}
-          className="group flex min-w-0 flex-1 items-center gap-2.5 text-left sm:gap-3"
+          className="flex-1 gap-2.5 border-0 text-left font-normal sm:gap-3"
         >
           <ProviderIcon provider={c.provider} size={20} />
           <span className="min-w-0 flex-1">
             <span className="flex items-center gap-1 text-sm font-medium">
               <span className="min-w-0 wrap-anywhere">{c.id}</span>
               {expanded ? (
-                <ChevronDown size={14} aria-hidden className="shrink-0 text-muted-foreground" />
+                <ChevronDown aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />
               ) : (
-                <ChevronRight size={14} aria-hidden className="shrink-0 text-muted-foreground" />
+                <ChevronRight aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />
               )}
             </span>
             <span className="mt-0.5 block text-xs text-muted-foreground wrap-anywhere">
@@ -132,7 +139,7 @@ function ConnectionRow({ c, busy, draggable, expanded, onToggle, onAction }: Row
               <span>{fmt(c.month.requests)} req</span>
             </span>
           </span>
-        </button>
+        </Button>
         <div className="hidden w-28 shrink-0 lg:block">
           <ConnectionStatus state={status} />
         </div>

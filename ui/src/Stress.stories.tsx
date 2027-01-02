@@ -15,6 +15,7 @@ import {
   type ReactNode,
 } from "react";
 import type { Overview as Summary, Graph } from "./api";
+import { Button } from "./components/ui/button";
 import { healthy, empty } from "./fixtures";
 import { worst, one, huge, graphFor } from "./stress";
 import OverviewPage from "./pages/Overview";
@@ -142,20 +143,22 @@ function Toggle({ value, onChange }: { value: DatasetKey; onChange: (next: Datas
         {ORDER.map((key) => {
           const active = key === value;
           return (
-            <button
+            <Button
+              variant="plain"
+              size="xs"
               key={key}
               aria-pressed={active}
               type="button"
               onClick={() => onChange(key)}
               className={
-                "rounded-sm px-2 py-1 whitespace-nowrap " +
+                "h-auto rounded-sm border-0 px-2 py-1 text-[11px] sm:text-xs " +
                 (active
                   ? "bg-white text-neutral-900 shadow"
                   : "text-neutral-600 hover:text-neutral-900")
               }
             >
               {LABELS[key]}
-            </button>
+            </Button>
           );
         })}
       </div>

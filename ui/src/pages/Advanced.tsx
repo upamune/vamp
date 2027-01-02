@@ -1,5 +1,7 @@
+import { Input } from "@/components/ui/input";
 import { SelectField } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Button } from "@/components/ui/button";
 import { useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
@@ -59,7 +61,7 @@ export default function Advanced({
         <div className="grid2">
           <label>
             ID
-            <input name="id" required defaultValue="" />
+            <Input name="id" required defaultValue="" />
           </label>
           <div className="flex flex-col gap-1.5">
             <label htmlFor="advanced-credential">Credential</label>
@@ -74,11 +76,11 @@ export default function Advanced({
           </div>
           <label>
             Provider
-            <input name="provider" required defaultValue="" />
+            <Input name="provider" required defaultValue="" />
           </label>
           <label>
             Base URL
-            <input name="base_url" type="url" required defaultValue="" />
+            <Input name="base_url" type="url" required defaultValue="" />
           </label>
           <div className="flex flex-col gap-1.5">
             <label htmlFor="advanced-protocol">Protocol</label>
@@ -117,29 +119,29 @@ export default function Advanced({
         </div>
         <label>
           Priority
-          <input name="priority" type="number" defaultValue={c?.priority ?? 0} />
+          <Input name="priority" type="number" defaultValue={String(c?.priority ?? 0)} />
         </label>
         <label>
           Max cost multiplier
-          <input
+          <Input
             name="max_cost_multiplier"
             type="number"
             step="any"
-            defaultValue={c?.max_cost_multiplier ?? 1}
+            defaultValue={String(c?.max_cost_multiplier ?? 1)}
           />
         </label>
         <label className="row">
-          <input
+          <Checkbox
             name="keep_provider_prefix"
-            type="checkbox"
+            value="on"
             defaultChecked={c?.keep_provider_prefix ?? false}
           />
           Keep provider prefix
         </label>
         <label className="row">
-          <input
+          <Checkbox
             name="allow_paid_fallback"
-            type="checkbox"
+            value="on"
             defaultChecked={c?.allow_paid_fallback ?? false}
           />
           Allow paid fallback

@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 
 import { Button, buttonVariants } from "@/components/ui/button";
+import { Tooltip } from "@/components/ui/tooltip";
 import { Badge } from "@/components/ui/badge";
 import { fmt, money, stamp } from "../api";
 import type { Overview, Connection, RequestRow } from "../api";
@@ -219,6 +220,14 @@ function LatencyChart({ rows }: { rows: RequestRow[] }) {
   );
 }
 
+function RequestValue({ value }: { value: string }) {
+  return (
+    <Tooltip content={value}>
+      <span className="block truncate font-mono text-xs">{value}</span>
+    </Tooltip>
+  );
+}
+
 function ReqRow({ r }: { r: RequestRow }) {
   const [open, setOpen] = useState(false);
   const ok = r.status < 400 && !r.error;
@@ -226,14 +235,11 @@ function ReqRow({ r }: { r: RequestRow }) {
     <>
       <tr className="align-middle">
         <td className="whitespace-nowrap tabular-nums text-muted-foreground">{stamp(r.ts_ms)}</td>
-        <td title={r.model} className="max-w-[160px] truncate font-mono text-xs">
-          {r.model}
+        <td className="max-w-[160px]">
+          <RequestValue value={r.model} />
         </td>
-        <td
-          title={r.connection_id}
-          className="hidden max-w-[140px] truncate font-mono text-xs text-muted-foreground sm:table-cell"
-        >
-          {r.connection_id}
+        <td className="hidden max-w-[140px] text-muted-foreground sm:table-cell">
+          <RequestValue value={r.connection_id} />
         </td>
         <td>
           <Badge

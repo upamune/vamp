@@ -1,5 +1,8 @@
 import { Command, defaultFilter } from "cmdk";
-import React, { useLayoutEffect, useRef } from "react";
+import { flushSync } from "react-dom";
+import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
+import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { X, Search } from "lucide-react";
 import { useHotkeyRegistrations, useSuspendCharacterKeys } from "@tanstack/react-hotkeys";
 import {
@@ -24,62 +27,50 @@ function isShortcutId(id: unknown): id is Shortcut {
 }
 
 export default function ShortcutDialog({ mode, onClose }: ShortcutDialogProps) {
-  const dialogRef = useRef<HTMLDialogElement | null>(null);
-  useLayoutEffect(() => {
-    const el = dialogRef.current;
-    if (!el) return;
-    el.showModal();
-    el.querySelector<HTMLInputElement>("input[role=combobox]")?.focus();
-    return () => {
-      if (el.open) el.close();
-    };
-  }, []);
-
-  const handleBackdropClick = (e: React.MouseEvent<HTMLDialogElement>) => {
-    if (e.target === dialogRef.current) onClose();
-  };
-
-  const handleCancel = (e: React.SyntheticEvent<HTMLDialogElement>) => {
-    e.preventDefault();
-    onClose();
-  };
-
   return (
-    <dialog
-      ref={dialogRef}
-      aria-labelledby="shortcut-title"
-      onCancel={handleCancel}
-      onClick={handleBackdropClick}
-      className="m-auto w-[calc(100vw-2rem)] max-w-xl rounded-xl border border-border bg-popover p-0 text-popover-foreground shadow-lg backdrop:bg-black/50 backdrop:backdrop-blur-sm"
-      style={{ maxHeight: "80dvh", marginTop: mode === "palette" ? "min(10dvh, 96px)" : undefined }}
+    <Dialog
+      open
+      onOpenChange={(open) => {
+        if (!open) onClose();
+      }}
     >
-      <div className="flex max-h-[80dvh] flex-col overflow-hidden rounded-xl">
+      <DialogContent
+        initialFocus={mode === "palette" ? "[cmdk-input]" : "auto"}
+        className="flex max-h-[80dvh] w-xl flex-col overflow-hidden bg-popover p-0 text-popover-foreground"
+        style={
+          mode === "palette"
+            ? { top: "min(10dvh, 96px)", bottom: "auto", marginBlock: 0 }
+            : undefined
+        }
+      >
         <div className="flex items-center justify-between border-b border-border px-4 py-3">
-          <h2 id="shortcut-title" className="text-sm font-semibold">
+          <DialogTitle className="text-sm font-semibold">
             {mode === "help" ? "Keyboard shortcuts" : "Command menu"}
-          </h2>
-          <button
+          </DialogTitle>
+          <Button
+            variant="ghost"
+            size="icon-sm"
             type="button"
             onClick={onClose}
-            className="rounded-md p-1 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+            className="text-muted-foreground"
             aria-label="Close"
           >
             <X aria-hidden className="h-4 w-4" />
-          </button>
+          </Button>
         </div>
         {mode === "help" ? (
           <HelpBody />
         ) : (
           <PaletteBody
             onRun={(trigger) => {
-              dialogRef.current?.close();
-              onClose();
+              // TanStack checks canRunShortcut again when trigger() runs.
+              flushSync(onClose);
               trigger();
             }}
           />
         )}
-      </div>
-    </dialog>
+      </DialogContent>
+    </Dialog>
   );
 }
 
@@ -119,11 +110,10 @@ function HelpBody() {
         ))}
       </div>
       <label className="mt-5 flex flex-row! items-center gap-2 border-t pt-3 text-sm">
-        <input
-          type="checkbox"
+        <Checkbox
           checked={!suspended}
-          onChange={(e) => {
-            const off = !e.target.checked;
+          onCheckedChange={(checked) => {
+            const off = checked !== true;
             setSuspended(off);
             try {
               localStorage.setItem(preferenceKey, String(off));
