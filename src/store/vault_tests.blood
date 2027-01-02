@@ -217,3 +217,23 @@ test "masks hide secrets with unprintable bytes completely" {
     assert mask_secret("dummy-key-改行なし-0123456789") == "********"
     assert mask_secret("") == "********"
 }
+
+test "the proxy key accepts a single literal assignment in a private regular file" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("vamp-env")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let good = dir.join("env")?
+        let line = "VAMP_PROXY_MASTER_KEY=sk-$HEX_KEY\n"
+        write_with_mode(good, "# local\n$line", 0o600)?
+        assert read_proxy_key(good)? == "sk-$HEX_KEY"
+        let link = dir.join("link")?
+        std.sys.Fs.symlink(good, link)?
+        assert (try read_proxy_key(link)).is_err()
+        let shared = dir.join("shared")?
+        write_with_mode(shared, line, 0o644)?
+        assert (try read_proxy_key(shared)).is_err()
+        let duplicate = dir.join("duplicate")?
+        write_with_mode(duplicate, "$line$line", 0o600)?
+        assert (try read_proxy_key(duplicate)).is_err()
+    }
+}

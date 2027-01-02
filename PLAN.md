@@ -236,7 +236,7 @@ MCP トランスポートは **Streamable HTTP (`POST /mcp`)** に一本化し�
 - 主要テーブル: `connections`, `oauth_tokens`（暗号化済み access/refresh token・有効期限・アカウント識別子）, `account_limits`, `account_runtime_state`, `usage_events`, `model_catalog`, `model_aliases`, `routing_settings`, `audit_log`。
 
 ### セキュリティ（個人用 Credential Vault）
-- ループバック限定。推論には発行・失効可能な API キーを使う。管理 API と MCP には `VAMP_PROXY_MASTER_KEY` を使い、保存データの暗号鍵とは分ける。
+- ループバック限定。推論には発行・失効可能な API キーを使う。管理 API と MCP には `VAMP_PROXY_MASTER_KEY` を使い、保存データの暗号鍵とは分ける。`vamp init` が未設定時に管理用の鍵を `~/.config/vamp/env`（0600）に生成し、`serve` と `--live` は明示した環境変数を優先して読み込む。
 - 推論専用の `--inference-only --port 8788` はサービス別のキーだけを受け付け、管理画面・MCP・ヘルスチェックを提供しない。`--with-inference` は同一プロセスで通常の待ち受けと推論専用の待ち受けを分ける。通常ポートを転送しない。
 - 発行・交換は CLI に限定し、秘密値はその時だけ返す。モデル、接続、上流 ID、課金可否を送信前に検査する。月額・毎分の予約を DB に記録し、同時実行数はプロセス内で制限する。外部接続を検討する場合は [Cloudflare 用設定](deploy/README.md) を参照する。
 - APIキー・OAuthトークンは `VAMP_MASTER_KEY` または `0600` 鍵ファイル（`~/.config/vamp/master.key`）で AES-256-GCM 暗号化（Fail-Closed）。

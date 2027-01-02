@@ -33,8 +33,6 @@ nav { margin-left: 22px; gap: 32px; color: #e3dfe0 }
 .intro { position: relative; z-index: 1; width: 52% }
 .eyebrow { gap: 12px; font: bold 13px/1.4 var(--mono); letter-spacing: .055em; text-transform: uppercase }
 .eyebrow::before { content: ""; width: 18px; height: 12px; background: repeating-linear-gradient(90deg, var(--red) 0 4px, transparent 4px 7px); transform: skew(-25deg) }
-.eyebrow a { color: var(--muted); gap: 4px; border-left: 1px solid #635b63; padding-left: 12px }
-.eyebrow a:hover { color: var(--red) }
 h1, h2 { letter-spacing: -.063em; line-height: 1.01 }
 h1 { font-size: min(6.05vw, 85px); margin: .33em 0 .3em }
 h1 span { color: var(--red) }
@@ -43,6 +41,8 @@ p { line-height: 1.58 }
 .actions { gap: 32px; margin-top: 34px }
 .primary, .textlink { gap: 10px; font-weight: bold; width: fit-content; font-size: 17px }
 .primary { padding: 17px 26px; border-radius: 32px; color: var(--ink); background: var(--paper) }
+.textlink { text-decoration: underline; text-decoration-color: color-mix(in srgb, currentColor 45%, transparent); text-underline-offset: .25em }
+.textlink:hover { text-decoration-color: currentColor }
 .textlink .icon { color: var(--red) }
 .night {
   position: absolute;
@@ -64,43 +64,69 @@ p { line-height: 1.58 }
 h2 { font-size: clamp(36px, 3.95vw, 55px); margin-block: .44em .38em }
 .lead p { font-size: 18px; max-width: 25em; color: #514b4d }
 .routing .eyebrow { color: var(--brick) }
-.routing .eyebrow::before { background: repeating-linear-gradient(90deg, currentColor 0 4px, transparent 4px 7px) }
-fieldset { padding: 0; border: 0; margin-block: 24px 14px; min-width: 0 }
-label { padding: 12px 0; display: flex; gap: 12px; align-items: center; cursor: pointer; font-weight: bold; width: fit-content }
-label:hover, label:has(:checked) { color: var(--brick) }
-input { accent-color: var(--brick); width: 19px; height: 19px; margin: 0; cursor: pointer }
+.routing .lead { align-self: center; padding-bottom: 2.5em }
+.routing .eyebrow::before { display: none }
+.routing code { color: var(--ink); font-weight: bold }
+.routing .textlink { color: var(--brick) }
+
 small { font-size: 14px; color: #676062; line-height: 1.5 }
 .example { align-self: center }
-.diagram { display: grid; grid-template-columns: 23% 34% 43%; align-items: center; height: 300px }
+.diagram { display: grid; grid-template-columns: 22% 25% minmax(0, 1fr); align-items: center; min-height: 294px }
 .origin { background: var(--ink); color: var(--paper); aspect-ratio: 1; display: grid; justify-items: center; align-content: center; border-radius: 50%; font: bold 16px var(--mono) }
 .origin picture { width: 65% }
 .origin img { width: 100%; height: auto; image-rendering: pixelated }
-.tracks { width: 100%; height: 100%; stroke: #bab2a5; stroke-width: 2 }
+.tracks { width: 100%; height: 0; min-height: 100%; stroke: #bab2a5; stroke-width: 2 }
 .tracks path { vector-effect: non-scaling-stroke }
 .tracks .c { stroke-dasharray: 4 5 }
-.destinations { display: grid; grid-template-rows: repeat(3, 1fr); height: 100%; align-items: center }
-.dest { border: 1.5px solid #bdb4a7; border-radius: 12px; padding: 13px 10%; display: grid; gap: 5px; font-size: 18px }
-.dest span { font: bold 14px/1.3 var(--mono); color: #615b59 }
-.result { text-align: center; margin: 24px auto 0; min-height: 5.6em; max-width: 31em; font-size: 17px; text-wrap: balance }
-/* Quota choices change only the illustration and its spoken explanation. */
-.result p, .dest span:not(.s3) { display: none }
-.routing:has([value="0"]:checked) :is(.case0, .a .s0, .b .s1),
-.routing:has([value="1"]:checked) :is(.case1, .a .s2, .b .s0),
-.routing:has([value="2"]:checked) :is(.case2, .s2) { display: block }
-.routing:has([value="0"]:checked) .a,
-.routing:has([value="1"]:checked) .b {
+.destinations { align-self: stretch; display: grid; grid-template-rows: repeat(3, 1fr); gap: 16px; padding-block: 8px; min-height: 294px }
+.dest { border: 1px solid #c8c0b4; border-radius: 10px; padding: 12px 16px; display: grid; grid-template-columns: 24px minmax(0, 1fr) auto; align-items: center; gap: 12px; font-size: 17px; background: #fffdf6; overflow-wrap: anywhere }
+.dest img, .dest .icon { width: 24px; height: 24px }
+.dest span { display: grid; gap: 4px }
+.dest small { font: 13px/1.3 var(--mono); color: #615b59 }
+.dest.c { color: #5b5556; background: transparent; border-style: dashed }
+label.dest, .dest input { cursor: pointer }
+.dest:has(:focus-visible) { outline: 3px solid var(--ink); outline-offset: 3px }
+.dest input {
+  appearance: none;
+  display: grid;
+  align-items: center;
+  margin: 0;
+  width: 38px;
+  height: 22px;
+  padding: 3px;
+  border-radius: 12px;
+  background: #88817b;
+}
+.dest input::before { content: ""; width: 16px; height: 16px; background: white; border-radius: 50%; box-shadow: 0 1px 3px #0003 }
+.dest input:checked { background: var(--ink) }
+.dest input:checked::before { transform: translateX(16px) }
+.dest input:focus-visible { outline: none }
+@media (hover: hover) and (pointer: fine) {
+  label.dest:hover { box-shadow: 0 0 0 1px var(--ink) }
+}
+@media (forced-colors: active) {
+  .dest input { appearance: auto }
+  .dest input::before { display: none }
+}
+.result { margin: 16px auto 0; min-height: 3.2em; text-align: center; color: #514b4d; font-size: 16px; text-wrap: balance }
+.result p, .dest .on, .dest .standby, .dest:has(:checked) .off { display: none }
+.example:has(#pass:checked) :is(.case0, .a .on, .b:has(:checked) .standby),
+.example:has(#pass:not(:checked)):has(#nexus:checked) :is(.case1, .b .on),
+.example:not(:has(:checked)) .case2 { display: block }
+.example:has(#pass:checked) .a,
+.example:has(#pass:not(:checked)):has(#nexus:checked) .b {
   stroke: var(--brick);
   stroke-width: 3;
   stroke-dasharray: 9 5;
   border-color: var(--brick);
   background: #ffe4d9;
-  animation: route 1.4s linear infinite;
 }
-.dest .s0 { color: var(--brick) }
+.dest .on { color: var(--brick); font-weight: bold }
 @keyframes route { to { stroke-dashoffset: -42 } }
 @media (prefers-reduced-motion: no-preference) {
-  .routing:has([value="0"]:checked) .origin img { content: url(assets/idle.gif) }
-  .routing:has([value="2"]:checked) .origin img { content: url(assets/nap.gif) }
+  .example:has(#pass:checked) path.a, .example:has(#pass:not(:checked)):has(#nexus:checked) path.b { animation: route 1.4s linear infinite }
+  .example:has(#pass:checked) .origin img { content: url(assets/idle.gif) }
+  .example:not(:has(:checked)) .origin img { content: url(assets/nap.gif) }
 }
 
 .install .lead p, .install li p, aside { color: var(--muted) }
@@ -118,6 +144,10 @@ aside strong { color: var(--paper) }
 footer { border-top: 1px solid #49424b; padding-block: 36px }
 footer .brand { margin-right: auto }
 
+@media (min-width: 1001px) and (max-width: 1170px) {
+  .diagram { grid-template-columns: 22% 18% minmax(0, 1fr) }
+  .dest { font-size: 16px; gap: 8px; padding: 12px }
+}
 @media (max-width: 1000px) {
   .wrap { width: 90% }
   nav { gap: 18px; margin-left: 0 }
@@ -126,8 +156,8 @@ footer .brand { margin-right: auto }
   .eyebrow { font-size: 12px }
   .night { left: 49%; width: 62% }
   .routing .wrap, .install { grid-template-columns: 43% 52% }
-  .diagram { grid-template-columns: 27% 26% 47% }
-  .dest { font-size: 16px }
+  .diagram { grid-template-columns: 22% 14% minmax(0, 1fr) }
+  .dest { font-size: 16px; padding: 10px; gap: 8px }
   .lead p { font-size: 16px }
   .actions { gap: 20px }
   .primary, .textlink { font-size: 16px }
@@ -140,15 +170,15 @@ footer .brand { margin-right: auto }
   .hero .wrap { padding-block: 38px 0 }
   .intro { width: 100%; text-align: center }
   .intro p, .lead p { margin-inline: auto; max-width: 30em }
-  h1 { font-size: min(12vw, 69px); margin-block: .4em }
-  .intro .eyebrow, .actions { justify-content: center }
-  .actions { margin-top: 24px; gap: 26px }
+  h1 { font-size: min(12vw, 69px); margin-block: 0 .4em }
+  .actions { justify-content: center; margin-top: 24px; gap: 26px }
   .night { position: relative; width: 126%; left: -13%; transform: none; top: auto; margin-block: -2% -4% }
   .routing .wrap, .install { grid-template-columns: 100%; row-gap: 36px; padding-block: 60px }
   h2 { font-size: min(9.5vw, 48px) }
   .lead p { max-width: none }
-  .diagram { height: 255px }
-  .result { font-size: 16px }
+  .routing .lead { padding-bottom: 0 }
+  .diagram, .destinations { min-height: 252px }
+  .result { min-height: 4.8em }
   aside { margin-top: 10px }
   footer { flex-wrap: wrap; padding-block: 32px }
 }
@@ -158,12 +188,13 @@ footer .brand { margin-right: auto }
   .git { padding: 8px 12px; gap: 4px }
   .hero .wrap { padding-top: 28px }
   .eyebrow { font-size: 11px; gap: 8px }
-  .eyebrow a { padding-left: 8px }
   .primary, .textlink { font-size: 15px; gap: 6px }
   .primary { padding: 15px 19px }
   .actions { gap: 18px }
-  .dest { padding: 12px; font-size: 15px }
-  .dest span { font-size: 13px }
+  .diagram { grid-template-columns: 19% 11% minmax(0, 1fr) }
+  .dest { grid-template-columns: 18px minmax(0, 1fr) auto; font-size: 14px; gap: 6px; padding: 9px 8px }
+  .dest img, .dest .icon { width: 18px; height: 18px }
+  .dest small { font-size: 12px }
   .origin { font-size: 13px }
   h3 { font-size: 18px }
   pre { font-size: clamp(12px, 3.78vw, 14px); padding: 10px }

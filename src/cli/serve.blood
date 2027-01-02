@@ -40,7 +40,7 @@ priv fn serve(a: ServeArgs, body: str -> ()) -> u64
     if a.inference_only && a.with_inference { fail problem("Choose either --inference-only or --with-inference.") }
     if a.inference_only && a.port == 8787 { fail problem("Set a dedicated inference port, e.g. --port 8788.") }
     if !a.inference_only && a.port == 8788 { fail problem("Port 8788 is reserved for --inference-only.") }
-    let master = if a.inference_only { "" } else { proxy_master()? }
+    let master = if a.inference_only { "" } else { proxy_master(a.db)? }
     let origin = std.sys.Env.var("VAMP_UI_ORIGIN") ?? ""
     if !origin.is_empty() && (!origin.starts_with("https://") || origin.len() <= 8 || origin[8..].contains("/") || !vamp.store.is_token(origin)) {
         fail problem("VAMP_UI_ORIGIN must be an HTTPS origin without a path.")
@@ -94,14 +94,6 @@ priv fn serve(a: ServeArgs, body: str -> ()) -> u64
     } catch {
         _ => fail problem("${p.db} could not be opened, or its settings are damaged.")
     }
-}
-
-priv fn proxy_master() -> str needs { std.sys.Env } fails { Problem } {
-    let key = std.sys.Env.var("VAMP_PROXY_MASTER_KEY") ?? ""
-    if !key.starts_with("sk-") || key.len() < 35 || !vamp.store.is_token(key) {
-        fail problem("Set VAMP_PROXY_MASTER_KEY to sk- followed by a random secret of at least 32 characters.")
-    }
-    key
 }
 
 priv fn bind_problem(e: vamp.proxy.BindError, a: ServeArgs) -> str {

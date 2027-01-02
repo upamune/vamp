@@ -88,7 +88,7 @@ priv fn import(a: ImportArgs) -> u8
 priv fn status(a: StatusArgs)
     needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Unix, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, tls.Tls } fails { Problem } {
     let calls: Vec<ToolCall> = [tool_call("list_connections", vamp.mcp.NoArgs {}), tool_call("get_limits_status", vamp.mcp.LimitsStatusArgs {})]
-    let replies = if a.live { run_live(a.port, calls)? } else { run_direct(paths_of(a.db, a.key_file)?, "", calls)? }
+    let replies = if a.live { run_live(a.db, a.port, calls)? } else { run_direct(paths_of(a.db, a.key_file)?, "", calls)? }
     if a.json {
         say("{\"accounts\":${replies[0]},\"limits\":${replies[1]}}")
         return
@@ -145,7 +145,7 @@ priv fn graph(a: GraphArgs)
         }
         tool_call("get_routing_graph", vamp.mcp.GraphArgs { model: a.model.clone() })
     }
-    let replies = if a.live { run_live(a.port, [call])? } else { run_direct(paths_of(a.db, a.key_file)?, "", [call])? }
+    let replies = if a.live { run_live(a.db, a.port, [call])? } else { run_direct(paths_of(a.db, a.key_file)?, "", [call])? }
     if a.json {
         say(replies[0])
         return
@@ -165,7 +165,7 @@ priv fn graph(a: GraphArgs)
 priv fn check(a: CheckArgs) -> u8
     needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Unix, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, tls.Tls } fails { Problem } {
     let calls: Vec<ToolCall> = [tool_call("check_access", vamp.mcp.CheckArgs { connection_id: a.connection.clone(), model: a.model.clone() })]
-    let replies = if a.live { run_live(a.port, calls)? } else { run_direct(paths_of(a.db, a.key_file)?, "", calls)? }
+    let replies = if a.live { run_live(a.db, a.port, calls)? } else { run_direct(paths_of(a.db, a.key_file)?, "", calls)? }
     let r = read_result<vamp.mcp.CheckOut>(replies[0])?
     if a.json { say(replies[0]) } else { for line in check_lines(r, vamp.store.now_ms()) { say(line) } }
     if r.ok { 0 } else { 1 }
@@ -178,7 +178,7 @@ priv fn aliases(command: AliasCommand)
         .Set(a) => (tool_call("set_model_alias", vamp.mcp.SetModelAliasArgs { alias: a.alias.clone(), target_model: a.target_model.clone() }), a.live, a.port, a.json, a.db.clone(), a.key_file.clone())
         .Remove(a) => (tool_call("remove_model_alias", vamp.mcp.RemoveModelAliasArgs { alias: a.alias.clone() }), a.live, a.port, a.json, a.db.clone(), a.key_file.clone())
     }
-    let replies = if live { run_live(port, [call])? } else { run_direct(paths_of(db, key)?, "", [call])? }
+    let replies = if live { run_live(db, port, [call])? } else { run_direct(paths_of(db, key)?, "", [call])? }
     if json { say(replies[0]); return }
     match command {
         .List(_) => {

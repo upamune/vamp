@@ -51,6 +51,7 @@ clean:
 .PHONY: website
 website:
 	mkdir -p build/website/ja build/website/assets
+	cp ui/icons/deepseek.svg ui/icons/routerplus.svg ui/icons/fireworks.svg ui/vendor/LICENSE-Lobe-Icons.txt build/website/assets/
 	cp website/index.html website/site.css website/night.svg website/social.png website/dashboard.png build/website/
 	rm -f build/website/ja/social.png
 	cp website/redirect.html build/website/ja/index.html

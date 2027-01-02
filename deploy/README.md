@@ -58,7 +58,7 @@ vamp key revoke --id amp
 
 Rotation immediately replaces the secret and preserves expiry, scope and usage. Revocation is permanent. Already dispatched work can finish. To change a policy, issue a new ID and revoke the old one. Stop the tunnel first during an incident. If necessary stop vamp, rotate upstream credentials, then inspect usage and audit events without collecting request bodies.
 
-For local operation with the dashboard, use `vamp serve --with-inference --no-mcp` instead of the standalone process. Set `VAMP_PROXY_MASTER_KEY` for administration. Both listeners share routing and budget state. **API Keys** on the local dashboard shows scope, usage and expiry, and supports creation, rotation and revocation. The dedicated mode does not serve the dashboard. Its CLI still manages the same database.
+For local operation with the dashboard, use `vamp serve --with-inference --no-mcp` instead of the standalone process. `vamp init` creates a separate administration key in `~/.config/vamp/env`. Both listeners share routing and budget state. **API Keys** on the local dashboard shows scope, usage and expiry, and supports creation, rotation and revocation. The dedicated mode does not serve the dashboard. Its CLI still manages the same database.
 
 Both listeners accept the same issued inference keys. `vamp key all` grants all models and connections including paid routes without per-key budgets. Use `vamp key create` for restricted clients.
 

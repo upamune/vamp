@@ -10,7 +10,7 @@ pub struct Args { pub command: Command }
 
 @derive(cli.Command)
 pub enum Command {
-    /// Create the master key and the database
+    /// Initialize the database, vault key and proxy master key
     Init { args: InitArgs }
     /// Run the gateway on a loopback address
     Serve { args: ServeArgs }
@@ -237,7 +237,7 @@ pub struct ImportArgs {
 
 @derive(cli.Command)
 pub struct StatusArgs {
-    /// Use the running gateway with VAMP_PROXY_MASTER_KEY
+    /// Use the running gateway with the configured proxy master key
     pub live: bool
     /// Port of the running gateway
     @cli.Command(default: "8787")
@@ -286,7 +286,7 @@ pub struct GraphArgs {
     pub stream: bool
     /// Conversation ID for CEL and sticky selection with --explain
     pub thread_id: Option<str>
-    /// Use the running gateway with VAMP_PROXY_MASTER_KEY
+    /// Use the running gateway with the configured proxy master key
     pub live: bool
     /// Port of the running gateway
     @cli.Command(default: "8787")
@@ -337,7 +337,7 @@ pub struct AliasSetArgs {
     pub alias: str
     @cli.Command(positional: true)
     pub target_model: str
-    /// Use the running gateway with VAMP_PROXY_MASTER_KEY
+    /// Use the running gateway with the configured proxy master key
     pub live: bool
     /// Port of the running gateway
     @cli.Command(default: "8787")
@@ -354,7 +354,7 @@ pub struct AliasSetArgs {
 pub struct AliasRemoveArgs {
     @cli.Command(positional: true)
     pub alias: str
-    /// Use the running gateway with VAMP_PROXY_MASTER_KEY
+    /// Use the running gateway with the configured proxy master key
     pub live: bool
     /// Port of the running gateway
     @cli.Command(default: "8787")

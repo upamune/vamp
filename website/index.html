@@ -6,10 +6,10 @@
   <meta name="theme-color" content="#19171d">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
   <title>vamp — One local gateway for your LLMs</title>
-  <meta name="description" content="Use OpenAI, Claude, and Gemini through one local endpoint. Route requests across subscriptions and API keys with a personal LLM gateway written in Blood.">
+  <meta name="description" content="Pool DeepSeek across RouterPlus Pass and Fireworks Nexus. Route OpenAI, Claude, and Gemini through the same local gateway, written in Blood.">
   <link rel="canonical" href="https://upamune.github.io/vamp/">
   <meta property="og:title" content="vamp — One local gateway for your LLMs">
-  <meta property="og:description" content="Use OpenAI, Claude, and Gemini through one local endpoint. Route requests across subscriptions and API keys with a personal LLM gateway written in Blood.">
+  <meta property="og:description" content="Pool DeepSeek across RouterPlus Pass and Fireworks Nexus. Route OpenAI, Claude, and Gemini through the same local gateway, written in Blood.">
   <meta property="og:url" content="https://upamune.github.io/vamp/">
   <meta property="og:type" content="website">
   <meta property="og:image" content="https://upamune.github.io/vamp/social.png">
@@ -36,12 +36,11 @@
     <section class="hero" aria-labelledby="headline">
       <div class="wrap">
         <div class="intro">
-          <div class="eyebrow"><span>Linux x86_64</span><a href="https://github.com/anomalyco/blood">Written in Blood <svg class="icon" aria-hidden="true" viewBox="0 0 20 20"><path d="M6 5l-5 5 5 5M14 5l5 5-5 5M12 2 8 18"/></svg></a></div>
-          <h1 id="headline">Many models.<br>One endpoint<span>.</span></h1>
-          <p>Connect OpenAI, Claude, and Gemini to the tools you already use. vamp routes requests between your subscriptions and API keys on your own machine.</p>
+          <h1 id="headline">Hit a limit.<br>Keep coding<span>.</span></h1>
+          <p>Connect your coding agent to vamp. If one subscription hits a rate limit, vamp retries the request on another.</p>
           <div class="actions">
-            <a class="primary" href="#install">Get started <svg class="icon" aria-hidden="true" viewBox="0 0 20 20"><path d="M10 3v14M4 11l6 6 6-6"/></svg></a>
-            <a class="textlink" href="#routing">Try the demo <svg class="icon" aria-hidden="true" viewBox="0 0 20 20"><path d="M3 10h14M11 4l6 6-6 6"/></svg></a>
+            <a class="primary" href="#install">Get started</a>
+            <a class="textlink" href="#routing">DeepSeek demo</a>
           </div>
         </div>
         <div class="night" aria-hidden="true">
@@ -53,41 +52,46 @@
     <section class="routing" id="routing" aria-labelledby="how">
       <div class="wrap">
         <div class="lead">
-          <div class="eyebrow">How it works</div>
-          <h2 id="how">What happens when<br>you hit a limit?</h2>
-          <p>Try a request with two subscriptions and a paid API key. Pick which accounts have quota left.</p>
-          <fieldset>
-            <legend class="sr">Subscription availability</legend>
-            <label><input type="radio" name="quota" value="0">Both available</label>
-            <label><input type="radio" name="quota" value="1" checked>First account limited</label>
-            <label><input type="radio" name="quota" value="2">Both accounts limited</label>
-          </fieldset>
-          <small>Simulation only. No requests leave this page.</small>
+          <div class="eyebrow"><img src="./assets/deepseek.svg" width="24" height="24" alt="">DeepSeek V4.1 Flash</div>
+          <h2 id="how">Two subscriptions.<br>One model pool.</h2>
+          <p>Your app asks for <code>deepseek</code>. If RouterPlus Pass hits a rate limit, vamp retries on Fireworks Nexus with the same model.</p>
+          <a class="textlink" href="https://github.com/upamune/vamp#deepseek-model-pool">Set up this pool</a>
         </div>
-        <div class="example">
-          <div class="diagram" aria-hidden="true">
-            <div class="origin">
+        <div class="example" role="group" aria-label="Try changing subscription availability">
+          <div class="diagram">
+            <div class="origin" aria-hidden="true">
               <picture>
                 <source media="(prefers-reduced-motion: reduce)" srcset="./assets/pixel.svg">
                 <img src="./assets/flight.gif" alt="" width="80" height="72">
               </picture>
               <span>vamp</span>
             </div>
-            <svg class="tracks" viewBox="0 0 120 300" preserveAspectRatio="none" fill="none">
+            <svg aria-hidden="true" class="tracks" viewBox="0 0 120 300" preserveAspectRatio="none" fill="none">
               <path class="a" d="M0 136C47 136 46 50 87 50H120"/>
               <path class="b" d="M0 150H120"/>
               <path class="c" d="M0 164C47 164 46 250 87 250H120"/>
             </svg>
             <div class="destinations">
-              <div class="dest a"><b>Subscription A</b><span class="s0">Selected</span><span class="s2">At limit</span></div>
-              <div class="dest b"><b>Subscription B</b><span class="s1">On standby</span><span class="s0">Selected</span><span class="s2">At limit</span></div>
-              <div class="dest c"><b>Paid API key</b><span class="s3">Blocked</span></div>
+              <label class="dest a">
+                <img src="./assets/routerplus.svg" alt="" width="24" height="24">
+                <span><b>RouterPlus Pass</b><small class="off">At limit</small><small class="on">Serving</small></span>
+                <input type="checkbox" role="switch" aria-label="RouterPlus Pass available" id="pass">
+              </label>
+              <label class="dest b">
+                <img src="./assets/fireworks.svg" alt="" width="24" height="24">
+                <span><b>Fireworks Nexus</b><small class="off">At limit</small><small class="on">Serving</small><small class="standby">Standby</small></span>
+                <input type="checkbox" role="switch" aria-label="Fireworks Nexus available" id="nexus" checked>
+              </label>
+              <div class="dest c">
+                <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3M12 14v3"/></svg>
+                <span><b>Paid API key</b><small>Blocked</small></span>
+              </div>
             </div>
           </div>
           <div class="result" aria-live="polite" aria-atomic="true">
-            <p class="case0">Account A handles the request. Account B stays in reserve.</p>
-            <p class="case1">Account A returns HTTP 429. The same request goes to B using its subscription.</p>
-            <p class="case2">vamp stops here. A paid API key stays off limits unless you explicitly allow paid fallback.</p>
+            <p class="case0">RouterPlus Pass serves the request.</p>
+            <p class="case1">Fireworks Nexus takes over. Your app still uses <code>deepseek</code>.</p>
+            <p class="case2">Both plans are at their limit. Paid fallback is off, so vamp stops here.</p>
           </div>
         </div>
       </div>
@@ -127,8 +131,8 @@
       <div class="lead">
         <div class="eyebrow">Quick start</div>
         <h2 id="setup">Run vamp locally.</h2>
-        <p>Start with a ChatGPT subscription. For Claude, Gemini, or API keys, see the <a href="https://github.com/upamune/vamp#accounts--cli">account guide</a>.</p>
-        <a href="https://github.com/upamune/vamp/releases/latest" class="textlink"><svg class="icon" aria-hidden="true" viewBox="0 0 20 20"><path d="M10 1v11m-4-4 4 4 4-4M2 12v5h16v-5"/></svg> Download for Linux</a>
+        <p>This example uses ChatGPT. You can also start with a <a href="https://github.com/upamune/vamp#deepseek-model-pool">DeepSeek model pool</a> or <a href="https://github.com/upamune/vamp#accounts--cli">another provider</a>.</p>
+        <a href="https://github.com/upamune/vamp/releases/latest" class="textlink">Download for Linux</a>
         <small id="select-tip">Click Select all in a command block, then press Ctrl+C or Command+C to copy.</small>
       </div>
       <ol>
@@ -144,18 +148,11 @@ export PATH="$HOME/.local/bin:$PATH"</code></pre>
           <h3>Connect a Codex account</h3>
           <pre tabindex="0" aria-describedby="select-tip"><code>vamp init
 vamp login codex --device</code></pre>
-          <p>Open the URL and enter the device code. Back up <code>~/.config/vamp/master.key</code> to keep access to saved credentials.</p>
+          <p>Open the URL and enter the device code. vamp creates the keys for you. Back up <code>~/.config/vamp/master.key</code>.</p>
         </li>
         <li>
           <h3>Start the gateway</h3>
-          <pre tabindex="0" aria-describedby="select-tip"><code>(set -C
- umask 077
- printf 'VAMP_PROXY_MASTER_KEY=sk-%s\n' \
-   "$(openssl rand -hex 32)" > ~/.config/vamp/env)
-set -a
-. ~/.config/vamp/env
-set +a
-vamp serve</code></pre>
+          <pre tabindex="0" aria-describedby="select-tip"><code>vamp serve</code></pre>
           <p>Run <code>vamp passkey add</code> in another terminal and register your passkey at <code>http://localhost:8787</code>. Create a key under <strong>API Keys</strong> and connect your client to <code>http://127.0.0.1:8787/v1</code>.</p>
         </li>
       </ol>

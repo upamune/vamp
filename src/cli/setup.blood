@@ -62,6 +62,30 @@ priv fn auth_config() -> vamp.auth.AuthConfig needs { std.sys.Env } {
     vamp.auth.default_config(std.sys.Env.var(GEMINI_ID_VAR) ?? "", std.sys.Env.var(GEMINI_SECRET_VAR) ?? "")
 }
 
+priv fn proxy_file(db: Option<str>) -> str needs { std.sys.Env } fails { Problem } {
+    let dir = vamp.store.default_directory() ?? ""
+    if db is .Some(path) && (dir.is_empty() || path != std.path.join(dir, "vamp.db")) { return "$path.env" }
+    if dir.is_empty() { fail problem("Set HOME or VAMP_PROXY_MASTER_KEY.") }
+    std.path.join(dir, "env")
+}
+
+priv fn proxy_master(db: Option<str>) -> str needs { std.sys.Env, std.sys.Fs } fails { Problem } {
+    let key = if std.sys.Env.var("VAMP_PROXY_MASTER_KEY") is .Some(value) {
+        value.clone()
+    } else {
+        let path = proxy_file(db)?
+        vamp.store.read_proxy_key(path) catch {
+            vamp.store.VaultError.KeyMissing => fail problem("Run `vamp init` first or set VAMP_PROXY_MASTER_KEY.")
+            vamp.store.VaultError.KeyFilePermissions(_) => fail problem("Restrict $path with `chmod 600`.")
+            _ => fail problem("Could not read VAMP_PROXY_MASTER_KEY from $path.")
+        }
+    }
+    if !key.starts_with("sk-") || key.len() < 35 || !vamp.store.is_token(key) {
+        fail problem("VAMP_PROXY_MASTER_KEY must start with sk- followed by a random secret of at least 32 characters.")
+    }
+    key
+}
+
 /// 鍵と DB を作る。すでにあるものは変えない。
 pub fn init(a: InitArgs) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Problem } {
     let p = paths_of(a.db, a.key_file)?
@@ -77,8 +101,20 @@ pub fn init(a: InitArgs) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys
     // 既存の鍵が読めないなら、使い始める前に知らせる。
     let vault = open_vault(p.key_file)?
     vault.close()
+    if !std.sys.Env.var("VAMP_PROXY_MASTER_KEY").is_some() {
+        let path = proxy_file(a.db)?
+        let added = try {
+            vamp.store.generate_proxy_file(path)?
+            true
+        } catch {
+            vamp.store.VaultError.KeyFileExists => false
+            _ => fail problem("Could not create the private gateway configuration at $path.")
+        }
+        if added { say("Created the gateway configuration $path.") }
+    }
+    let _ = proxy_master(a.db)?
     prepare(p.db)?
     say(if created { "Created the master key ${p.key_file}. Back it up: stored credentials cannot be read without it." } else { "Kept the master key ${p.key_file}." })
     say("The database ${p.db} is ready.")
-    say("Next: configure VAMP_PROXY_MASTER_KEY, register an account with `vamp login`, issue a key with `vamp key create` or `vamp key all`, then run `vamp serve`.")
+    say("Next: register an account with `vamp login`, issue a key with `vamp key create` or `vamp key all`, then run `vamp serve`.")
 }

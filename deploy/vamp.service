@@ -4,7 +4,6 @@
 #   install -Dm644 -t ~/.local/bin/assets build/assets/*
 #   install -Dm644 deploy/vamp.service ~/.config/systemd/user/vamp.service
 #   ~/.local/bin/vamp init
-#   (set -C; umask 077; printf 'VAMP_PROXY_MASTER_KEY=sk-%s\n' "$(openssl rand -hex 32)" > ~/.config/vamp/env)
 #   systemctl --user daemon-reload
 #   systemctl --user enable --now vamp
 #
@@ -20,7 +19,7 @@ StartLimitBurst=5
 [Service]
 Type=exec
 ExecStart=%h/.local/bin/vamp serve --addr 127.0.0.1 --port 8787
-EnvironmentFile=%h/.config/vamp/env
+EnvironmentFile=-%h/.config/vamp/env
 Restart=on-failure
 RestartSec=2
 # 処理中のリクエストを最長 20 秒待ってから終わる。

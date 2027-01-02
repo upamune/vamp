@@ -28,7 +28,9 @@
 
 ---
 
-**vamp** is a personal LLM gateway for Linux x86\_64 written in pure [Blood](https://github.com/anomalyco/blood) with zero native FFI. Point Claude Code, Codex CLI, T3 Code, or any OpenAI / Anthropic / Google SDK at `http://127.0.0.1:8787`, and route across your API keys and ChatGPT, Claude, Gemini, Fireworks Nexus, or RouterPlus Pass subscriptions with automatic protocol translation, smart failover, flat-rate cost guardrails, and a built-in Streamable HTTP MCP server.
+**vamp** is a personal LLM gateway for Linux x86_64, written in [Blood](https://github.com/anomalyco/blood). Point your apps at one local endpoint and use OpenAI, Claude, Gemini and other models across your subscriptions and API keys.
+
+**[Pool DeepSeek V4.1 Flash across two subscriptions](#deepseek-model-pool).** Your coding agent asks for `deepseek`. When RouterPlus Pass rate-limits a request, vamp can retry it on Fireworks Nexus. Your model name and API key stay the same. Paid fallback is off by default.
 
 > [!WARNING]
 > **Experimental project.** vamp uses Blood v0.0.30 on a real systems workload. Both upstream TLS 1.3 and at-rest AES-256-GCM encryption use unaudited pure-Blood implementations, and all verification so far has run against mock upstreams and dummy credentials. Keep every listener on loopback. Never proxy the dashboard port. Verify provider behavior and subscription terms before relying on it.
@@ -69,22 +71,15 @@ export PATH="$HOME/.local/bin:$PATH"
 
 </details>
 
-On first use, initialize vamp and connect a Codex account.
+Start with ChatGPT, or follow the [DeepSeek pool setup](#deepseek-model-pool).
 
 ```sh
-# 1. Create the 0600 master key and SQLite database under ~/.config/vamp
 vamp init
-
-# 2. Create the proxy master key once. Keep it separate from master.key.
-(set -C; umask 077; printf 'VAMP_PROXY_MASTER_KEY=sk-%s\n' "$(openssl rand -hex 32)" > ~/.config/vamp/env)
-set -a; . ~/.config/vamp/env; set +a
-
-# 3. Register an account (or import existing CLI logins with `vamp import`)
-vamp login codex
-
-# 4. Start the gateway on http://127.0.0.1:8787
+vamp login codex --device
 vamp serve
 ```
+
+On subsequent starts, just run `vamp serve`. To use the dashboard, [register a passkey](#web-ui).
 
 > [!IMPORTANT]
 > Back up `~/.config/vamp/master.key`. If it is lost, stored credentials cannot be decrypted.
@@ -114,7 +109,7 @@ systemctl --user enable --now vamp
 loginctl enable-linger   # optional: keep running after logout
 ```
 
-The unit loads `~/.config/vamp/env`. If you use `vamp login claude-cli`, add its config directory to `ReadWritePaths` in the unit file.
+The unit uses the private `~/.config/vamp/env` created by `vamp init`. If you use `vamp login claude-cli`, add its config directory to `ReadWritePaths` in the unit file.
 
 On systems that restrict unprivileged user namespaces (such as Ubuntu 24.04+), systemd silently ignores `ProtectSystem` and `ProtectHome`. You can check whether filesystem isolation is active:
 
@@ -148,7 +143,7 @@ Use a trusted, single-user machine. Keep the listener on loopback. See the [depl
 
 ### Service API keys
 
-**API Keys** lets you create, rotate and revoke keys. Secrets appear only on creation or rotation. `vamp key all --id editor` grants all models, aliases and connections without per-key limits. It cannot administer vamp. Gateway routing and billing rules still apply.
+**API Keys** lets you create, rotate and revoke keys. Secrets appear only on creation or rotation. `vamp key all --id coding-agent` grants all models, aliases and connections without per-key limits. It cannot administer vamp. Gateway routing and billing rules still apply.
 
 For restricted access, give each client its own key with an expiry, allowed models and connections, rate limits and a monthly budget. Paid routes are disabled by default. For an existing `lab` connection, run
 
@@ -241,7 +236,7 @@ Supported `protocol` values: `openai-chat`, `openai-responses`, `anthropic-messa
 
 | Command | Description |
 | --- | --- |
-| `vamp init` | Generate the `0600` master key and initialize SQLite (idempotent) |
+| `vamp init` | Create separate private vault and proxy keys and initialize SQLite (idempotent) |
 | `vamp serve` | Start the loopback gateway (`--addr 127.0.0.1`, `--port 8787`, `--workers 32`) |
 | `vamp login <kind>` | Register a `custom-url`, a subscription (`codex`, `claude`, `claude-cli`, `gemini`, `gemini-key`, `fireworks-nexus`, `routerplus-pass`) or `api-key` |
 | `vamp import` | Import logins from Codex, Claude Code, and Gemini CLIs |
@@ -251,7 +246,7 @@ Supported `protocol` values: `openai-chat`, `openai-responses`, `anthropic-messa
 | `vamp graph` | Display the routing graph, or dry-run one model with `--explain --model <id>` |
 | `vamp check` | Run a minimal live probe against `--connection <id>` or `--model <id>` |
 
-`status`, `usage`, `alias`, `graph`, and `check` all support `--json`. By default `status`, `alias`, `graph`, and `check` use SQLite directly. Pass `--live` (requires `VAMP_PROXY_MASTER_KEY`) to use the running gateway. Changes made via the CLI are picked up automatically by a running `vamp serve` within ~1 second.
+`status`, `usage`, `alias`, `graph`, and `check` all support `--json`. By default `status`, `alias`, `graph`, and `check` use SQLite directly. Pass `--live` to use the running gateway. Changes made via the CLI are picked up automatically by a running `vamp serve` within ~1 second.
 
 ## Connecting Clients
 
@@ -273,21 +268,28 @@ Send the exact alias in the JSON `model` field. Names are case-sensitive and tak
 
 Targets must be valid `provider/model` IDs. Resolution stops after one mapping. CEL, sticky sessions, cooldowns, usage records and `x-vamp-model` use the canonical ID. For example, `provider == "deepseek"` matches both names above. `GET /v1/models` lists each reachable alias once in name order after pinned and catalog models, using the same default CEL inputs.
 
-<details>
-<summary>Example · use RouterPlus Pass first and Nexus second for DeepSeek</summary>
+### DeepSeek model pool
 
-In **Model Routing**, search for `routerplus/deepseek-v4.1-flash-1214` and select it. Choose **Edit route** and keep `routerplus-pass` as primary. Select `fireworks-nexus` for fallback and choose `fireworks/deepseek-v4p1-flash-1214` as its destination model. Save the route. The two providers use different IDs for the same model.
+Use one client model name for two subscriptions. Check [provider billing settings](#fireworks-nexus-and-routerplus-pass) first. Only pool accounts if you can send the request to either provider.
 
 ```sh
+vamp init
+vamp login routerplus-pass
+vamp login fireworks-nexus
 vamp alias set deepseek routerplus/deepseek-v4.1-flash-1214
-vamp alias set coding fireworks/auto
-vamp alias set review fireworks/kimi-k3
-vamp graph --model deepseek --explain
+vamp serve
 ```
 
-The client sends `deepseek`, `coding`, or `review` as its model. Check that the dry run lists Pass first and Nexus second. Both are subscription routes, so blocking paid fallback still allows the second account. Only enable this route if you are comfortable sending the request to either provider.
+In the [dashboard](#web-ui), open **Model Routing**, select `routerplus/deepseek-v4.1-flash-1214` and choose **Edit route**. Save these destinations.
 
-</details>
+| Order | Connection | Model |
+| --- | --- | --- |
+| Primary | `routerplus-pass` | `routerplus/deepseek-v4.1-flash-1214` |
+| Fallback | `fireworks-nexus` | `fireworks/deepseek-v4p1-flash-1214` |
+
+Run `vamp graph --model deepseek --explain` in another terminal to check the order locally. For a trusted personal app, choose **Use all models instead** under **API Keys** or run `vamp key all --id coding-agent`. This grants access to every model and connection, including paid routes. Set the app’s model to `deepseek`. If both subscriptions are unavailable, the request stops. Once streaming starts, vamp never retries.
+
+For a [restricted key](#service-api-keys), use the canonical ID `routerplus/deepseek-v4.1-flash-1214` in the app. Restricted keys reject aliases. Allow both connection IDs and both upstream names (`deepseek/deepseek-v4.1-flash-1214` and `deepseek-v4p1-flash-1214`).
 
 ### Claude Code
 
@@ -396,6 +398,8 @@ vamp tries at most **4 connections** per request and waits for the first valid S
 If the highest-priority enabled (or paused) connection for a model is `subscription`, `credits`, or `free`, all `paid` connections are excluded across every retry attempt—even when the primary is cooling down or over limit—unless `allow_paid_fallback: true` is explicitly set via `set_account_limits`. Between paid connections, `max_cost_multiplier` prevents silent jumps to unexpectedly expensive upstreams. Per-account daily/monthly budgets and RPM/ITPM/OTPM limits are checked and reserved atomically across all models, then settled against actual token usage.
 
 ## MCP Server
+
+`vamp init` creates a random proxy master key in `~/.config/vamp/env` (mode `0600`). This key is separate from the vault key in `master.key`. The gateway and `--live` commands read the literal `VAMP_PROXY_MASTER_KEY=sk-…` assignment directly. A custom database uses `<database>.env`. An explicit `VAMP_PROXY_MASTER_KEY` environment variable takes precedence and skips file creation. Set it in the MCP client's environment when using the examples below.
 
 vamp embeds a Streamable HTTP MCP server at `http://127.0.0.1:8787/mcp` supporting both **`2026-07-28`** (stateless, strict `MCP-Protocol-Version` / `Mcp-Method` / `Mcp-Name` header checks, SSE progress with disconnect cancellation) and **`2025-11-25` / `2025-06-18`** (`initialize`, `MCP-Session-Id`, `DELETE /mcp`).
 

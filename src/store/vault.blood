@@ -80,21 +80,41 @@ pub fn Vault.open(key_file: str) -> Vault needs { std.sys.Env, std.sys.Fs } fail
 /// 検査と読み取りは同じ記述子で行う。`std.sys.Stat` に所有者の情報はないが、所有者以外の権限がないファイルを
 /// 開けたなら、所有者は実行ユーザー自身になる（root で動かす場合を除く）。
 pub fn Vault.from_file(path: str) -> Vault needs { std.sys.Fs } fails { VaultError } {
+    let text = read_key_file(path, MAX_KEY_FILE_LEN)?
+    let raw = std.crypto.Secret.from_mut(mut text)
+    defer std.crypto.Secret.wipe(move raw)
+    Vault.from_text(without_newline(raw.expose_bytes()))?
+}
+
+priv fn read_key_file(path: str, limit: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { VaultError } {
     let fd = try { std.sys.Fs.open(path, .ReadNonBlockNoFollow)? } catch {
         std.sys.IoError { kind: .NotFound, .. } => fail .KeyMissing
         std.sys.IoError { kind, .. } => fail .KeyFileIo(kind)
     }
     defer std.sys.Fs.close_quiet(move fd)
     let st = try { std.sys.Fs.stat_fd(fd)? } catch { std.sys.IoError { kind, .. } => fail .KeyFileIo(kind) }
-    if !(st.kind is .File) || st.len > MAX_KEY_FILE_LEN { fail .KeyFileInvalid }
+    if !(st.kind is .File) || st.len > limit { fail .KeyFileInvalid }
     // POSIX のファイルシステムなら種別ビットがあるので 0 にならない。0 は「確認できない」を意味する。
     if st.mode == 0 || st.mode & 0o077 != 0 { fail .KeyFilePermissions(st.mode & 0o7777) }
-    let text = try { std.sys.Fs.read_regular_bounded_fd(fd, MAX_KEY_FILE_LEN)? } catch {
+    try { std.sys.Fs.read_regular_bounded_fd(fd, limit)? } catch {
         std.sys.IoError { kind, .. } => fail .KeyFileIo(kind)
     }
+}
+
+/// Read only the literal assignment written by init. Never execute shell input.
+pub fn read_proxy_key(path: str) -> str needs { std.sys.Fs } fails { VaultError } {
+    let text = read_key_file(path, 8192)?
     let raw = std.crypto.Secret.from_mut(mut text)
     defer std.crypto.Secret.wipe(move raw)
-    Vault.from_text(without_newline(raw.expose_bytes()))?
+    let config = std.text.from_utf8_slice(raw.expose_bytes()) ?? fail .KeyMalformed
+    let prefix = "VAMP_PROXY_MASTER_KEY="
+    let key: Option<str> = .None
+    for line in config.split("\n") {
+        if !line.starts_with(prefix) { continue }
+        if key.is_some() { fail .KeyMalformed }
+        key = .Some(line[prefix.len()..].clone())
+    }
+    key ?? fail .KeyMalformed
 }
 
 /// 64 桁の hex か、パディング付き標準 base64（44 文字）だけを受け付ける。前後の空白は許さない。
@@ -125,6 +145,14 @@ priv fn decode_key(text: [u8], mut out: [u8]) -> bool {
 
 /// 新しい鍵を `0600` のファイルに作る。親ディレクトリがなければ `0700` で作る。既存のファイルは上書きしない。
 pub fn generate_key_file(path: str) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, PathError, VaultError } {
+    generate_secret_file(path, "", "")?
+}
+
+pub fn generate_proxy_file(path: str) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, PathError, VaultError } {
+    generate_secret_file(path, "VAMP_PROXY_MASTER_KEY=sk-", "\n")?
+}
+
+priv fn generate_secret_file(path: str, prefix: str, suffix: str) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, PathError, VaultError } {
     let random = try { std.sys.Random.bytes(KEY_LEN)? } catch { _ => fail .RandomUnavailable }
     let key = std.crypto.Secret.from_mut(mut random)
     defer std.crypto.Secret.wipe(move key)
@@ -146,7 +174,9 @@ pub fn generate_key_file(path: str) needs { std.sys.Fs, std.sys.Random } fails {
     // 書きかけの鍵を残すと、次の起動が不正な鍵で失敗し続ける。
     errdefer { let _ = try std.sys.Fs.remove(path) }
     std.sys.set_file_mode(fd, PRIVATE_FILE)?
+    if !prefix.is_empty() { std.sys.Fs.write_all(fd, prefix)? }
     std.sys.Fs.write_all(fd, text.expose_bytes())?
+    if !suffix.is_empty() { std.sys.Fs.write_all(fd, suffix)? }
     std.sys.Fs.sync(fd, .Stable)?
 }
 
