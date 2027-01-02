@@ -1,5 +1,7 @@
 # Changelog
 
+## [v0.1.5](https://github.com/upamune/vamp/compare/v0.1.4...v0.1.5) - 2027-01-02
+
 ## [v0.1.4](https://github.com/upamune/vamp/compare/v0.1.3...v0.1.4) - 2027-01-02
 
 ### Simpler startup
