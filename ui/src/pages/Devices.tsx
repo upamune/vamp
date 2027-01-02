@@ -1,6 +1,7 @@
+import { KeyHint, useShortcut } from "@/components/shortcuts";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { ShieldCheck, Monitor, X, Check, Trash2 } from "lucide-react";
 import { type Overview, type Terminal, post, stamp } from "../api";
@@ -47,6 +48,8 @@ export default function Devices({ data }: { data: Overview }) {
   const [busy, setBusy] = useState(false);
   const [ok, setOk] = useState("");
   const [confirm, setConfirm] = useState<Terminal | null>(null);
+  const codeRef = useRef<HTMLInputElement>(null);
+  useShortcut("pair", () => codeRef.current?.focus(), !busy && !confirm && !pending);
   const invalidate = () => qc.invalidateQueries({ queryKey: ["overview"] });
   async function review(e: React.FormEvent) {
     e.preventDefault();
@@ -111,8 +114,13 @@ export default function Devices({ data }: { data: Overview }) {
         </p>
         <form className="row items-end!" onSubmit={review}>
           <label className="flex-1 basis-48">
-            <span className="label">Pairing code</span>
+            <span className="label inline-flex items-center gap-1.5">
+              Pairing code{" "}
+              <KeyHint name="pair" className="hidden md:inline-flex text-muted-foreground" />
+            </span>
             <Input
+              ref={codeRef}
+              aria-keyshortcuts="P"
               className="input mono"
               value={code}
               onChange={(e) => setCode(e.target.value)}

@@ -51,6 +51,7 @@ try {
   await page.route("**/admin/api/ui/*", async (route) => {
     const req = route.request(),
       action = new URL(req.url()).pathname.split("/").pop();
+    if (action === "get_usage") return route.continue();
     if (action === "overview") return route.fulfill({ json: overview });
     if (action === "get_routing_graph") return route.fulfill({ json: { models: graph } });
     const body = req.postDataJSON();
@@ -81,6 +82,126 @@ try {
   const option = (name) => page.getByRole("option", { name, exact: true });
   const checkWidth = async () =>
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth), 0);
+  const press = (key) => page.keyboard.press(key);
+  const jump = page.getByLabel("Go to", { exact: true });
+  const go = async (key, title) => {
+    await press("g");
+    await jump.waitFor();
+    await press(key);
+    await page.getByRole("heading", { level: 1, name: title, exact: true }).waitFor();
+    await jump.waitFor({ state: "hidden" });
+  };
+  const search = select("Search connections");
+  const commands = page.getByRole("combobox", { name: "Search commands" });
+  const help = page.getByRole("dialog", { name: "Keyboard shortcuts" });
+  await page.goto(base);
+  await button("Shortcuts").waitFor();
+  assert.equal(await page.locator("aside nav kbd").count(), 12);
+  await press("g");
+  await jump.waitFor();
+  await press("Escape");
+  await jump.waitFor({ state: "hidden" });
+  await press("g");
+  await jump.waitFor();
+  await jump.waitFor({ state: "hidden" });
+  await press("Shift+Slash");
+  await help.waitFor();
+  await help.getByRole("checkbox").uncheck();
+  await press("Escape");
+  await page.reload();
+  await button("Shortcuts").waitFor();
+  assert.equal(await page.locator("aside nav kbd").count(), 0);
+  await press("g");
+  await press("a");
+  assert.equal(await jump.count(), 0);
+  await press("ControlOrMeta+k");
+  await commands.fill("keyboard shortcuts");
+  await press("Enter");
+  await help.getByRole("checkbox").check();
+  await press("Escape");
+  await go("c", "Connections");
+  await search.waitFor();
+  await press("/");
+  await page.keyboard.type("gns?");
+  assert.equal(await search.inputValue(), "gns?");
+  await search.clear();
+  await press("Escape");
+  await press("ControlOrMeta+k");
+  await commands.waitFor();
+  const top = (await commands.boundingBox()).y;
+  await press("ArrowDown");
+  await page.getByRole("option", { name: "Add custom URL", selected: true }).waitFor();
+  await commands.fill("nosuchcommand");
+  await page.getByText("No commands found.").waitFor();
+  assert.equal((await commands.boundingBox()).y, top);
+  await commands.fill("ga");
+  await page.getByRole("option", { name: "Aliases", selected: true }).waitFor();
+  await commands.evaluate((el) =>
+    el.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        bubbles: true,
+        key: "Enter",
+        isComposing: true,
+      }),
+    ),
+  );
+  assert(await commands.isVisible());
+  await press("Enter");
+  await button("New alias").waitFor();
+  await press("n");
+  await page.getByPlaceholder("e.g. fast").waitFor();
+  await button("Cancel").focus();
+  await press("g");
+  await press("c");
+  await button("Cancel").click();
+  await go("k", "API keys");
+  await button("New key").waitFor();
+  await page.evaluate(() =>
+    document.body.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        bubbles: true,
+        key: "n",
+        code: "KeyN",
+        isComposing: true,
+      }),
+    ),
+  );
+  assert.equal(await page.getByRole("dialog").count(), 0);
+  await press("n");
+  await page.getByRole("dialog").waitFor();
+  await button("Cancel").focus();
+  await press("g");
+  await press("c");
+  await press("ControlOrMeta+k");
+  assert.equal(await commands.count(), 0);
+  await press("Escape");
+  await button("New key").waitFor();
+  await go("d", "Devices");
+  const code = page.getByPlaceholder("XXXX-XXXX");
+  await code.waitFor();
+  await press("p");
+  assert(await code.evaluate((el) => el === document.activeElement));
+  await code.blur();
+  await go("u", "Usage");
+  await go("o", "Overview");
+  await go("c", "Connections");
+  await search.waitFor();
+  await button("Actions for routerplus").click();
+  await page.getByRole("menu").waitFor();
+  await press("g");
+  assert.equal(await jump.count(), 0);
+  await press("Escape");
+  await page.getByRole("menu").waitFor({ state: "detached" });
+  await press("s");
+  await button("Close subscription").click();
+  await press("n");
+  await button("Cancel").click();
+  const refreshed = page.waitForResponse(base + "api/ui/overview");
+  await press("r");
+  await refreshed;
+  console.log(
+    "Shortcut hints, preferences, command search, navigation, actions and input guards OK",
+  );
   await page.goto(base + "#/connections");
   await handle("routerplus").waitFor();
   assert.equal((await page.locator("aside").boundingBox()).x, 0);
@@ -115,6 +236,8 @@ try {
   await first.focus();
   await page.keyboard.press("Space");
   await page.waitForTimeout(80);
+  await press("g");
+  assert.equal(await jump.count(), 0);
   await page.keyboard.press("ArrowDown");
   await page.waitForTimeout(160);
   await page.keyboard.press("Space");
@@ -230,7 +353,15 @@ try {
     action: "create_key",
     body: { id: "demo", days: 30, scope: "all" },
   });
+  await press("g");
+  await press("c");
   await button("Done").click();
+  await button("Open navigation").click();
+  await button("Commands").click();
+  await commands.fill("usage");
+  await checkWidth();
+  await page.getByRole("option", { name: "Usage", exact: true }).click();
+  await page.getByRole("heading", { level: 1, name: "Usage" }).waitFor();
   console.log("Subscription discovery, revoked filter, menu and full key dialog OK");
   await page.goto(base + "device?user_code=ABCD-2345");
   await page.getByPlaceholder("XXXX-XXXX").waitFor();

@@ -85,6 +85,7 @@ function ConnectionRow({ c, busy, draggable, expanded, onToggle, onAction }: Row
   return (
     <li
       ref={setNodeRef}
+      data-dragging={isDragging}
       style={style}
       className={
         isDragging

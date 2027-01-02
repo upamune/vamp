@@ -1,3 +1,4 @@
+import { KeyHint, useShortcut } from "@/components/shortcuts";
 import { ConnectionList } from "@/components/connection-list";
 import { Pagination } from "@/components/pagination";
 import SubscriptionPanel from "./SubscriptionPanel";
@@ -203,16 +204,29 @@ export default function Connections({ data }: Props) {
     setPanel({ kind: "probe", conn: c });
   };
 
+  const searchRef = useRef<HTMLInputElement>(null);
+  useShortcut("search", () => {
+    searchRef.current?.focus();
+    searchRef.current?.select();
+  });
+  useShortcut("custom", () => openEditor(), !editor.open && !panel && !busy);
+  useShortcut("subscription", () => openAdvanced(true), !editor.open && !panel && !busy);
   return (
     <div className="grid grid-cols-1 gap-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="relative w-full max-w-sm">
+        <div className="relative max-w-sm flex-1 basis-56">
           <Search
             aria-hidden
             size={16}
             className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground"
           />
           <Input
+            ref={searchRef}
+            onKeyDown={(e) => {
+              if (e.key === "Escape" && !e.nativeEvent.isComposing && e.keyCode !== 229)
+                e.currentTarget.blur();
+            }}
+            aria-keyshortcuts="/"
             aria-label="Search connections"
             placeholder="Search connections"
             value={q}
@@ -220,7 +234,11 @@ export default function Connections({ data }: Props) {
               setPage(0);
               setQ(e.target.value);
             }}
-            className="pl-8"
+            className="pl-8 pr-10"
+          />
+          <KeyHint
+            name="search"
+            className="pointer-events-none absolute top-1/2 right-2.5 hidden -translate-y-1/2 text-muted-foreground md:inline-flex"
           />
         </div>
         <div className="flex flex-wrap gap-2">
@@ -230,7 +248,8 @@ export default function Connections({ data }: Props) {
             disabled={editor.open}
             onClick={() => openAdvanced(true)}
           >
-            <LogIn aria-hidden /> Subscription
+            <LogIn aria-hidden /> Subscription{" "}
+            <KeyHint name="subscription" className="hidden lg:inline-flex text-muted-foreground" />
           </Button>
           <Button
             type="button"
@@ -246,13 +265,14 @@ export default function Connections({ data }: Props) {
             disabled={editor.open}
             onClick={() => openEditor()}
           >
-            <Plus aria-hidden size={16} /> Custom URL
+            <Plus aria-hidden size={16} /> Custom URL{" "}
+            <KeyHint name="custom" className="hidden lg:inline-flex opacity-80" />
           </Button>
         </div>
       </div>
       <ErrAlert msg={err} />
       {(editor.open || panel) && (
-        <div className="scroll-mt-20" ref={editorRef}>
+        <div data-block-navigation className="scroll-mt-20" ref={editorRef}>
           {editor.open && editor.advanced && (
             <div key={editor.conn?.id ?? "new-advanced"}>
               <Advanced data={data} connection={editor.conn} onClose={closeEditor} />

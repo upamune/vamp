@@ -1,5 +1,5 @@
 import { createRoot } from "react-dom/client";
-import { createContext, useContext, useState } from "react";
+import { createContext, useContext, useState, Suspense, useEffect, lazy } from "react";
 import {
   createHashHistory,
   createRootRoute,
@@ -10,11 +10,14 @@ import {
   Outlet,
   lazyRouteComponent,
   useRouterState,
+  useNavigate,
 } from "@tanstack/react-router";
 import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
 import { useDisclosure } from "@mantine/hooks";
 import {
   LayoutDashboard,
+  Search,
+  Keyboard,
   Route as RouteIcon,
   Plug,
   KeyRound,
@@ -26,13 +29,25 @@ import {
   Fingerprint,
   LogOut,
 } from "lucide-react";
-import { Suspense, useEffect } from "react";
 import type { Overview } from "./api";
 import { getOverview } from "./api";
 import OverviewPage from "./pages/Overview";
 import { Button } from "@/components/ui/button";
+import { useHotkeys, useHotkey, getHotkeyManager } from "@tanstack/react-hotkeys";
+import {
+  KeyHint,
+  JumpHints,
+  shortcuts,
+  commonOptions,
+  canNavigate,
+  restoreShortcuts,
+  useShortcut,
+  type Destination,
+} from "./components/shortcuts";
 import "./production.css";
 
+const loadShortcuts = () => import("./components/shortcut-dialog");
+const ShortcutDialog = lazy(loadShortcuts);
 const Aliases = lazyRouteComponent(() => import("./pages/Aliases"));
 const Connections = lazyRouteComponent(() => import("./pages/Connections"));
 const Keys = lazyRouteComponent(() => import("./pages/Keys"));
@@ -43,7 +58,7 @@ type IconType = typeof LayoutDashboard;
 
 interface RouteDef {
   path: string;
-  label: string;
+  name: Destination;
   Icon: IconType;
   Component: React.ComponentType<{ data: Overview }> & {
     preload?: () => Promise<void> | undefined;
@@ -54,22 +69,22 @@ const groups: { label: string; items: RouteDef[] }[] = [
   {
     label: "Monitor",
     items: [
-      { path: "/", label: "Overview", Icon: LayoutDashboard, Component: OverviewPage },
-      { path: "/usage", label: "Usage", Icon: BarChart3, Component: Usage },
+      { path: "/", name: "overview", Icon: LayoutDashboard, Component: OverviewPage },
+      { path: "/usage", name: "usage", Icon: BarChart3, Component: Usage },
     ],
   },
   {
     label: "Configure",
     items: [
-      { path: "/aliases", label: "Aliases", Icon: RouteIcon, Component: Aliases },
-      { path: "/connections", label: "Connections", Icon: Plug, Component: Connections },
+      { path: "/aliases", name: "aliases", Icon: RouteIcon, Component: Aliases },
+      { path: "/connections", name: "connections", Icon: Plug, Component: Connections },
     ],
   },
   {
     label: "Access",
     items: [
-      { path: "/keys", label: "API keys", Icon: KeyRound, Component: Keys },
-      { path: "/devices", label: "Devices", Icon: Smartphone, Component: Devices },
+      { path: "/keys", name: "keys", Icon: KeyRound, Component: Keys },
+      { path: "/devices", name: "devices", Icon: Smartphone, Component: Devices },
     ],
   },
 ];
@@ -104,7 +119,7 @@ function NavGroups({ onNavigate }: { onNavigate?: () => void }) {
             {g.label}
           </div>
           <ul className="space-y-0.5">
-            {g.items.map(({ path, label, Icon }) => (
+            {g.items.map(({ path, name, Icon }) => (
               <li key={path}>
                 <Link
                   to={path}
@@ -118,7 +133,8 @@ function NavGroups({ onNavigate }: { onNavigate?: () => void }) {
                   onClick={onNavigate}
                 >
                   <Icon size={16} aria-hidden="true" className="shrink-0" />
-                  <span>{label}</span>
+                  <span>{shortcuts[name].label}</span>
+                  <KeyHint name={name} className="ml-auto text-muted-foreground" />
                 </Link>
               </li>
             ))}
@@ -129,7 +145,7 @@ function NavGroups({ onNavigate }: { onNavigate?: () => void }) {
   );
 }
 
-function NavFooter({ onNavigate }: { onNavigate?: () => void }) {
+function NavFooter({ onNavigate, onHelp }: { onNavigate?: () => void; onHelp: () => void }) {
   const [logout, setLogout] = useState<"ready" | "pending" | "failed">("ready");
   async function signOut() {
     setLogout("pending");
@@ -150,6 +166,16 @@ function NavFooter({ onNavigate }: { onNavigate?: () => void }) {
   }
   return (
     <div className="border-t border-border pt-3">
+      <button
+        type="button"
+        className="flex w-full items-center gap-2.5 rounded-md px-3 py-1.5 text-sm text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        onClick={onHelp}
+        aria-keyshortcuts="Shift+/"
+      >
+        <Keyboard aria-hidden size={16} />
+        <span>Shortcuts</span>
+        <KeyHint name="help" className="ml-auto" />
+      </button>
       <a
         href="/admin/passkeys"
         onClick={onNavigate}
@@ -186,19 +212,50 @@ function SkeletonContent() {
   );
 }
 
+function CommandButton({ onOpen }: { onOpen: () => void }) {
+  return (
+    <button
+      type="button"
+      onFocus={loadShortcuts}
+      onPointerEnter={loadShortcuts}
+      onClick={onOpen}
+      className="mb-5 flex w-full items-center gap-2 rounded-md border border-border bg-background px-3 py-2 text-sm text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+    >
+      <Search size={15} aria-hidden /> Commands <KeyHint name="palette" className="ml-auto" />
+    </button>
+  );
+}
+
+const refresh = () => queryClient.invalidateQueries();
+
 function Shell() {
   const pathname = useRouterState({ select: (s) => s.location.pathname });
   const [mobileOpened, { toggle: toggleMobile, close: closeMobile }] = useDisclosure(false);
 
-  useEffect(() => {
-    if (!mobileOpened) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") closeMobile();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [mobileOpened, closeMobile]);
-
+  const navigate = useNavigate();
+  const [mode, setMode] = useState<"help" | "palette" | null>(null);
+  const openDialog = (next: "help" | "palette") => {
+    getHotkeyManager().resetSequenceProgress();
+    closeMobile();
+    setMode(next);
+  };
+  useHotkey("Escape", closeMobile, {
+    enabled: mobileOpened && !mode,
+    ignoreDefaultPrevented: true,
+  });
+  useHotkeys(
+    routes.map(({ name, path }) => ({
+      hotkey: shortcuts[name].hotkey,
+      callback: () => {
+        closeMobile();
+        void navigate({ to: path });
+      },
+      options: { meta: { name }, timeout: 1400 },
+    })),
+    { ...commonOptions, enabled: () => commonOptions.enabled() && canNavigate() },
+  );
+  useShortcut("help", () => openDialog("help"));
+  useShortcut("palette", () => openDialog("palette"));
   const { data, isLoading, isError, dataUpdatedAt, isFetching } = useQuery<Overview>({
     queryKey: ["overview"],
     queryFn: ({ signal }) => getOverview(signal),
@@ -206,25 +263,34 @@ function Shell() {
     refetchInterval: pathname === "/" ? 15000 : false,
   });
 
+  useShortcut("refresh", refresh, !isFetching);
+  const active = routes.find((r) => r.path === pathname) ?? routes[0];
+  const title = shortcuts[active.name].label;
   useEffect(() => {
-    document.title = (routes.find((r) => r.path === pathname)?.label ?? "Admin") + " · vamp";
+    document.title = title + " · vamp";
     window.scrollTo(0, 0);
     closeMobile();
-  }, [pathname, closeMobile]);
-  const active = routes.find((r) => r.path === pathname) ?? routes[0];
+  }, [title, closeMobile]);
 
   return (
     <div className="min-h-screen bg-background text-foreground">
+      {mode && (
+        <Suspense fallback={null}>
+          <ShortcutDialog key={mode} mode={mode} onClose={() => setMode(null)} />
+        </Suspense>
+      )}
+      <JumpHints />
       <div className="flex min-h-screen w-full">
         <aside className="hidden sticky top-0 h-dvh w-56 shrink-0 overflow-y-auto bg-sidebar border-r border-border px-3 py-6 md:flex md:flex-col">
-          <div className="mb-8 px-3">
+          <div className="mb-5 px-3">
             <Brand />
           </div>
+          <CommandButton onOpen={() => openDialog("palette")} />
           <nav aria-label="Main" className="flex-1">
             <NavGroups />
           </nav>
           <div className="mt-auto">
-            <NavFooter />
+            <NavFooter onHelp={() => openDialog("help")} />
           </div>
         </aside>
 
@@ -240,7 +306,7 @@ function Shell() {
             >
               {mobileOpened ? <X size={18} /> : <Menu size={18} />}
             </Button>
-            <h1 className="text-[15px] font-medium tracking-tight">{active.label}</h1>
+            <h1 className="text-[15px] font-medium tracking-tight">{title}</h1>
             <div className="ml-auto flex items-center gap-3">
               <span className="hidden w-36 text-left text-xs tabular-nums text-muted-foreground sm:inline-block">
                 {isLoading || !dataUpdatedAt
@@ -252,7 +318,7 @@ function Shell() {
               <Button
                 variant="outline"
                 size="sm"
-                onClick={() => queryClient.invalidateQueries()}
+                onClick={refresh}
                 disabled={isFetching}
                 aria-label="Refresh data"
               >
@@ -262,6 +328,7 @@ function Shell() {
                   className={isFetching ? "animate-spin" : ""}
                 />
                 <span className="hidden sm:inline">Refresh</span>
+                <KeyHint name="refresh" className="hidden sm:inline-flex text-muted-foreground" />
               </Button>
             </div>
           </header>
@@ -271,8 +338,9 @@ function Shell() {
               aria-label="Main"
               className="border-b border-border bg-background px-4 py-4 md:hidden"
             >
+              <CommandButton onOpen={() => openDialog("palette")} />
               <NavGroups onNavigate={closeMobile} />
-              <NavFooter onNavigate={closeMobile} />
+              <NavFooter onNavigate={closeMobile} onHelp={() => openDialog("help")} />
             </nav>
           )}
 
@@ -283,12 +351,7 @@ function Shell() {
                 className="mb-4 flex items-center justify-between rounded-md border border-rose-200 bg-primary/10 px-3 py-2 text-sm text-destructive"
               >
                 <span>Refresh failed. Showing the last available data.</span>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => queryClient.invalidateQueries()}
-                  disabled={isFetching}
-                >
+                <Button variant="ghost" size="sm" onClick={refresh} disabled={isFetching}>
                   Retry
                 </Button>
               </div>
@@ -302,12 +365,7 @@ function Shell() {
                   className="flex items-center justify-between rounded-md border border-border bg-muted px-4 py-3 text-sm text-foreground"
                 >
                   <span>Failed to load overview data.</span>
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    onClick={() => queryClient.invalidateQueries()}
-                    disabled={isFetching}
-                  >
+                  <Button variant="outline" size="sm" onClick={refresh} disabled={isFetching}>
                     <RefreshCw size={14} aria-hidden="true" />
                     Retry
                   </Button>
@@ -347,6 +405,8 @@ const routeChildren = rootRoute.addChildren(routeTree);
 if (window.location.pathname === "/admin/device") {
   history.replaceState(history.state, "", "/admin/device" + location.search + "#/devices");
 }
+
+restoreShortcuts();
 
 const router = createRouter({
   routeTree: routeChildren,

@@ -1,3 +1,4 @@
+import { KeyHint, useShortcut } from "@/components/shortcuts";
 import { useLayoutEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Ban, Check, Copy, KeyRound, Plus, RotateCw, X } from "lucide-react";
@@ -72,6 +73,7 @@ export default function Keys({ data }: Props) {
     if (value === "rotate" || value === "revoke") setAction({ kind: value, id });
   }
 
+  useShortcut("newKey", () => setModalOpen(true), !modalOpen && !secret && !action && !pending);
   const closeSecret = () => setSecret(null);
 
   return (
@@ -154,7 +156,8 @@ export default function Keys({ data }: Props) {
               )}
               {!action && (
                 <Button type="button" variant="default" onClick={() => setModalOpen(true)}>
-                  <Plus aria-hidden="true" size={14} /> New key
+                  <Plus aria-hidden="true" size={14} /> New key{" "}
+                  <KeyHint name="newKey" className="hidden md:inline-flex opacity-80" />
                 </Button>
               )}
             </div>
@@ -416,7 +419,10 @@ function ExpiryPicker({
 function SecretPanel({ value, onDone }: { value: string; onDone: () => void }) {
   const { copied, copy } = useClipboard();
   return (
-    <section className="flex flex-col gap-3 rounded-lg border border-emerald-400 bg-emerald-500/10 p-4">
+    <section
+      data-block-navigation
+      className="flex flex-col gap-3 rounded-lg border border-emerald-400 bg-emerald-500/10 p-4"
+    >
       <h2 className="flex items-center gap-2 text-base font-semibold">
         <Check aria-hidden="true" size={16} /> Key issued — copy now
       </h2>

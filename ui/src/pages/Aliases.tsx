@@ -1,3 +1,4 @@
+import { KeyHint, useShortcut } from "@/components/shortcuts";
 import * as React from "react";
 import {
   DndContext,
@@ -79,6 +80,7 @@ function SortableTarget({
   return (
     <li
       ref={setNodeRef}
+      data-dragging={isDragging}
       style={style}
       className={isDragging ? "relative z-10 rounded-md bg-card shadow-md ring-1 ring-border" : ""}
     >
@@ -457,10 +459,12 @@ export default function Aliases({ data }: Props) {
   const groups = data.paths.slice(cursor * 20, cursor * 20 + 20);
   const providers = new Map(data.connections.map((c) => [c.id, c.provider]));
 
+  const canCreate = !busy && !editor && data.connections.length > 0;
+  useShortcut("newAlias", startCreate, canCreate);
   const showCreate = editor?.mode === "create";
 
   return (
-    <div className="space-y-3">
+    <div data-block-navigation={editor ? "" : undefined} className="space-y-3">
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div className="min-w-0 flex-1 basis-72">
           <p className="text-sm wrap-pretty text-muted-foreground">
@@ -468,8 +472,9 @@ export default function Aliases({ data }: Props) {
             next one in order.
           </p>
         </div>
-        <Button onClick={startCreate} disabled={busy || !!editor || !data.connections.length}>
-          <Plus aria-hidden /> New alias
+        <Button onClick={startCreate} disabled={!canCreate}>
+          <Plus aria-hidden /> New alias{" "}
+          <KeyHint name="newAlias" className="hidden md:inline-flex opacity-80" />
         </Button>
       </div>
 

@@ -1,3 +1,4 @@
+import { KeyHint, shortcuts } from "@/components/shortcuts";
 import { SelectField } from "@/components/ui/select";
 import { ConnectionStatus, ProviderIcon } from "@/components/connection";
 import { Input } from "@/components/ui/input";
@@ -165,6 +166,19 @@ export const Providers: Story = {
           <ProviderIcon provider={provider} />
           {provider}
         </span>
+      ))}
+    </div>
+  ),
+};
+
+export const KeyboardShortcuts: Story = {
+  render: () => (
+    <div className="grid max-w-xs gap-3 text-sm">
+      {(["palette", "connections", "help", "search", "newKey"] as const).map((id) => (
+        <div className="flex items-center justify-between" key={id}>
+          {shortcuts[id].label}
+          <KeyHint name={id} always className="text-muted-foreground" />
+        </div>
       ))}
     </div>
   ),

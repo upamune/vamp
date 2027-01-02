@@ -102,6 +102,8 @@ Disable MCP with `vamp serve --no-mcp` if unused. Keep `assets/` next to the exe
 
 Use a trusted, single-user machine. Keep the listener on loopback. See the [deployment checklist](../deploy/README.md) before considering remote access. The server validates Host and Origin and requires JSON, `X-Vamp-UI: 1` and a local fetch context for browser writes. Use **Custom URL** to enter a new provider key, or register it with `vamp login`. The dashboard only returns masked previews of saved keys.
 
+Press `?` or choose **Shortcuts** in the sidebar to see every shortcut or turn off single-key shortcuts. Press `G`, then the key shown beside a page to open it. To search the commands available on the current page, press `Cmd+K` on macOS or `Ctrl+K` elsewhere. Use the arrow keys to select a command, Enter to run it and Escape to close the menu.
+
 ### Service API keys
 
 Open **API keys** and choose **New key**. Enter a name and choose an expiration. The default is **Never**. Dashboard keys can use all models, aliases and connections without per-key limits. They cannot administer vamp. Gateway routing and billing rules still apply. Copy the secret when it appears. Use the key’s menu to rotate or revoke it. **Show revoked** includes revoked keys in the list. The CLI defaults to 30 days and accepts `--days 0` for no expiry.
