@@ -1,4 +1,46 @@
-# Scoped inference with Cloudflare Tunnel
+# Deploying vamp
+
+## Encrypted credentials for the user service
+
+The optional [drop-in](vamp-credentials.conf) uses [systemd Credentials](https://systemd.io/CREDENTIALS/). Each startup supplies the vault key and admin key as private runtime files. Restarts and normal CLI calls require no password. The database format stays the same.
+
+Use a user manager with `systemd-creds encrypt --user` (tested with systemd 259). This procedure assumes the default `vamp.service`, default database, and unmodified files created by `vamp init`. Confirm neither key is overridden in the environment. Move unrelated settings out of `env` first. The drop-in clears the unit's environment file list. Run from the checkout or extracted release as the service user.
+
+1. Save an encrypted recovery copy of `master.key` and `env` off the host, separately from database backups. Verify you can restore it. Host-bound credentials alone cannot recover a lost host. Stop the foreground gateway if it is running.
+2. Use the existing keys to create the two encrypted credentials. This checks both round trips before activating the directory, and refuses to overwrite an existing setup.
+
+```sh
+(
+  set -eu
+  umask 077
+  dir="$HOME/.config/vamp"
+  test ! -e "$dir/credentials"
+  test -z "${VAMP_MASTER_KEY-}${VAMP_PROXY_MASTER_KEY-}${VAMP_CREDENTIALS_DIR-}"
+  stage=$(mktemp -d "$dir/.staging.XXXXXXXX")
+  for name in master.key proxy.env; do
+    source="$dir/master.key"
+    if [ "$name" = proxy.env ]; then source="$dir/env"; fi
+    systemd-creds encrypt --user --with-key=host --name="$name" "$source" "$stage/$name.cred"
+    systemd-creds decrypt --user --name="$name" "$stage/$name.cred" - | cmp - "$source"
+  done
+  install -Dm644 deploy/vamp-credentials.conf "$HOME/.config/systemd/user/vamp.service.d/credentials.conf"
+  mv -T "$stage" "$dir/credentials"
+  systemctl --user daemon-reload
+  systemctl --user restart vamp.service
+)
+```
+
+3. Check `vamp status` and `vamp status --live`. Both must succeed. Verify the recovery copy before removing the original plaintext `master.key` and `env` from the host. Review old staging directories, snapshots and backups for additional copies. The systemd setup does not remove them.
+
+The encrypted blobs are scoped to the user and host. A copy of the configuration directory alone no longer contains the decryption key after the plaintext files are removed. The host secret can travel with a full disk image. The same user and root can still access runtime secrets.
+
+**Recovery.** Stop the service. Restore the original keys at mode `0600` from the separate recovery copy. Move the drop-in and the entire `credentials` directory aside, reload the user manager, and restart the service. Re-encrypt on the new host. Generating a new vault key does not recover old provider credentials.
+
+**CLI behavior.** The private `~/.config/vamp/credentials/` directory (mode `0700`) selects the running user unit for the default database. Keep it in place even if a credential is missing. When the unit is stopped, commands that need these keys fail. Start the unit with `systemctl --user start vamp`. In managed mode `vamp init` only validates the supplied files and prepares the database.
+
+**Other launchers.** Set `VAMP_CREDENTIALS_DIR` to an absolute private runtime directory containing `master.key` and `proxy.env` (the literal `VAMP_PROXY_MASTER_KEY=sk-…` assignment). The inference-only listener requires just `master.key`. Use regular owner-only files. This setting also applies to explicit database paths. Both secret environment variables are ignored, and `--key-file` is rejected. With no managed source configured, the existing file and environment behavior remains available.
+
+## Scoped inference with Cloudflare Tunnel
 
 This is an offline deployment template. The example hostname and UUID are placeholders. No tunnel, DNS record, Access policy, cache rule or WAF rule is created by these files.
 

@@ -438,3 +438,55 @@ test "enrollment codes are one-time setup material and not inference keys" {
         }
     }
 }
+
+test "managed credentials win over ambient secrets and never create local keys" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
+        provide { std.sys.Env.Test } {
+        with_home() { home =>
+            let dir = "$home/managed"
+            let db = "$home/separate.db"
+            std.sys.Env.Test.set("VAMP_MASTER_KEY", "invalid")
+            std.sys.Env.Test.set("VAMP_PROXY_MASTER_KEY", ADMIN)
+            for path in ["", "relative", dir.clone()] {
+                std.sys.Env.Test.set("VAMP_CREDENTIALS_DIR", path)
+                assert vamp_with(["init", "--db", db.clone()], "")?.code != 0
+            }
+            assert !std.sys.Fs.exists("$dir/master.key")?
+            vamp.store.generate_key_file("$dir/master.key")?
+            assert vamp_with(["init", "--db", db.clone()], "")?.code != 0
+            assert !std.sys.Fs.exists(db)? && !std.sys.Fs.exists("$dir/proxy.env")?
+            vamp.store.generate_proxy_file("$dir/proxy.env")?
+            let original = std.sys.Fs.read_text("$dir/master.key")?
+            let key = proxy_master(.None)?
+            assert key != ADMIN
+            let result = vamp_with(["init", "--db", db.clone()], "")?
+            assert result.code == 0 && std.sys.Fs.exists(db)? && !std.sys.Fs.exists("$db.env")?
+            assert !result.out.contains(key) && !result.out.contains(original.trim_view().to_owned())
+            assert std.sys.Fs.read_text("$dir/master.key")? == original
+            assert vamp_with(["init", "--key-file", "$home/other.key"], "")?.code != 0
+            assert !std.sys.Fs.exists("$home/other.key")?
+        }?
+        }
+    }
+}
+
+test "direct CLI follows the active user unit and fails closed while it is stopped" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
+        provide { std.sys.Env.Test } {
+        with_home() { home =>
+            let old = proxy_master(.None)?
+            std.sys.Fs.create_dir_mode("$home/.config/vamp/credentials", 0o700)?
+            assert vamp_with(["init"], "")?.code != 0
+            std.sys.Env.Test.set("XDG_RUNTIME_DIR", "$home/run")
+            let dir = "$home/run/credentials/vamp.service"
+            assert vamp_with(["init"], "")?.code != 0
+            assert !std.sys.Fs.exists("$dir/master.key")?
+            vamp.store.generate_key_file("$dir/master.key")?
+            vamp.store.generate_proxy_file("$dir/proxy.env")?
+            assert vamp_with(["init"], "")?.code == 0
+            assert proxy_master(.None)? != old
+            assert credential_directory(.Some("$home/other.db"))?.is_none()
+        }?
+        }
+    }
+}

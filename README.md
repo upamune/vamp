@@ -109,7 +109,9 @@ systemctl --user enable --now vamp
 loginctl enable-linger   # optional: keep running after logout
 ```
 
-The unit uses the private `~/.config/vamp/env` created by `vamp init`. If you use `vamp login claude-cli`, add its config directory to `ReadWritePaths` in the unit file.
+For unattended restarts, [protect both keys with systemd Credentials](deploy/README.md#encrypted-credentials-for-the-user-service). The user service decrypts the keys at startup. The CLI uses the running service's credentials without a password prompt.
+
+The default unit uses the private `~/.config/vamp/env` created by `vamp init`. If you use `vamp login claude-cli`, add its config directory to `ReadWritePaths` in the unit file.
 
 On systems that restrict unprivileged user namespaces (such as Ubuntu 24.04+), systemd silently ignores `ProtectSystem` and `ProtectHome`. You can check whether filesystem isolation is active:
 
@@ -399,7 +401,7 @@ If the highest-priority enabled (or paused) connection for a model is `subscript
 
 ## MCP Server
 
-`vamp init` creates a random proxy master key in `~/.config/vamp/env` (mode `0600`). This key is separate from the vault key in `master.key`. The gateway and `--live` commands read the literal `VAMP_PROXY_MASTER_KEY=sk-…` assignment directly. A custom database uses `<database>.env`. An explicit `VAMP_PROXY_MASTER_KEY` environment variable takes precedence and skips file creation. Set it in the MCP client's environment when using the examples below.
+By default, `vamp init` creates a random proxy master key in `~/.config/vamp/env` (mode `0600`). This key is separate from the vault key in `master.key`. The gateway and `--live` commands read the literal `VAMP_PROXY_MASTER_KEY=sk-…` assignment directly. A custom database uses `<database>.env`. An explicit `VAMP_PROXY_MASTER_KEY` environment variable takes precedence and skips file creation. Set it in the MCP client's environment when using the examples below. [Managed credentials](deploy/README.md#encrypted-credentials-for-the-user-service) take precedence over both key environment variables.
 
 vamp embeds a Streamable HTTP MCP server at `http://127.0.0.1:8787/mcp` supporting both **`2026-07-28`** (stateless, strict `MCP-Protocol-Version` / `Mcp-Method` / `Mcp-Name` header checks, SSE progress with disconnect cancellation) and **`2025-11-25` / `2025-06-18`** (`initialize`, `MCP-Session-Id`, `DELETE /mcp`).
 

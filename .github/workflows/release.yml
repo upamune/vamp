@@ -72,7 +72,7 @@ jobs:
           mkdir -p "dist/$name"
           cp -R build/vamp build/assets deploy/vamp.service README.md LICENSE SECURITY.md "dist/$name/"
           mkdir "dist/$name/deploy"
-          cp deploy/README.md deploy/cloudflared.yml deploy/vamp-inference.service "dist/$name/deploy/"
+          cp deploy/README.md deploy/cloudflared.yml deploy/vamp-inference.service deploy/vamp-credentials.conf "dist/$name/deploy/"
           cp ui/runtime/LICENSE "dist/$name/assets/LICENSE"
           cd dist
           tar -czf "$name.tar.gz" "$name"

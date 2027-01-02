@@ -57,4 +57,5 @@ website:
 	cp website/redirect.html build/website/ja/index.html
 	cp docs/brand/identity/mark.svg docs/brand/identity/vamp-dark.svg build/website/assets/
 	cp docs/brand/mascot/poses/021.png build/website/assets/courier.png
-	cp docs/brand/pixel/loops/idle.gif docs/brand/pixel/loops/flight.gif docs/brand/pixel/loops/nap.gif docs/brand/identity/pixel.svg build/website/assets/
+	cp docs/brand/mascot/coding.webp docs/brand/mascot/typing.webp docs/brand/mascot/waiting.webp build/website/assets/
+	cp docs/brand/router/router-*.webp build/website/assets/

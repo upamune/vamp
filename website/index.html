@@ -52,24 +52,43 @@
     <section class="routing" id="routing" aria-labelledby="how">
       <div class="wrap">
         <div class="lead">
-          <div class="eyebrow"><img src="./assets/deepseek.svg" width="24" height="24" alt="">DeepSeek V4.1 Flash</div>
-          <h2 id="how">Two subscriptions.<br>One model pool.</h2>
-          <p>Your app asks for <code>deepseek</code>. If RouterPlus Pass hits a rate limit, vamp retries on Fireworks Nexus with the same model.</p>
-          <a class="textlink" href="https://github.com/upamune/vamp#deepseek-model-pool">Set up this pool</a>
+          <div>
+            <div class="eyebrow"><img src="./assets/deepseek.svg" width="24" height="24" alt="">DeepSeek V4.1 Flash</div>
+            <h2 id="how">Two subscriptions.<br>One model pool.</h2>
+          </div>
+          <div>
+            <p>Your coding agent asks for <code>deepseek</code>. If RouterPlus Pass hits a rate limit, vamp retries on Fireworks Nexus with the same model.</p>
+            <a class="textlink" href="https://github.com/upamune/vamp#deepseek-model-pool">Set up this pool</a>
+          </div>
         </div>
         <div class="example" role="group" aria-label="Try changing subscription availability">
           <div class="diagram">
-            <div class="origin" aria-hidden="true">
+            <div class="developer">
               <picture>
-                <source media="(prefers-reduced-motion: reduce)" srcset="./assets/pixel.svg">
-                <img src="./assets/flight.gif" alt="" width="80" height="72">
+                <source media="(prefers-reduced-motion: no-preference)" srcset="./assets/typing.webp">
+                <img src="./assets/coding.webp" alt="A bat working on a laptop with a DeepSeek sticker" width="544" height="472" loading="lazy">
               </picture>
-              <span>vamp</span>
+              <svg class="request" aria-hidden="true" viewBox="0 0 100 100" preserveAspectRatio="none" fill="none">
+                <path d="M0 100C52 100 48 0 100 0"/>
+                <path d="M50 0V100"/>
+              </svg>
             </div>
-            <svg aria-hidden="true" class="tracks" viewBox="0 0 120 300" preserveAspectRatio="none" fill="none">
+            <div class="router">
+              <img src="./assets/router-nexus.webp" width="640" height="544" alt="vamp router" loading="lazy">
+            </div>
+            <svg aria-hidden="true" class="request trunk" viewBox="0 0 100 100" preserveAspectRatio="none" fill="none">
+              <path d="M50 0V14C50 78 4 24 4 100"/>
+            </svg>
+            <svg aria-hidden="true" class="tracks horizontal" viewBox="0 0 120 300" preserveAspectRatio="none" fill="none">
               <path class="a" d="M0 136C47 136 46 50 87 50H120"/>
               <path class="b" d="M0 150H120"/>
               <path class="c" d="M0 164C47 164 46 250 87 250H120"/>
+            </svg>
+            <svg aria-hidden="true" class="tracks vertical" viewBox="0 0 120 300" preserveAspectRatio="none" fill="none">
+              <path class="c" d="M40 128V230Q40 250 90 250H120"/>
+              <path class="b" d="M40 28V130Q40 150 90 150H120"/>
+              <path class="a" d="M40 28Q40 50 90 50H120"/>
+              <path class="stem" d="M40 0V29"/>
             </svg>
             <div class="destinations">
               <label class="dest a">
@@ -90,8 +109,8 @@
           </div>
           <div class="result" aria-live="polite" aria-atomic="true">
             <p class="case0">RouterPlus Pass serves the request.</p>
-            <p class="case1">Fireworks Nexus takes over. Your app still uses <code>deepseek</code>.</p>
-            <p class="case2">Both plans are at their limit. Paid fallback is off, so vamp stops here.</p>
+            <p class="case1">Fireworks Nexus takes over. Your agent keeps coding with <code>deepseek</code>.</p>
+            <p class="case2">Both plans are at their limit. Coding pauses because paid fallback is off.</p>
           </div>
         </div>
       </div>

@@ -24,7 +24,7 @@ priv fn login(c: LoginCommand)
     }
     let p = paths_of(db, key_file)?
     prepare_existing(p.db)?
-    let auth = vamp.auth.AuthManager.new(open_vault(p.key_file)?, auth_config())
+    let auth = vamp.auth.AuthManager.new(open_vault(p)?, auth_config())
     defer auth.close()
     try {
         provide { sql.sqlite.Open(p.db, vamp.store.open_options()), http.DnsLookup, http.tls.Live } {

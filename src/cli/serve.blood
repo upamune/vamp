@@ -40,7 +40,7 @@ priv fn serve(a: ServeArgs, body: str -> ()) -> u64
     if a.inference_only && a.with_inference { fail problem("Choose either --inference-only or --with-inference.") }
     if a.inference_only && a.port == 8787 { fail problem("Set a dedicated inference port, e.g. --port 8788.") }
     if !a.inference_only && a.port == 8788 { fail problem("Port 8788 is reserved for --inference-only.") }
-    let master = if a.inference_only { "" } else { proxy_master(a.db)? }
+    let master = if a.inference_only { "" } else { read_proxy_master(a.db, p.managed)? }
     let origin = std.sys.Env.var("VAMP_UI_ORIGIN") ?? ""
     if !origin.is_empty() && (!origin.starts_with("https://") || origin.len() <= 8 || origin[8..].contains("/") || !vamp.store.is_token(origin)) {
         fail problem("VAMP_UI_ORIGIN must be an HTTPS origin without a path.")
@@ -59,7 +59,7 @@ priv fn serve(a: ServeArgs, body: str -> ()) -> u64
         }) catch { _ => fail problem("Could not bind the inference listener on 127.0.0.1:8788.") })
     }
     prepare(p.db)?
-    let auth = vamp.auth.AuthManager.new(open_vault(p.key_file)?, auth_config())
+    let auth = vamp.auth.AuthManager.new(open_vault(p)?, auth_config())
     defer auth.close()
     try {
         provide { sql.sqlite.Open(p.db, vamp.store.open_options()), http.DnsLookup } {

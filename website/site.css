@@ -60,23 +60,39 @@ p { line-height: 1.58 }
 @keyframes fly { 50% { transform: translateY(-1.6%) rotate(-1deg) } }
 
 .routing { background: var(--paper); color: var(--ink) }
-.routing .wrap, .install { display: grid; grid-template-columns: 41% 51%; justify-content: space-between; padding-block: clamp(68px, 7.5vw, 110px) }
+.routing .wrap, .install { padding-block: clamp(68px, 7.5vw, 110px) }
+.install { display: grid; grid-template-columns: 41% 51%; justify-content: space-between }
 h2 { font-size: clamp(36px, 3.95vw, 55px); margin-block: .44em .38em }
 .lead p { font-size: 18px; max-width: 25em; color: #514b4d }
 .routing .eyebrow { color: var(--brick) }
-.routing .lead { align-self: center; padding-bottom: 2.5em }
+.routing .lead { display: grid; grid-template-columns: 50% 45%; justify-content: space-between; align-items: center }
 .routing .eyebrow::before { display: none }
 .routing code { color: var(--ink); font-weight: bold }
 .routing .textlink { color: var(--brick) }
 
 small { font-size: 14px; color: #676062; line-height: 1.5 }
-.example { align-self: center }
-.diagram { display: grid; grid-template-columns: 22% 25% minmax(0, 1fr); align-items: center; min-height: 294px }
-.origin { background: var(--ink); color: var(--paper); aspect-ratio: 1; display: grid; justify-items: center; align-content: center; border-radius: 50%; font: bold 16px var(--mono) }
-.origin picture { width: 65% }
-.origin img { width: 100%; height: auto; image-rendering: pixelated }
-.tracks { width: 100%; height: 0; min-height: 100%; stroke: #bab2a5; stroke-width: 2 }
-.tracks path { vector-effect: non-scaling-stroke }
+.example { margin-top: clamp(22px, 3vw, 48px) }
+.diagram { display: grid; grid-template-columns: 1fr 17% 15% max(268px, 29%); align-items: center }
+.developer { position: relative }
+.developer picture { position: relative; z-index: 1; display: block; width: 76% }
+.developer picture::before {
+  content: "";
+  position: absolute;
+  inset: 85% 11% 0 24%;
+  background: radial-gradient(ellipse, #31203333, transparent 70%);
+}
+.developer img { display: block; position: relative; width: 100%; height: auto }
+.request { position: absolute; right: -6%; top: 50%; width: 40%; height: 21%; stroke: #bab2a5; stroke-width: 2 }
+.developer .request path:last-child, .trunk, .vertical { display: none }
+.example:has(:checked) :is(.request, .stem) { stroke: var(--brick); stroke-width: 3; stroke-dasharray: 9 5 }
+.example:not(:has(:checked)) .developer img { content: url(assets/waiting.webp) }
+.router { position: relative; z-index: 1; transform: translateY(-18%) }
+.router::before { content: ""; position: absolute; inset: 76% 1% -9%; background: radial-gradient(ellipse, #31203338, transparent 70%) }
+.router img { display: block; position: relative; width: 100%; height: auto }
+.example:has(#pass:checked) .router img { content: url(assets/router-pass.webp) }
+.example:not(:has(:checked)) .router img { content: url(assets/router-off.webp) }
+.tracks { width: 113%; margin-left: -13%; height: 0; min-height: 100%; stroke: #bab2a5; stroke-width: 2 }
+.diagram path { vector-effect: non-scaling-stroke }
 .tracks .c { stroke-dasharray: 4 5 }
 .destinations { align-self: stretch; display: grid; grid-template-rows: repeat(3, 1fr); gap: 16px; padding-block: 8px; min-height: 294px }
 .dest { border: 1px solid #c8c0b4; border-radius: 10px; padding: 12px 16px; display: grid; grid-template-columns: 24px minmax(0, 1fr) auto; align-items: center; gap: 12px; font-size: 17px; background: #fffdf6; overflow-wrap: anywhere }
@@ -124,9 +140,7 @@ label.dest, .dest input { cursor: pointer }
 .dest .on { color: var(--brick); font-weight: bold }
 @keyframes route { to { stroke-dashoffset: -42 } }
 @media (prefers-reduced-motion: no-preference) {
-  .example:has(#pass:checked) path.a, .example:has(#pass:not(:checked)):has(#nexus:checked) path.b { animation: route 1.4s linear infinite }
-  .example:has(#pass:checked) .origin img { content: url(assets/idle.gif) }
-  .example:not(:has(:checked)) .origin img { content: url(assets/nap.gif) }
+  .example:has(:checked) :is(.request, .stem), .example:has(#pass:checked) path.a, .example:has(#pass:not(:checked)):has(#nexus:checked) path.b { animation: route 1.4s linear infinite }
 }
 
 .install .lead p, .install li p, aside { color: var(--muted) }
@@ -145,7 +159,6 @@ footer { border-top: 1px solid #49424b; padding-block: 36px }
 footer .brand { margin-right: auto }
 
 @media (min-width: 1001px) and (max-width: 1170px) {
-  .diagram { grid-template-columns: 22% 18% minmax(0, 1fr) }
   .dest { font-size: 16px; gap: 8px; padding: 12px }
 }
 @media (max-width: 1000px) {
@@ -155,8 +168,8 @@ footer .brand { margin-right: auto }
   .intro p { font-size: 16px }
   .eyebrow { font-size: 12px }
   .night { left: 49%; width: 62% }
-  .routing .wrap, .install { grid-template-columns: 43% 52% }
-  .diagram { grid-template-columns: 22% 14% minmax(0, 1fr) }
+  .install { grid-template-columns: 43% 52% }
+  .diagram { grid-template-columns: 1fr 18% 11% 252px }
   .dest { font-size: 16px; padding: 10px; gap: 8px }
   .lead p { font-size: 16px }
   .actions { gap: 20px }
@@ -173,11 +186,22 @@ footer .brand { margin-right: auto }
   h1 { font-size: min(12vw, 69px); margin-block: 0 .4em }
   .actions { justify-content: center; margin-top: 24px; gap: 26px }
   .night { position: relative; width: 126%; left: -13%; transform: none; top: auto; margin-block: -2% -4% }
-  .routing .wrap, .install { grid-template-columns: 100%; row-gap: 36px; padding-block: 60px }
+  .routing .wrap, .install { padding-block: 60px }
+  .install { grid-template-columns: 100%; row-gap: 36px }
   h2 { font-size: min(9.5vw, 48px) }
   .lead p { max-width: none }
-  .routing .lead { padding-bottom: 0 }
-  .diagram, .destinations { min-height: 252px }
+  .routing .lead { grid-template-columns: 100% }
+  .diagram { grid-template-columns: 12% minmax(0, 1fr); max-width: 410px; margin-inline: auto }
+  .developer, .router, .trunk { grid-column: 1 / -1; justify-self: center }
+  .developer { width: min(68%, 220px) }
+  .developer picture { width: 100% }
+  .developer .request { width: 16px; right: calc(50% - 8px); top: 91%; height: 112px }
+  .developer .request path:first-child, .horizontal { display: none }
+  .developer .request path:last-child, .trunk, .vertical { display: block }
+  .router { width: min(52%, 166px); transform: none; margin-top: 10px }
+  .trunk { position: static; width: 100%; height: 52px; margin-top: -14px }
+  .vertical { width: 100%; margin: 0 }
+  .destinations { min-height: 252px }
   .result { min-height: 4.8em }
   aside { margin-top: 10px }
   footer { flex-wrap: wrap; padding-block: 32px }
@@ -191,11 +215,9 @@ footer .brand { margin-right: auto }
   .primary, .textlink { font-size: 15px; gap: 6px }
   .primary { padding: 15px 19px }
   .actions { gap: 18px }
-  .diagram { grid-template-columns: 19% 11% minmax(0, 1fr) }
   .dest { grid-template-columns: 18px minmax(0, 1fr) auto; font-size: 14px; gap: 6px; padding: 9px 8px }
   .dest img, .dest .icon { width: 18px; height: 18px }
   .dest small { font-size: 12px }
-  .origin { font-size: 13px }
   h3 { font-size: 18px }
   pre { font-size: clamp(12px, 3.78vw, 14px); padding: 10px }
   footer .brand { width: 100% }

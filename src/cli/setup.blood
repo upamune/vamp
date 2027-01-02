@@ -8,13 +8,16 @@ pub struct Problem { pub message: str }
 priv fn problem(message: str) -> Problem { Problem { message: message.clone() } }
 
 @derive(Eq, Show)
-pub struct Paths { pub db: str, pub key_file: str }
+pub struct Paths { pub db: str, pub key_file: str, priv managed: Option<str> }
 
 /// 指定がないものは `~/.config/vamp` の下に置く。
-pub fn paths_of(db: Option<str>, key_file: Option<str>) -> Paths needs { std.sys.Env } fails { Problem } {
-    if db is .Some(d) && key_file is .Some(k) { return Paths { db: d.clone(), key_file: k.clone() } }
+pub fn paths_of(db: Option<str>, key_file: Option<str>) -> Paths needs { std.sys.Env, std.sys.Fs } fails { Problem } {
+    let managed = credential_directory(db)?
+    if managed.is_some() && key_file.is_some() { fail problem("Cannot combine --key-file with managed credentials.") }
+    if db is .Some(d) && key_file is .Some(k) { return Paths { db: d.clone(), key_file: k.clone(), managed: .None } }
     let dir = vamp.store.default_directory() catch { _ => fail problem("HOME is not set. Give both `--db` and `--key-file`.") }
-    Paths { db: db.clone() ?? std.path.join(dir, "vamp.db"), key_file: key_file.clone() ?? std.path.join(dir, "master.key") }
+    let key = key_file.clone() ?? std.path.join(managed.clone() ?? dir, "master.key")
+    Paths { db: db.clone() ?? std.path.join(dir, "vamp.db"), key_file: key, managed }
 }
 
 priv fn say(line: str) needs { std.sys.Stdio } {
@@ -39,8 +42,11 @@ priv fn prepare_existing(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.R
     prepare(path)?
 }
 
-priv fn open_vault(key_file: str) -> vamp.store.Vault needs { std.sys.Env, std.sys.Fs } fails { Problem } {
-    vamp.store.Vault.open(key_file) catch { e => fail problem(key_problem(e, key_file)) }
+priv fn open_vault(p: Paths) -> vamp.store.Vault needs { std.sys.Env, std.sys.Fs } fails { Problem } {
+    if p.managed.is_some() {
+        return vamp.store.Vault.from_file(p.key_file) catch { _ => fail problem("Managed master.key unavailable or invalid. Check the credential source and service status.") }
+    }
+    vamp.store.Vault.open(p.key_file) catch { e => fail problem(key_problem(e, p.key_file)) }
 }
 
 priv fn key_problem(e: vamp.store.VaultError, key_file: str) -> str {
@@ -70,7 +76,13 @@ priv fn proxy_file(db: Option<str>) -> str needs { std.sys.Env } fails { Problem
 }
 
 priv fn proxy_master(db: Option<str>) -> str needs { std.sys.Env, std.sys.Fs } fails { Problem } {
-    let key = if std.sys.Env.var("VAMP_PROXY_MASTER_KEY") is .Some(value) {
+    read_proxy_master(db, credential_directory(db)?)?
+}
+
+priv fn read_proxy_master(db: Option<str>, managed: Option<str>) -> str needs { std.sys.Env, std.sys.Fs } fails { Problem } {
+    let key = if managed is .Some(dir) {
+        vamp.store.read_proxy_key(std.path.join(dir, "proxy.env")) catch { _ => fail problem("Managed proxy.env unavailable or invalid. Check the credential source and service status.") }
+    } else if std.sys.Env.var("VAMP_PROXY_MASTER_KEY") is .Some(value) {
         value.clone()
     } else {
         let path = proxy_file(db)?
@@ -89,6 +101,14 @@ priv fn proxy_master(db: Option<str>) -> str needs { std.sys.Env, std.sys.Fs } f
 /// 鍵と DB を作る。すでにあるものは変えない。
 pub fn init(a: InitArgs) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Problem } {
     let p = paths_of(a.db, a.key_file)?
+    if p.managed.is_some() {
+        let vault = open_vault(p)?
+        vault.close()
+        let _ = read_proxy_master(a.db, p.managed)?
+        prepare(p.db)?
+        say("The database ${p.db} is ready with managed credentials.")
+        return
+    }
     let created = try {
         vamp.store.generate_key_file(p.key_file)?
         true
@@ -99,7 +119,7 @@ pub fn init(a: InitArgs) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys
         _ => fail problem("${p.key_file} could not be created.")
     }
     // 既存の鍵が読めないなら、使い始める前に知らせる。
-    let vault = open_vault(p.key_file)?
+    let vault = open_vault(p)?
     vault.close()
     if !std.sys.Env.var("VAMP_PROXY_MASTER_KEY").is_some() {
         let path = proxy_file(a.db)?
@@ -112,7 +132,7 @@ pub fn init(a: InitArgs) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys
         }
         if added { say("Created the gateway configuration $path.") }
     }
-    let _ = proxy_master(a.db)?
+    let _ = read_proxy_master(a.db, p.managed)?
     prepare(p.db)?
     say(if created { "Created the master key ${p.key_file}. Back it up: stored credentials cannot be read without it." } else { "Kept the master key ${p.key_file}." })
     say("The database ${p.db} is ready.")
