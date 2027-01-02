@@ -75,7 +75,7 @@ test "migrations are idempotent and create every table" {
         assert migrate()? == 0
         for name in [
             "account_limits", "account_runtime_state", "audit_log", "connections", "credentials", "model_aliases", "model_catalog", "oauth_tokens",
-            "routing_settings", "usage_events", "top_models", "model_paths", "feature_efforts", "client_keys",
+            "routing_settings", "usage_events", "top_models", "model_paths", "feature_efforts", "client_keys", "passkeys", "enrollment",
         ] {
             assert count(name)? == 0
         }
@@ -378,7 +378,7 @@ test "v1 databases upgrade in place and alias changes are atomic and audited" {
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.Random.Live } {
         assert sql.migrate([migrations()[0].clone()])? == 1
         add_locals(["old"])?
-        assert migrate()? == 3 && migrate()? == 0
+        assert migrate()? == 5 && migrate()? == 0
         assert check_order()? == "old"
         let before = config_revision()?
         for (name, target) in [(" a", "p/m"), ("a", "m"), ("a", "a/../m"), ("a", "x/bad name")] {
@@ -418,7 +418,7 @@ test "v2 upgrades keep aliases and feature effort overrides the pinned default" 
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.Random.Live } {
         assert sql.migrate([migrations()[0].clone(), migrations()[1].clone()])? == 2
         let _ = sql"INSERT INTO model_aliases VALUES('coding','local/a',1)".exec()?
-        assert migrate()? == 2 && migrate()? == 0
+        assert migrate()? == 4 && migrate()? == 0
         add_locals(["alpha", "beta"])?
         change_top("local/a", "pin", "low", stamp(1))?
         set_model_alias("review", "local/a", stamp(2), "high")?

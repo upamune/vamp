@@ -217,34 +217,3 @@ test "masks hide secrets with unprintable bytes completely" {
     assert mask_secret("dummy-key-改行なし-0123456789") == "********"
     assert mask_secret("") == "********"
 }
-
-priv fn token_error(move client: Option<str>, move admin: Option<str>) -> Option<TokenConfigError> {
-    (try AuthTokens.new(move client, move admin)).err()
-}
-
-test "listener tokens must be present, sendable and different" {
-    let c = "dummy-client-token"
-    let a = "dummy-admin-token"
-    assert token_error(.None, .Some(a.clone())) == .Some(.ClientMissing)
-    assert token_error(.Some(""), .Some(a.clone())) == .Some(.ClientMissing)
-    assert token_error(.Some(c.clone()), .None) == .Some(.AdminMissing)
-    assert token_error(.Some(c.clone()), .Some("")) == .Some(.AdminMissing)
-    assert token_error(.Some(c.clone()), .Some(c.clone())) == .Some(.Identical)
-    assert token_error(.Some(" "), .Some(a.clone())) == .Some(.ClientInvalid)
-    assert token_error(.Some(c.clone()), .Some("a\nb")) == .Some(.AdminInvalid)
-    assert token_error(.Some(c.clone()), .Some("トークン")) == .Some(.AdminInvalid)
-    assert token_error(.Some(c.clone()), .Some(a.clone())) is .None
-}
-
-test "each token only opens its own surface" {
-    let map = std.sys.EnvMap.from([(CLIENT_TOKEN_VAR, "dummy-client-token"), (ADMIN_TOKEN_VAR, "dummy-admin-token")])?
-    provide { std.sys.Env.Fixed(move map) } {
-        let t = AuthTokens.from_env()?
-        assert t.is_client("dummy-client-token") && !t.is_admin("dummy-client-token")
-        assert t.is_admin("dummy-admin-token") && !t.is_client("dummy-admin-token")
-        for wrong in ["", "dummy", "dummy-client-tokem", "dummy-client-token "] {
-            assert !t.is_client(wrong) && !t.is_admin(wrong)
-        }
-    }
-    provide { std.sys.Env.Empty } { assert (try AuthTokens.from_env()).err() == .Some(.ClientMissing) }
-}

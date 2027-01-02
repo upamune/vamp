@@ -4,7 +4,7 @@
 namespace vamp.proxy
 
 /// 推論リクエスト。Gemini だけがパスでモデルを指定する。
-pub struct Inference { pub protocol: vamp.core.WireProtocol, pub gemini: Option<vamp.core.GeminiTarget> = .None }
+pub struct Inference { pub external: bool = false, pub protocol: vamp.core.WireProtocol, pub gemini: Option<vamp.core.GeminiTarget> = .None }
 
 /// 上流のエラー本文を読む上限。
 priv const MAX_FAULT_BODY: u64 = 65_536
@@ -52,6 +52,10 @@ pub fn execute(hub: vamp.store.Hub, mut socket: http.Socket, req: http.Request, 
             return
         }
     }
+    if call.external && (info.max_output_tokens > 65_536 || !safe_payload(req.body_bytes(), call.protocol, false)) {
+        let _ = send_error_reply(mut socket, call.protocol, 400, "Unsupported options.", RouteHeaders {})
+        return
+    }
     if key is .Some(k) {
         if !k.policy.models.contains(info.model) {
             k.denied()
@@ -65,7 +69,7 @@ pub fn execute(hub: vamp.store.Hub, mut socket: http.Socket, req: http.Request, 
         }
     }
     let run = Run {
-        scoped: key.is_some()
+        scoped: key.is_some() || call.external
         event: vamp.store.UsageEvent { ts_ms: now, model: "", protocol: call.protocol, status_code: 0 }
         info, protocol: call.protocol, started_ns, headers: RouteHeaders {}
     }
@@ -107,7 +111,7 @@ priv fn Run.route_and_send(mut run: Run, hub: vamp.store.Hub, mut socket: http.S
     run.info.default_effort = route.default_effort
     if !run.scoped { run.headers.model = route.model() }
     run.event.model = route.model()
-    if run.scoped && run.event.model != run.info.model {
+    if key.is_some() && run.event.model != run.info.model {
         run.finish(403, .Some(.BadRequest))
         let _ = send_error_reply(mut socket, run.protocol, 403, "Model not allowed.", run.headers)
         return
@@ -166,6 +170,12 @@ priv fn Run.attempt(mut run: Run, hub: vamp.store.Hub, mut socket: http.Socket, 
     run.event.upstream_model = target.upstream_model.clone()
     run.event.fallback_count = ticket.fallback_count
     let backend = vamp.core.backend_of(target.protocol, target.base_url)
+    if run.scoped && backend is .ClaudeCli {
+        hub.cancel(move ticket, vamp.store.now_ms())
+        run.finish(403, .Some(.BadRequest))
+        let _ = send_error_reply(mut socket, run.protocol, 403, "Unsupported route.", run.headers)
+        return .Answered
+    }
     let passed: Vec<vamp.core.HeaderField> = if run.scoped { [] } else { passed_headers(run.protocol, target.protocol) { name => req.header(name) } }
     // Codex はストリームでしか返さない。クライアントが望まなければ、こちらでまとめる。
     let streamed = run.info.stream || backend is .Codex

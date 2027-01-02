@@ -4,11 +4,11 @@
 #   install -Dm644 -t ~/.local/bin/assets build/assets/*
 #   install -Dm644 deploy/vamp.service ~/.config/systemd/user/vamp.service
 #   ~/.local/bin/vamp init
-#   (umask 077; printf 'VAMP_CLIENT_TOKEN=%s\nVAMP_ADMIN_TOKEN=%s\n' "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" > ~/.config/vamp/env)
+#   (set -C; umask 077; printf 'VAMP_PROXY_MASTER_KEY=sk-%s\n' "$(openssl rand -hex 32)" > ~/.config/vamp/env)
 #   systemctl --user daemon-reload
 #   systemctl --user enable --now vamp
 #
-# 秘密値はこのファイルに書かない。トークンは `env`（0600）、暗号鍵は `master.key`（0600）に置く。
+# 秘密値はこのファイルに書かない。管理用の Master Key は `env`（0600）、暗号鍵は `master.key`（0600）に置く。
 # ログアウト後も動かすときは `loginctl enable-linger` を使う。
 
 [Unit]

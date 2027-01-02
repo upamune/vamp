@@ -4,7 +4,7 @@ namespace vamp.proxy
 /// 認証の実装を差し替えて、1 リクエストだけを処理する。
 priv fn play_with_auth(peer: Peer, replies: Vec<str>, request: str) -> Observed
     needs { AuthProvider, tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, MockAddress }
-    fails { sql.Error, vamp.store.RepoError, vamp.store.VaultError, vamp.store.TokenConfigError, std.sys.IoError, std.os.Errno } {
+    fails { sql.Error, vamp.store.RepoError, vamp.store.VaultError, std.sys.IoError, std.os.Errno } {
     let mock = Mock { listener: std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?, received: std.sync.Mutex.new([]) }
     defer close_mock(move mock)
     let port = std.sys.Net.local_port(mock.listener)?
@@ -12,20 +12,21 @@ priv fn play_with_auth(peer: Peer, replies: Vec<str>, request: str) -> Observed
     let front = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move front)
     let front_port = std.sys.Net.local_port(front)?
-    let tokens = vamp.store.AuthTokens.new(.Some(CLIENT_TOKEN), .Some(ADMIN_TOKEN))?
+
     provide { sql.sqlite.MemoryWith(vamp.store.memory_options()), http.DnsLookup, http.tls.Live } {
         let _ = vamp.store.migrate()?
         let vault = vamp.store.Vault.from_text("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")?
         defer vault.close()
         let now = vamp.store.now_ms()
         seed([peer.clone()], port, vault, now)?
+        vamp.store.seed_inference_key(CLIENT_TOKEN)?
         let hub = vamp.store.Hub.open(now)?
         defer hub.release()
         let answer = ""
         scope {
             let upstream = fork { run_mock(mock, replies) }
             let client = fork { call(front_port, request) }
-            serve_one(front, test_timeouts(), hub, tokens)
+            serve_one(front, test_timeouts(), hub)
             answer = std.tasks.Task.join_ok(move client)
             std.tasks.Task.cancel(move upstream)
         }
@@ -35,13 +36,13 @@ priv fn play_with_auth(peer: Peer, replies: Vec<str>, request: str) -> Observed
     }
 }
 
-priv fn serve_one(front: std.os.Fd, timeouts: Timeouts, hub: vamp.store.Hub, tokens: vamp.store.AuthTokens)
+priv fn serve_one(front: std.os.Fd, timeouts: Timeouts, hub: vamp.store.Hub)
     needs { sql.Db, AuthProvider, http.HostLookup, http.Tls, tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let accepted = try std.sys.Net.accept(front)
     let .Ok(fd) = move accepted else { return }
     let opened = try http.Socket.from_fd(move fd)
     let .Ok(socket) = move opened else { return }
-    let _ = serve_connection(mut socket, ServerConfig { timeouts }, hub, tokens)
+    let _ = serve_connection(mut socket, ServerConfig { timeouts }, hub)
     socket.close()
 }
 
@@ -202,19 +203,20 @@ test "a client that leaves is recorded and does not count against the connection
         let front = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move front)
         let front_port = std.sys.Net.local_port(front)?
-        let tokens = vamp.store.AuthTokens.new(.Some(CLIENT_TOKEN), .Some(ADMIN_TOKEN))?
+
         provide { sql.sqlite.MemoryWith(vamp.store.memory_options()), http.DnsLookup, http.tls.Live, AuthProvider.Renewing(false) } {
             let _ = vamp.store.migrate()?
             let vault = vamp.store.Vault.from_text("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")?
             defer vault.close()
             seed(chat_peers(["a"]), port, vault, vamp.store.now_ms())?
+            vamp.store.seed_inference_key(CLIENT_TOKEN)?
             let hub = vamp.store.Hub.open(vamp.store.now_ms())?
             defer hub.release()
             let first = "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"po\"}}]}\n\n"
             scope {
                 let upstream = fork { run_mock(mock, [stream_reply("${first}HANG")]) }
                 let client = fork { leave_early(front_port) }
-                serve_one(front, Timeouts { idle_ms: 5_000, ..test_timeouts() }, hub, tokens)
+                serve_one(front, Timeouts { idle_ms: 5_000, ..test_timeouts() }, hub)
                 std.tasks.Task.join_ok(move client)
                 std.tasks.Task.cancel(move upstream)
             }

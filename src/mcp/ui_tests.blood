@@ -4,7 +4,8 @@ priv const LOCAL_UI: str = "host: 127.0.0.1:8787\r\norigin: http://127.0.0.1:878
 priv const JSON_UI: str = "content-type: application/json\r\nx-vamp-ui: 1\r\n"
 
 priv fn ui_call(s: Site, method: str, path: str, headers: str, body: str = "") -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
-    let reply = vamp.proxy.call(s.port, "$method $path HTTP/1.1\r\n${headers}content-length: ${body.len()}\r\n\r\n$body")
+    let auth = if path.starts_with("/v1/") { "" } else { "authorization: Bearer $ADMIN\r\n" }
+    let reply = vamp.proxy.call(s.port, "$method $path HTTP/1.1\r\n$auth${headers}content-length: ${body.len()}\r\n\r\n$body")
     for private in [ADMIN, CLIENT, DUMMY_SECRET, VAULT_KEY, "private-answer", "private-prompt", "dummy-oauth-access", "dummy-oauth-refresh"] {
         assert !reply.contains(private)
     }
@@ -17,7 +18,7 @@ priv fn ui_action(s: Site, action: str, args: str) -> str needs { std.sys.Net, s
     vamp.proxy.body_of(reply)
 }
 
-test "local management serves an SSR island without bearer auth and reloads inference" {
+test "local management guards the dashboard and reloads inference" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         with_site([vamp.proxy.reply(200, PONG) for _ in 0..4]) { s =>
             assert who_answers(s) == "a"
@@ -35,8 +36,7 @@ test "local management serves an SSR island without bearer auth and reloads infe
             assert json_field(ui_action(s, "get_usage", "{\"period\":\"today\"}"), ["total", "requests"]) == "3"
             let page = ui_call(s, "GET", "/", LOCAL_UI)
             assert status(page) == "200" && vamp.proxy.header_of(page, "content-type").starts_with("text/html")
-            assert page.contains("data-bw-island=\"vamp_ui\"") && page.contains("/assets/vamp_ui.wasm")
-            assert page.contains("blood-boot.min.js") && page.contains("Overview") && page.contains("smart")
+            assert page.contains("Sign in with a passkey") && !page.contains("Overview") && !page.contains("smart")
             assert page.contains("/assets/basecoat.min.css") && page.contains("/assets/vamp.css")
             let data = ui_call(s, "GET", "/api/ui/overview", "host: [::1]\r\n")
             assert status(data) == "200" && field(data, ["policy", "mode"]) == "smart"
@@ -101,7 +101,7 @@ test "overview and single connection views agree with the full list across clock
     }
 }
 
-test "local UI manages aliases through the same origin guard without an admin token" {
+test "local UI manages aliases through the same origin guard with master auth" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         with_site([]) { s =>
             let args = r#"{"alias":"My model","target_model":"test/m1"}"#
@@ -197,4 +197,36 @@ test "custom URL binds the registered key and rejects other origins or unexpecte
             assert status(ui_call(s, "POST", "/api/ui/edit_custom_url", "$LOCAL_UI$JSON_UI", args.replace("api.example.test", "other.test"))) == "400"
         }?
     }
+}
+
+test "browser sign-in cannot be replaced by a master key, inference key or registration alone" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
+        with_site([]) { s =>
+            for extra in ["", "authorization: Bearer $CLIENT\r\n", "cookie: vamp_session=invalid\r\n"] {
+                let req = "GET /api/ui/overview HTTP/1.1\r\n$LOCAL_UI$extra\r\n"
+                assert status(vamp.proxy.call(s.port, req)) == "401"
+            }
+            let page = ui_call(s, "GET", "/", LOCAL_UI)
+            assert page.contains("Sign in with a passkey") && !page.contains("username") && !page.contains("Overview")
+            assert status(ui_call(s, "POST", "/passkeys", "$LOCAL_UI$JSON_UI", "{\"action\":\"register\"}")) == "403"
+            let start = ui_call(s, "POST", "/passkeys", "$LOCAL_UI$JSON_UI", "{\"action\":\"login\"}")
+            let challenge = field(start, ["challenge"])
+            assert challenge.len() == 43
+            let finish = "{\"action\":\"finish\",\"challenge\":\"$challenge\"}"
+            let first = ui_call(s, "POST", "/passkeys", "$LOCAL_UI$JSON_UI", finish)
+            let again = ui_call(s, "POST", "/passkeys", "$LOCAL_UI$JSON_UI", finish)
+            assert status(first) == "403" && status(again) == "403" && again.contains("Start again")
+        }?
+    }
+}
+
+test "WebAuthn binds the challenge, ceremony and exact origin" {
+    let origin = "http://localhost:8787"
+    let data = r#"{"type":"webauthn.get","challenge":"abc","origin":"http://localhost:8787","crossOrigin":false}"#
+    assert client_matches(data, "abc", origin, false)?
+    assert !client_matches(data, "xyz", origin, false)?
+    assert !client_matches(data, "abc", origin, true)?
+    assert !client_matches(data, "abc", "http://localhost:8788", false)?
+    assert !client_matches(data.replace("false", "true"), "abc", origin, false)?
+    assert !(client_matches(data.replace("false", "false,\"challenge\":\"abc\""), "abc", origin, false) ?? false)
 }

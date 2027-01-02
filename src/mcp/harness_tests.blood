@@ -1,8 +1,8 @@
 /// `/mcp` のテストの部品。モック上流・一時ディレクトリの DB・作り物の鍵だけを使う。
 namespace vamp.mcp
 
-priv const ADMIN: str = "admin-token-0123456789"
-priv const CLIENT: str = "client-token-0123456789"
+priv const ADMIN: str = "sk-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+priv const CLIENT: str = "vamp_sk_CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"
 priv const VAULT_KEY: str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
 /// 応答にも記録にも出てはいけない値。
 priv const DUMMY_SECRET: str = "sk-dummy-0123456789-0123456789"
@@ -28,7 +28,7 @@ priv fn seed_site(vault: vamp.store.Vault, upstream: u16) needs { sql.Db, std.sy
 @inline
 priv fn with_site(replies: Vec<str>, body: (Site) -> () fails E)
     needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, std.sys.Unix, std.sys.Process, tls.Tls }
-    fails { sql.Error, vamp.store.RepoError, vamp.store.VaultError, vamp.store.TokenConfigError, vamp.store.PathError, vamp.proxy.BindError, std.sys.IoError, std.os.Errno, E } {
+    fails { sql.Error, vamp.store.RepoError, vamp.store.VaultError, vamp.store.PathError, vamp.proxy.BindError, std.sys.IoError, std.os.Errno, E } {
     let dir = std.r#test.TempDir.with_prefix("vamp-mcp")?
     defer std.r#test.TempDir.close_quiet(move dir)
     let path = dir.join("vamp/vamp.db")?
@@ -36,22 +36,23 @@ priv fn with_site(replies: Vec<str>, body: (Site) -> () fails E)
     let mock = vamp.proxy.Mock.open()?
     defer vamp.proxy.close_mock(move mock)
     let upstream = mock.port()?
-    let tokens = vamp.store.AuthTokens.new(.Some(CLIENT), .Some(ADMIN))?
+
     provide { sql.sqlite.Open(path, vamp.store.open_options()), http.DnsLookup } {
         vamp.store.configure_session()?
         let auth = vamp.auth.AuthManager.new(vamp.store.Vault.from_text(VAULT_KEY)?, vamp.auth.default_config("", ""))
         defer auth.close()
         auth.vault.with { mut v => seed_site(v, upstream)? }
+        vamp.store.seed_inference_key(CLIENT)?
         let hub = vamp.store.Hub.open(vamp.store.now_ms())?
         defer hub.release()
         let server = vamp.proxy.Server.bind(vamp.proxy.ServerConfig { workers: 3 })?
         defer server.close()
-        let tools = ToolState.new(ToolOptions { home: dir.path().clone(), timeouts: vamp.proxy.Timeouts { connect_ms: 2_000, reply_head_ms: 5_000 } })?
+        let tools = ToolState.new(ToolOptions { master: std.Redacted.new(ADMIN.clone()), home: dir.path().clone(), timeouts: vamp.proxy.Timeouts { connect_ms: 2_000, reply_head_ms: 5_000 } })?
         defer tools.close()
         scope {
             let writer = fork { hub.run() }
             let peer = fork { vamp.proxy.run_mock(mock, replies) }
-            let gateway = fork { server.run(hub, auth, tokens, tools) }
+            let gateway = fork { server.run(hub, auth, tools) }
             // 途中で失敗しても、待ち受けを止めてから抜ける。
             defer {
                 server.stop()
@@ -70,7 +71,7 @@ pub fn raw_post(s: Site, headers: str, body: str) -> str needs { std.sys.Net, st
     vamp.proxy.call(s.port, "POST /mcp HTTP/1.1\r\n${headers}content-length: ${body.len()}\r\n\r\n$body")
 }
 
-pub const BASE_HEADERS: str = "host: 127.0.0.1\r\nauthorization: Bearer admin-token-0123456789\r\ncontent-type: application/json\r\naccept: application/json, text/event-stream\r\n"
+pub const BASE_HEADERS: str = "host: 127.0.0.1\r\nauthorization: Bearer sk-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\r\ncontent-type: application/json\r\naccept: application/json, text/event-stream\r\n"
 priv const MODERN: str = "mcp-protocol-version: 2026-07-28\r\n"
 priv const META: str = "\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}"
 

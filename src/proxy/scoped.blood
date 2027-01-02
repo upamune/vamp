@@ -1,4 +1,4 @@
-/// Cloudflare Tunnel が転送する推論専用の入口。Host はトンネル側で固定する。
+/// 両方の待ち受けで推論キーを検査する。推論専用ポートの Host はトンネル側で固定する。
 namespace vamp.proxy
 
 priv fn scoped_token(lines: [u8]) -> Option<str> {
@@ -23,20 +23,34 @@ priv fn scoped_error(mut socket: http.Socket, status: u16, message: str) needs {
     let _ = send_error_reply(mut socket, .OpenAiChat, status, message, RouteHeaders {})
 }
 
-priv fn serve_scoped(mut socket: http.Socket, req: http.Request, endpoint: Endpoint, timeouts: Timeouts, hub: vamp.store.Hub)
+priv fn serve_inference(mut socket: http.Socket, req: http.Request, endpoint: Endpoint, config: ServerConfig, hub: vamp.store.Hub)
     needs { sql.Db, AuthProvider, http.HostLookup, http.Tls, tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let lines = vamp.mcp.header_lines(req)
     let h = vamp.mcp.read_headers(lines)
-    if !(endpoint is .Infer { .. } | .Models) || h.host != .One("vamp-inference.invalid") || !(h.origin is .Absent) {
+    if config.inference_only && (h.host != .One("vamp-inference.invalid") || !(h.origin is .Absent)) {
         return scoped_error(mut socket, 404, "Unknown path.")
-    }
-    let query = std.text.from_utf8_slice(req.query()) ?? "invalid"
-    let streaming = endpoint is .Infer { gemini: .Some(g), .. } && g.stream
-    if query != (if streaming { "alt=sse" } else { "" }) || !(vamp.mcp.find_header(lines, "content-encoding") is .Absent) {
-        return scoped_error(mut socket, 400, "Unsupported request.")
     }
     let now = vamp.store.now_ms()
     let token = scoped_token(lines) ?? return scoped_error(mut socket, 401, "Invalid API key.")
+    let full = vamp.store.admit_full_key(token, now) ?? return scoped_error(mut socket, 503, "Unavailable.")
+    let streaming = endpoint is .Infer { gemini: .Some(g), .. } && g.stream
+    if config.inference_only || !full {
+        let query = std.text.from_utf8_slice(req.query()) ?? "invalid"
+        if query != (if streaming { "alt=sse" } else { "" }) || !(vamp.mcp.find_header(lines, "content-encoding") is .Absent) {
+            return scoped_error(mut socket, 400, "Unsupported request.")
+        }
+    } else if streaming && !wants_sse(req) {
+        return scoped_error(mut socket, 400, "Streaming requires `alt=sse`.")
+    }
+    if full {
+        if endpoint is .Infer { protocol, gemini } {
+            if config.inference_only && !vamp.mcp.is_json(h) { return scoped_error(mut socket, 415, "Use application/json.") }
+            execute(hub, mut socket, req, Inference { protocol, gemini: gemini.clone(), external: config.inference_only }, config.timeouts)
+        } else {
+            let _ = send_body(mut socket, 200, "application/json", models_body(hub), RouteHeaders {})
+        }
+        return
+    }
     let access = vamp.store.authenticate_key(token, now) ?? return scoped_error(mut socket, 503, "Unavailable.")
     let .Some(k) = access else { return scoped_error(mut socket, 401, "Invalid API key.") }
     if !(k.admit(now) ?? false) || !hub.acquire_key(k) {
@@ -46,7 +60,7 @@ priv fn serve_scoped(mut socket: http.Socket, req: http.Request, endpoint: Endpo
     defer hub.release_key(k)
     if endpoint is .Infer { protocol, gemini } {
         if !vamp.mcp.is_json(h) { return scoped_error(mut socket, 415, "Use application/json.") }
-        execute(hub, mut socket, req, Inference { protocol, gemini: gemini.clone() }, timeouts, access)
+        execute(hub, mut socket, req, Inference { protocol, gemini: gemini.clone() }, config.timeouts, access)
         return
     }
     if !req.body_bytes().is_empty() { return scoped_error(mut socket, 400, "Unexpected body.") }

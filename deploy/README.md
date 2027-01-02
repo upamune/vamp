@@ -15,7 +15,7 @@ Cloudflare edge ── encrypted tunnel ── cloudflared
                                       upstream
 ```
 
-Keep the normal gateway on `127.0.0.1:8787` private. Its dashboard has no login. Never forward it. Use one vamp process per database, on a trusted host. An untrusted process on that host could impersonate a stopped HTTP origin. The fixed Host is a configuration check, not client authentication. Cloudflare can read prompts, responses and headers. Review the provider terms and data handling before any external use. Blood TLS and cryptography have not been independently audited.
+Keep the normal gateway on `127.0.0.1:8787` private. Never forward the entire port. Use one vamp process per database, on a trusted host. An untrusted process on that host could impersonate a stopped HTTP origin. The fixed Host is a configuration check, not client authentication. Cloudflare can read prompts, responses and headers. Review the provider terms and data handling before any external use. Blood TLS and cryptography have not been independently audited.
 
 ## Try it locally
 
@@ -43,7 +43,7 @@ unset key
 
 After a future HTTPS rollout, an OpenAI-compatible custom URL client would use `https://inference.example.com/v1`, model `lab/org/fast` and the issued key. Clients that append `/v1` themselves need just the origin. Never give a client an upstream secret, a tunnel credential or a gateway management token.
 
-- Use one header only, `Authorization: Bearer …`, `x-api-key` or `x-goog-api-key`. Browser Origin headers, compressed requests, query credentials and the shared local tokens are refused.
+- Use one header only, `Authorization: Bearer …`, `x-api-key` or `x-goog-api-key`. Browser Origin headers, compressed requests, query credentials and the proxy master key are refused.
 - `GET /v1/models` lists allowed catalog IDs. A listing does not guarantee a route is currently available.
 - `POST /v1/chat/completions`, `/v1/responses`, `/v1/messages` and `/v1beta/models/{model}:generateContent` accept JSON. Gemini streaming uses `:streamGenerateContent?alt=sse`. No other query is supported.
 - Request limits are 2 MiB, 15 seconds to receive and a maximum explicit output of 65,536 tokens. Use a single generation and simple text or local function calls. Only a subset of SDK options is supported. The Claude CLI bridge is disabled for these keys.
@@ -58,9 +58,11 @@ vamp key revoke --id amp
 
 Rotation immediately replaces the secret and preserves expiry, scope and usage. Revocation is permanent. Already dispatched work can finish. To change a policy, issue a new ID and revoke the old one. Stop the tunnel first during an incident. If necessary stop vamp, rotate upstream credentials, then inspect usage and audit events without collecting request bodies.
 
-For local operation with the dashboard, use `vamp serve --with-inference --no-mcp` instead of the standalone process. Set `VAMP_CLIENT_TOKEN` for the local gateway. Both listeners share routing and budget state. **API Keys** on the local dashboard shows scope, usage and expiry, and can revoke a key. The dedicated mode does not serve the dashboard. Its CLI still manages the same database.
+For local operation with the dashboard, use `vamp serve --with-inference --no-mcp` instead of the standalone process. Set `VAMP_PROXY_MASTER_KEY` for administration. Both listeners share routing and budget state. **API Keys** on the local dashboard shows scope, usage and expiry, and supports creation, rotation and revocation. The dedicated mode does not serve the dashboard. Its CLI still manages the same database.
 
-### Policy and accounting
+Both listeners accept the same issued inference keys. `vamp key all` grants all models and connections including paid routes without per-key budgets. Use `vamp key create` for restricted clients.
+
+### Restricted key policy and accounting
 
 - Repeat `--model` and `--connection` to allow more canonical model IDs and connection IDs. These lists are independent. Use separate keys for distinct pairs. Routes are checked again before sending. A disallowed selection stops the request. To allow a remapped upstream ID that differs from both the full and prefix-stripped model, add `--upstream ID` explicitly. This extends the entire key’s scope. Review the actual upstream and its pricing. Revoke the active keys for a connection before editing or removing it. You can still pause a connection immediately.
 - The defaults above apply to each new key. The expiry range is 1–365 days. UTC minute windows count admissions including model listing, and reserve estimated input plus maximum output per attempt. Omitted output limits use an estimate of 16,384. Concurrent requests are counted in process. Rejected authentication attempts need edge rate limiting.
@@ -79,3 +81,9 @@ cloudflared tunnel --config deploy/cloudflared.yml ingress validate
 cloudflared tunnel --config deploy/cloudflared.yml ingress rule https://inference.example.com/v1/models
 cloudflared tunnel --config deploy/cloudflared.yml ingress rule https://inference.example.com/api/ui/overview
 ```
+
+## Optional admin hostname
+
+Keep the admin rule out of your tunnel unless you need the dashboard remotely. First create a [self-hosted Access application](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/self-hosted-public-app/) for the entire admin hostname with an explicit Allow policy for the owner. Do not add a bypass. Configure HTTPS only, disable caching and replace the example hostname, team slug and application audience in the [tunnel configuration](cloudflared.yml). The connector must [verify the Access token](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/configure-tunnels/origin-parameters/#access) before proxying. Keep the Host override and the final 404. Set `VAMP_UI_ORIGIN=https://admin.example.com` to the exact public origin on the gateway. This rule excludes MCP and inference.
+
+Before publishing DNS, verify the rule for the root, the static assets and the UI API. Check that `/mcp` and `/v1/models` both hit the final 404 on the admin hostname. Test rejection without Access and without a vamp session separately.

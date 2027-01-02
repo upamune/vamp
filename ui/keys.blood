@@ -5,6 +5,40 @@ priv fn scope_list(policy: std.json.Value, name: str) -> str {
 }
 
 priv fn key_view(mut v: web.View<Msg>, s: State, data: std.json.Value) {
+    if s.editor == "issued" {
+        line(mut v, "h2", "Save your API key")
+        line(mut v, "p", "Copy it now. You won’t be able to view it again.")
+        line(mut v, "code", text_of(json(s.result), "key"), "issued-key")
+        action(mut v, "done", "Done", .Edit("", ""), .{ variant: .Primary })
+        return
+    }
+    if s.editor == "new-key" || s.editor == "all-key" {
+        let full = s.editor == "all-key"
+        action(mut v, "back", "API Keys", .Edit("", ""), .{ icon: "nav-left" })
+        line(mut v, "h2", if full { "All models" } else { "Restricted key" })
+        if full {
+            line(mut v, "p", "All models and connections, including paid routes. No per-key limits.", "danger")
+            action(mut v, "restrict", "Restrict access", .Edit("new-key", ""))
+        } else {
+            action(mut v, "all", "Use all models instead", .Edit("all-key", ""))
+        }
+        form(mut v, "create_key", "Create key") { mut v =>
+            hidden(mut v, "scope", if full { "all" } else { "restricted" })
+            input(mut v, "id", "Key ID", "", "text", true, "my-editor")
+            input(mut v, "days", "Expires in days", "30", "number")
+            if !full {
+                input(mut v, "models", "Models, one per line", "", "textarea", true, "provider/model")
+                input(mut v, "connections", "Connection IDs, one per line", "", "textarea", true, "my-connection")
+                input(mut v, "upstream", "Extra upstream model IDs (optional)", "", "textarea", false, "org/model")
+                input(mut v, "rpm", "Requests per minute", "30", "number")
+                input(mut v, "tpm", "Tokens per minute", "100000", "number")
+                input(mut v, "concurrent", "Concurrent requests", "2", "number")
+                input(mut v, "monthly_cents", "Monthly budget in cents", "0", "number")
+                choose(mut v, "allow_paid_fallback", "Paid fallback", ["false", "true"], "false")
+            }
+        }
+        return
+    }
     let keys = rows(data, "keys")
     if keys.is_empty() {
         line(mut v, "p", "No service keys yet.", "quiet keys-empty")
@@ -22,7 +56,8 @@ priv fn key_view(mut v: web.View<Msg>, s: State, data: std.json.Value) {
         let requests = count(k, "requests")
         let denied = count(k, "denied")
         let models = scope_list(p, "models")
-        let connections = scope_list(p, "connections")
+        let full = text_of(k, "all_models") == "true"
+        let connections = if full { "All models" } else { scope_list(p, "connections") }
         v.el("details", .{ key: id, class: "key-row compact-disclosure" }) { mut v =>
             v.el("summary") { mut v =>
                 line(mut v, "span", id, "key-id")
@@ -32,27 +67,42 @@ priv fn key_view(mut v: web.View<Msg>, s: State, data: std.json.Value) {
                 if denied > 0 { line(mut v, "span", "$denied denied", "key-denied") }
             }
             v.div(.{ class: "key-body" }) { mut v =>
-                line(mut v, "span", "Models and mappings", "key-label")
-                v.div(.{ class: "key-value" }) { mut v =>
-                    line(mut v, "span", "$models via $connections", "mono")
-                    if !rows(p, "upstream").is_empty() {
-                        line(mut v, "span", "Additional upstream IDs · ${scope_list(p, "upstream")}", "mono key-extra")
+                if full {
+                    line(mut v, "span", "Scope", "key-label")
+                    line(mut v, "span", "All models and connections, including paid routes. No per-key limits.", "key-value")
+                } else {
+                    line(mut v, "span", "Models and mappings", "key-label")
+                    v.div(.{ class: "key-value" }) { mut v =>
+                        line(mut v, "span", "$models via $connections", "mono")
+                        if !rows(p, "upstream").is_empty() {
+                            line(mut v, "span", "Additional upstream IDs · ${scope_list(p, "upstream")}", "mono key-extra")
+                        }
                     }
+                    line(mut v, "span", "Caps", "key-label")
+                    line(mut v, "span", "${count(p, "rpm")} RPM · ${count(p, "tpm")} TPM · ${count(p, "concurrent")} concurrent", "mono key-value")
+                    line(mut v, "span", "Fallback policy", "key-label")
+                    line(mut v, "span", "Paid fallback $fallback", "key-value")
+                    line(mut v, "span", "Usage", "key-label")
+                    line(mut v, "span", if budget == 0 { "Free and subscription routes only" } else { "$spent of $limit this month" }, "key-value")
                 }
-                line(mut v, "span", "Caps", "key-label")
-                line(mut v, "span", "${count(p, "rpm")} RPM · ${count(p, "tpm")} TPM · ${count(p, "concurrent")} concurrent", "mono key-value")
-                line(mut v, "span", "Fallback policy", "key-label")
-                line(mut v, "span", "Paid fallback $fallback", "key-value")
-                line(mut v, "span", "Usage", "key-label")
-                line(mut v, "span", if budget == 0 { "Free and subscription routes only" } else { "$spent of $limit this month" }, "key-value")
                 line(mut v, "span", "Last used · UTC", "key-label")
                 line(mut v, "span", if when == 0 { "Never" } else { stamp(when) }, "mono key-value")
                 line(mut v, "span", "Expires · UTC", "key-label")
                 line(mut v, "span", stamp(expires), "mono key-value")
             }
-            if state == "active" && !(s.editor == "revoke" && s.id == id) {
+            if state == "active" && !((s.editor == "revoke" || s.editor == "rotate") && s.id == id) {
                 v.div(.{ class: "key-actions" }) { mut v =>
+                    action(mut v, "rotate", "Rotate", .Edit("rotate", id.clone()))
                     action(mut v, "revoke", "Revoke", .Edit("revoke", id.clone()), .{ variant: .Danger })
+                }
+            }
+            if s.editor == "rotate" && s.id == id {
+                v.div(.{ class: "key-confirm" }) { mut v =>
+                    line(mut v, "strong", "Replace the secret for $id now? The old key will stop working.")
+                    v.div(.{ class: "key-confirm-actions" }) { mut v =>
+                        action(mut v, "cancel-rotate", "Cancel", .Edit("", ""))
+                        action(mut v, "confirm-rotate", "Rotate key", .Run("rotate_key", one_arg("id", id)), .{ variant: .Primary })
+                    }
                 }
             }
             if s.editor == "revoke" && s.id == id {

@@ -18,7 +18,7 @@ pub fn serve_until_signal(a: ServeArgs)
     defer { let _ = (try std.sys.Signals.close(move watcher)).ok() }
     let unsaved = serve(a) { url =>
         say("vamp ${vamp.VERSION} listens on $url")
-        if a.with_inference { say("Scoped inference listens on http://127.0.0.1:8788") }
+        if a.with_inference { say("Inference API listens on http://127.0.0.1:8788") }
         loop {
             match try std.sys.Signals.wait(watcher, .Some(SIGNAL_POLL_NS)) {
                 .Ok(.None) => {}
@@ -40,12 +40,14 @@ priv fn serve(a: ServeArgs, body: str -> ()) -> u64
     if a.inference_only && a.with_inference { fail problem("Choose either --inference-only or --with-inference.") }
     if a.inference_only && a.port == 8787 { fail problem("Set a dedicated inference port, e.g. --port 8788.") }
     if !a.inference_only && a.port == 8788 { fail problem("Port 8788 is reserved for --inference-only.") }
-    let tokens = if a.inference_only { vamp.store.AuthTokens.locked() } else {
-        vamp.store.AuthTokens.from_env(a.no_mcp) catch { e => fail problem(token_problem(e)) }
+    let master = if a.inference_only { "" } else { proxy_master()? }
+    let origin = std.sys.Env.var("VAMP_UI_ORIGIN") ?? ""
+    if !origin.is_empty() && (!origin.starts_with("https://") || origin.len() <= 8 || origin[8..].contains("/") || !vamp.store.is_token(origin)) {
+        fail problem("VAMP_UI_ORIGIN must be an HTTPS origin without a path.")
     }
     // DB より先に待ち受けて、二重に起動したものをここで止める。
     let server = vamp.proxy.Server.bind(vamp.proxy.ServerConfig { addr: a.addr.clone(), port: a.port, workers: a.workers,
-        inference_only: a.inference_only, max_body: if a.inference_only { 2_097_152 } else { 33_554_432 },
+        no_mcp: a.no_mcp, inference_only: a.inference_only, max_body: if a.inference_only { 2_097_152 } else { 33_554_432 },
         receive_ms: if a.inference_only { 15_000 } else { 120_000 }
     }) catch { e => fail problem(bind_problem(e, a)) }
     defer server.close()
@@ -64,13 +66,16 @@ priv fn serve(a: ServeArgs, body: str -> ()) -> u64
             vamp.store.configure_session()?
             let hub = vamp.store.Hub.open(vamp.store.now_ms())?
             defer hub.release()
-            let tools = vamp.mcp.ToolState.new(vamp.mcp.ToolOptions { home: std.sys.Env.var("HOME") ?? "" })?
+            let tools = vamp.mcp.ToolState.new(vamp.mcp.ToolOptions {
+                home: std.sys.Env.var("HOME") ?? "", master: std.Redacted.new(move master),
+                ui_origin: origin
+            })?
             defer tools.close()
             scope {
                 let writer = fork { hub.run() }
-                let gateway = fork { server.run(hub, auth, tokens, tools) }
+                let gateway = fork { server.run(hub, auth, tools) }
                 let external = fork {
-                    if !extra.is_empty() { extra[0].run(hub, auth, vamp.store.AuthTokens.locked(), tools) }
+                    if !extra.is_empty() { extra[0].run(hub, auth, tools) }
                 }
                 body("http://${if a.addr == "::1" { "[::1]" } else { a.addr.clone() }}:${server.port()}")
                 if !extra.is_empty() { extra[0].stop() }
@@ -91,14 +96,12 @@ priv fn serve(a: ServeArgs, body: str -> ()) -> u64
     }
 }
 
-priv fn token_problem(e: vamp.store.TokenConfigError) -> str {
-    match e {
-        .ClientMissing => "VAMP_CLIENT_TOKEN is not set. Clients send it with every request."
-        .AdminMissing => "VAMP_ADMIN_TOKEN is not set. Set it for MCP or use --no-mcp."
-        .ClientInvalid => "VAMP_CLIENT_TOKEN must be printable ASCII without spaces, at most 512 characters."
-        .AdminInvalid => "VAMP_ADMIN_TOKEN must be printable ASCII without spaces, at most 512 characters."
-        .Identical => "VAMP_CLIENT_TOKEN and VAMP_ADMIN_TOKEN must differ."
+priv fn proxy_master() -> str needs { std.sys.Env } fails { Problem } {
+    let key = std.sys.Env.var("VAMP_PROXY_MASTER_KEY") ?? ""
+    if !key.starts_with("sk-") || key.len() < 35 || !vamp.store.is_token(key) {
+        fail problem("Set VAMP_PROXY_MASTER_KEY to sk- followed by a random secret of at least 32 characters.")
     }
+    key
 }
 
 priv fn bind_problem(e: vamp.proxy.BindError, a: ServeArgs) -> str {

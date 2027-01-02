@@ -167,6 +167,11 @@ priv fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
             let body = r.text()
             if r.status != 200 { s.error = text_of(json(body), "error"); return }
             match action {
+                "create_key" | "rotate_key" => {
+                    s.editor = "issued"
+                    s.result = move body
+                    request(mut s, mut c, "overview", "")
+                }
                 "overview" => s.data = move body
                 "get_routing_graph" => { s.graph = move body; request(mut s, mut c, "overview", "") }
                 "get_usage" => { s.result = move body; request(mut s, mut c, "overview", "") }
@@ -198,13 +203,13 @@ priv fn encode_form(form: web.Form) -> Option<str> {
     let w = std.json.Writer.new()
     let valid = true
     w.object { mut w =>
-        for name in ["models", "effort", "id", "connection_id", "provider", "protocol", "billing", "auth", "base_url", "credential_ref", "routing_rule", "alias", "target_model", "model", "thread_id", "action", "mode", "vendor", "method", "session_id", "callback_url"] {
+        for name in ["scope", "connections", "upstream", "models", "effort", "id", "connection_id", "provider", "protocol", "billing", "auth", "base_url", "credential_ref", "routing_rule", "alias", "target_model", "model", "thread_id", "action", "mode", "vendor", "method", "session_id", "callback_url"] {
             if form.get(name) is .Some(value) && !value.is_empty() { w.field_str(name, value) }
         }
         for name in ["allow_paid_fallback", "sticky_enabled", "stream"] {
             if form.get(name) is .Some(value) { w.field_bool(name, value == "true") }
         }
-        for name in ["input_tokens", "max_output_tokens", "priority", "allowed_fails", "cooldown_sec", "minutes", "rpm", "itpm", "otpm", "daily_budget_usd", "monthly_budget_usd", "max_cost_multiplier"] {
+        for name in ["days", "monthly_cents", "tpm", "concurrent", "input_tokens", "max_output_tokens", "priority", "allowed_fails", "cooldown_sec", "minutes", "rpm", "itpm", "otpm", "daily_budget_usd", "monthly_budget_usd", "max_cost_multiplier"] {
             let .Some(raw) = form.get(name) else { continue }
             if raw.is_empty() {
                 if name != "minutes" && name != "priority" { w.field_null(name) }

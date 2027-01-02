@@ -4,6 +4,7 @@ priv fn manage_key(command: KeyCommand)
     needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Problem } {
     let db = match command {
         .Create(a) => a.db.clone()
+        .All(a) => a.db.clone()
         .Rotate(a) | .Revoke(a) => a.db.clone()
         .List(a) => a.db.clone()
     }
@@ -22,6 +23,7 @@ priv fn manage_key(command: KeyCommand)
                     }
                     say(vamp.store.issue_key(a.id, policy, a.days, by)?)
                 }
+                .All(a) => say(vamp.store.issue_full_key(a.id, a.days, by)?)
                 .Rotate(a) => say(vamp.store.rotate_key(a.id, by)?)
                 .Revoke(a) => { vamp.store.revoke_key(a.id, by)?; say("Key revoked.") }
                 .List(_) => say(std.json.encode(vamp.store.list_keys(by.now_ms)?))

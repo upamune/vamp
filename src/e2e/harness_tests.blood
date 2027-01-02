@@ -3,8 +3,8 @@
 /// 上流は 1 つずつ別のモックサーバーで、鍵と本文はすべて作り物。
 namespace vamp.e2e
 
-priv const CLIENT: str = "client-token-0123456789"
-priv const ADMIN: str = "admin-token-0123456789"
+priv const CLIENT: str = "vamp_sk_CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"
+priv const ADMIN: str = "sk-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 priv const VAULT_KEY: str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
 
 /// どの記録にも応答にも出てはいけない会話の本文。
@@ -43,7 +43,7 @@ priv struct Site {
 @inline
 priv fn with_gateway(plan: Plan, body: (Site, Vec<vamp.proxy.Mock>, vamp.proxy.Mock) -> () fails E)
     needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, std.sys.Unix, std.sys.Process, tls.Tls }
-    fails { sql.Error, vamp.store.RepoError, vamp.store.VaultError, vamp.store.TokenConfigError, vamp.store.PathError, vamp.proxy.BindError, std.sys.IoError, std.os.Errno, E } {
+    fails { sql.Error, vamp.store.RepoError, vamp.store.VaultError, vamp.store.PathError, vamp.proxy.BindError, std.sys.IoError, std.os.Errno, E } {
     let dir = std.r#test.TempDir.with_prefix("vamp-e2e")?
     defer std.r#test.TempDir.close_quiet(move dir)
     let path = dir.join("vamp/vamp.db")?
@@ -62,25 +62,26 @@ priv fn with_gateway(plan: Plan, body: (Site, Vec<vamp.proxy.Mock>, vamp.proxy.M
     let config = vamp.auth.default_config("", "")
     config.network = vamp.auth.Network { allow_private_host: true }
     if plan.claude_oauth { config.claude = vamp.auth.OAuthClient { origin: origin_of(ports[0]), token_url: "${origin_of(issuer.port()?)}/token", ..config.claude.clone() } }
-    let tokens = vamp.store.AuthTokens.new(.Some(CLIENT), .Some(ADMIN))?
+
     let timeouts = vamp.proxy.Timeouts { connect_ms: 2_000, stream_head_ms: 5_000, reply_head_ms: 5_000, idle_ms: 5_000 }
     provide { sql.sqlite.Open(path, vamp.store.open_options()), http.DnsLookup } {
         vamp.store.configure_session()?
         let auth = vamp.auth.AuthManager.new(vamp.store.Vault.from_text(VAULT_KEY)?, config)
         defer auth.close()
         register_keys(auth, ports, plan.claude_oauth, plan.key_plans)?
+        vamp.store.seed_inference_key(CLIENT)?
         let hub = vamp.store.Hub.open(vamp.store.now_ms())?
         defer hub.release()
         let server = vamp.proxy.Server.bind(vamp.proxy.ServerConfig { workers: 8, timeouts })?
         defer server.close()
-        let tools = vamp.mcp.ToolState.new(vamp.mcp.ToolOptions { home: dir.path().clone(), timeouts })?
+        let tools = vamp.mcp.ToolState.new(vamp.mcp.ToolOptions { master: std.Redacted.new(ADMIN.clone()), home: dir.path().clone(), timeouts })?
         defer tools.close()
         scope {
             let writer = fork { hub.run() }
             let peers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
             for i in 0..mocks.len() { peers.push_linear(fork { vamp.proxy.run_mock(mocks[i], plan.upstreams[i]) }) }
             peers.push_linear(fork { vamp.proxy.run_mock(issuer, plan.renewals) })
-            let gateway = fork { server.run(hub, auth, tokens, tools) }
+            let gateway = fork { server.run(hub, auth, tools) }
             defer {
                 server.stop()
                 std.tasks.Task.join_ok(move gateway)

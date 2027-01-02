@@ -80,5 +80,5 @@ pub fn init(a: InitArgs) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys
     prepare(p.db)?
     say(if created { "Created the master key ${p.key_file}. Back it up: stored credentials cannot be read without it." } else { "Kept the master key ${p.key_file}." })
     say("The database ${p.db} is ready.")
-    say("Next: set VAMP_CLIENT_TOKEN and VAMP_ADMIN_TOKEN to two different random values, register an account with `vamp login` or `vamp import`, and run `vamp serve`.")
+    say("Next: configure VAMP_PROXY_MASTER_KEY, register an account with `vamp login`, issue a key with `vamp key create` or `vamp key all`, then run `vamp serve`.")
 }

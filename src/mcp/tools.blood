@@ -7,6 +7,8 @@ namespace vamp.mcp
 pub struct ToolOptions {
     /// ほかの CLI の認証情報を探すホームディレクトリ。
     pub home: str
+    pub master: std.Redacted<str> = std.Redacted.new("")
+    pub ui_origin: str = ""
     /// 疎通確認の待ち時間。
     pub timeouts: vamp.proxy.Timeouts = vamp.proxy.Timeouts {}
     /// 監査ログに残す操作元。
@@ -17,17 +19,23 @@ pub struct ToolOptions {
 pub struct ToolState {
     pub options: ToolOptions
     pub sessions: SessionTable
+    priv admin: std.sync.Mutex<AdminSessions>
     /// 読んでから書くまでの間に、ほかのツールの変更を挟ませない。
     priv gate: std.sync.Mutex<()>
 }
 
 pub fn ToolState.new(move options: ToolOptions) -> ToolState needs { std.sys.Random } fails { std.os.Errno } {
-    ToolState { options, sessions: SessionTable.new()?, gate: std.sync.Mutex.new(()) }
+    let admin = AdminSessions {
+        active: std.SecureMap.with_key<str, PassSession>(std.crypto.SipKey.random()?)
+        pending: std.SecureMap.with_key<str, PassChallenge>(std.crypto.SipKey.random()?)
+    }
+    ToolState { options, admin: std.sync.Mutex.new(move admin), sessions: SessionTable.new()?, gate: std.sync.Mutex.new(()) }
 }
 
 pub fn ToolState.close(move t: ToolState) {
-    let ToolState { sessions, gate, .. } = move t
+    let ToolState { sessions, gate, admin, .. } = move t
     sessions.close()
+    let _ = std.sync.Mutex.into_inner(move admin)
     std.sync.Mutex.into_inner(move gate)
 }
 

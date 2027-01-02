@@ -1,0 +1,103 @@
+namespace vamp.mcp
+
+/// Dashboard and MCP sessions never share identifiers.
+priv struct PassSession { expires: u64, credential: str, origin: str }
+priv struct PassChallenge { expires: u64, origin: str, handle: str, register: bool }
+priv struct AdminSessions {
+    active: std.SecureMap<str, PassSession>
+    pending: std.SecureMap<str, PassChallenge>
+}
+
+pub fn ToolState.has_master(t: ToolState, req: http.Request) -> bool {
+    let lines = header_lines(req)
+    let .One(value) = find_header(lines, "authorization") else { return false }
+    if !value.starts_with("Bearer sk-") || value.len() > 519 { return false }
+    if !(find_header(lines, "x-api-key") is .Absent) || !(find_header(lines, "x-goog-api-key") is .Absent) { return false }
+    std.Redacted.eq_str(t.options.master, value[7..])
+}
+
+priv fn admin_id(lines: [u8]) -> str {
+    let .One(cookies) = find_header(lines, "cookie") else { return "" }
+    http.Cookie.get(cookies, "vamp_session") ?? ""
+}
+
+priv fn signed_in(t: ToolState, req: http.Request, origin: str, now: u64) -> bool needs { sql.Db } {
+    let id = admin_id(header_lines(req))
+    if id.len() != 43 { return false }
+    let session = t.admin.with { mut a => a.active.get_cloned_str(id) }
+    let .Some(s) = session else { return false }
+    s.origin == origin && s.expires > now && (sql"SELECT count(*) FROM passkeys WHERE id=${s.credential} AND origin=$origin".scalar<u64>() ?? 0) == 1
+}
+
+priv fn login_page(mut socket: http.Socket, enrolled: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let controls = if enrolled {
+        "<button class='btn' id='add'>Add a passkey</button><a href='/'>Back to dashboard</a>"
+    } else {
+        "<button class='btn' id='signin'>Sign in with a passkey</button><details><summary>Register a passkey</summary><p>Run <code>vamp passkey add</code> on the gateway. The code expires in five minutes.</p><label>Enrollment code<input class='input' id='code' type='password' autocomplete='off'></label><button class='btn' id='add'>Register passkey</button></details>"
+    }
+    let title = if enrolled { "Passkeys" } else { "Sign in to vamp" }
+    let page = "<!doctype html><html lang='en'><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>$title</title><link rel='stylesheet' href='/assets/basecoat.min.css'><link rel='stylesheet' href='/assets/vamp.css'><script defer src='/assets/passkey.js'></script><main class='login'><img src='/assets/mark.svg' width='52' height='34' alt='vamp'><h1>$title</h1>$controls<p role='status' id='result'></p></main></html>"
+    ui_reply(mut socket, 200, "text/html; charset=utf-8", page)
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct PassInput {
+    action: str, code: str = "", challenge: str = "", client: str = ""
+    data: str = "", id: str = "", signature: str = "", handle: str = ""
+}
+
+priv fn passkey(t: ToolState, req: http.Request, origin: str, authenticated: bool, mut socket: http.Socket)
+    needs { sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    let header = read_headers(header_lines(req))
+    if header.origin != .One(origin.clone()) || !is_json(header) || find_header(header_lines(req), "x-vamp-ui") != .One("1") || req.body_bytes().len() > 16384 {
+        return ui_error(mut socket, 403, "Use the dashboard to sign in.")
+    }
+    let a = std.json.decode<PassInput>(std.text.from_utf8_slice(req.body_bytes()) ?? "") ?? return ui_error(mut socket, 400, "Invalid request.")
+    let now = vamp.store.now_ms()
+    let digest = std.enc.base64_str(std.crypto.sha256(a.code), .UrlNoPad)
+    if a.action == "register" || a.action == "login" {
+        let register = a.action == "register"
+        if register && !authenticated && (sql"SELECT count(*) FROM enrollment WHERE digest=$digest AND expires_ms>$now".scalar<u64>() ?? 0) != 1 {
+            return ui_error(mut socket, 403, "Invalid or expired code. Run vamp passkey add again.")
+        }
+        let challenge = std.enc.base64_str(std.sys.Random.bytes(32) ?? return ui_error(mut socket, 503, "Unavailable."), .UrlNoPad)
+        let handle = std.enc.base64_str(std.sys.Random.bytes(32) ?? return ui_error(mut socket, 503, "Unavailable."), .UrlNoPad)
+        let started = t.admin.with { mut sessions =>
+            sessions.pending.retain { _, p => p.expires > now }
+            if sessions.pending.len() >= MAX_SESSIONS { return false }
+            sessions.pending.insert(challenge.clone(), PassChallenge { origin: origin.clone(), expires: now + 120_000, handle: handle.clone(), register })
+            true
+        }
+        if !started { return ui_error(mut socket, 429, "Try again in two minutes.") }
+        let w = std.json.Writer.new()
+        w.object { mut w => w.field_str("challenge", challenge); w.field_str("handle", handle) }
+        return ui_reply(mut socket, 200, "application/json", w.finish())
+    }
+    let pending = t.admin.with { mut sessions => sessions.pending.remove(a.challenge) }
+    let .Some(p) = pending else { return ui_error(mut socket, 403, "Start again.") }
+    if p.expires <= now || p.origin != origin || a.action != "finish" { return ui_error(mut socket, 403, "Start again.") }
+    let verified = check_passkey(a, p, origin, now, authenticated, digest) ?? false
+    if !verified { return ui_error(mut socket, 403, "Could not verify the passkey.") }
+    // Registration grants no session. A signed assertion is always required.
+    if p.register { return ui_reply(mut socket, 200, "application/json", b"{}") }
+    let id = std.enc.base64_str(std.sys.Random.bytes(32) ?? return ui_error(mut socket, 503, "Unavailable."), .UrlNoPad)
+    let old = admin_id(header_lines(req))
+    t.admin.with { mut sessions =>
+        let _ = sessions.active.remove(old)
+        sessions.active.retain { _, entry => entry.expires > now }
+        if sessions.active.len() >= MAX_SESSIONS {
+            let victim = sessions.active.keys_view()[0].clone()
+            let _ = sessions.active.remove(victim)
+        }
+        sessions.active.insert(id.clone(), PassSession { credential: a.id.clone(), origin: origin.clone(), expires: now + SESSION_TTL_MS })
+    }
+    session_reply(mut socket, id, origin.starts_with("https://"))
+}
+
+priv fn session_reply(mut socket: http.Socket, id: str, remote: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let cookie = http.Cookie.format("vamp_session", id, http.CookieOptions {
+        secure: remote, same_site: .Strict, max_age: .Some(if id.is_empty() { 0 } else { SESSION_TTL_MS / 1000 })
+    }) ?? return ui_error(mut socket, 500, "Cannot set session.")
+    ui_reply(mut socket, if id.is_empty() { 303 } else { 200 }, "application/json", b"{}", cookie)
+}

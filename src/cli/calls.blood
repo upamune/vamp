@@ -62,11 +62,9 @@ priv const LIVE_WAIT_NS: u64 = 900_000_000_000
 priv const LIVE_CHUNK: u64 = 65_536
 priv const LIVE_MAX_REPLY: u64 = 16_777_216
 
-/// 動いているゲートウェイに頼む。管理用トークンはループバックにしか送らない。
+/// 動いているゲートウェイに頼む。管理用の Master Keyはループバックにしか送らない。
 priv fn run_live(port: u16, calls: Vec<ToolCall>) -> Vec<str> needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Problem } {
-    let token = std.sys.Env.var(vamp.store.ADMIN_TOKEN_VAR) ?? ""
-    // ヘッダに書くので、改行などを含む値は送らない。
-    if !vamp.store.is_token(token) { fail problem("VAMP_ADMIN_TOKEN is missing or invalid. `--live` needs the token of the running gateway.") }
+    let token = proxy_master()?
     let out: Vec<str> = []
     for c in calls { out.push(read_live_reply(exchange(port, live_request(port, token, c))?)?) }
     out
@@ -98,7 +96,7 @@ priv fn exchange(port: u16, request: str) -> str needs { std.sys.Net, std.sys.Po
 /// 応答から `structuredContent` を取り出す。
 priv fn read_live_reply(reply: str) -> str fails { Problem } {
     let at = reply.find("\r\n\r\n") ?? fail problem("The gateway closed the connection without an answer.")
-    if reply.starts_with("HTTP/1.1 401") { fail problem("The gateway rejected VAMP_ADMIN_TOKEN.") }
+    if reply.starts_with("HTTP/1.1 401") { fail problem("The gateway rejected VAMP_PROXY_MASTER_KEY.") }
     parse_live(reply[at + 4..]) catch {
         Problem { message } => fail Problem { message }
         _ => fail problem("The gateway sent an unexpected reply. Is another program using this port?")

@@ -109,17 +109,17 @@
         <div class="lead">
           <div class="eyebrow">Loopback benchmark</div>
           <h2 id="speed">Time to first token</h2>
-          <p>We timed the first text from the same local mock server with and without vamp. The extra wait was 0.056% of a second.</p>
+          <p>We timed the first text from the same local mock server with and without vamp. The extra wait was 0.034% of a second.</p>
           <a class="textlink" href="https://github.com/upamune/vamp#benchmarks">See the methodology <svg class="icon" aria-hidden="true" viewBox="0 0 20 20"><path d="M2 2v16h16M6 14v-4M11 14V4M16 14V7"/></svg></a>
         </div>
         <figure>
           <figcaption>Median time added by vamp</figcaption>
-          <p class="overhead">0.560 <span>ms</span></p>
+          <p class="overhead">0.337 <span>ms</span></p>
           <dl>
-            <div><dt>Direct</dt><dd>0.276 ms</dd></div>
-            <div><dt>Through vamp</dt><dd>0.834 ms</dd></div>
+            <div><dt>Direct</dt><dd>0.053 ms</dd></div>
+            <div><dt>Through vamp</dt><dd>0.389 ms</dd></div>
           </dl>
-          <small>Five runs of 1,000 pairs. Overhead is the median of the differences between each run’s medians. Excludes TLS, external traffic and model generation.</small>
+          <small>Blood 0.0.30, Linux AMD64 via Rosetta, with an issued API key. Five runs of 1,000 pairs. Overhead is the median of the differences between each run’s medians. Excludes TLS, external traffic and model generation.</small>
         </figure>
       </div>
     </section>
@@ -150,20 +150,16 @@ vamp login codex --device</code></pre>
           <h3>Start the gateway</h3>
           <pre tabindex="0" aria-describedby="select-tip"><code>(set -C
  umask 077
- {
-   printf 'VAMP_CLIENT_TOKEN=%s\n' \
-     "$(openssl rand -hex 32)"
-   printf 'VAMP_ADMIN_TOKEN=%s\n' \
-     "$(openssl rand -hex 32)"
- } > ~/.config/vamp/env)
+ printf 'VAMP_PROXY_MASTER_KEY=sk-%s\n' \
+   "$(openssl rand -hex 32)" > ~/.config/vamp/env)
 set -a
 . ~/.config/vamp/env
 set +a
 vamp serve</code></pre>
-          <p>In another terminal, run <code>. ~/.config/vamp/env</code>. Use <code>http://127.0.0.1:8787/v1</code> as your OpenAI base URL and the value of <code>VAMP_CLIENT_TOKEN</code> as your API key.</p>
+          <p>Run <code>vamp passkey add</code> in another terminal and register your passkey at <code>http://localhost:8787</code>. Create a key under <strong>API Keys</strong> and connect your client to <code>http://127.0.0.1:8787/v1</code>.</p>
         </li>
       </ol>
-      <aside><strong>Experimental.</strong> Keep vamp on loopback. The dashboard has no login and the TLS and cryptography implementations are unaudited.</aside>
+      <aside><strong>Experimental.</strong> Keep vamp on loopback. The TLS and cryptography implementations are unaudited.</aside>
     </section>
   </main>
   <footer class="wrap">

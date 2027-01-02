@@ -14,7 +14,7 @@
   <img src="https://img.shields.io/badge/FFI-zero-19171D?style=flat-square" alt="Zero FFI">
   <img src="https://img.shields.io/badge/platform-Linux%20x86__64-19171D?style=flat-square" alt="Linux x86_64">
   <img src="https://img.shields.io/badge/MCP-2026--07--28%20%7C%202025--11--25-19171D?style=flat-square" alt="MCP Streamable HTTP">
-  <img src="https://img.shields.io/badge/TTFT%20overhead-0.560%20ms-19171D?style=flat-square" alt="0.560 ms loopback TTFT overhead">
+  <img src="https://img.shields.io/badge/TTFT%20overhead-0.337%20ms-19171D?style=flat-square" alt="0.337 ms loopback TTFT overhead">
 </p>
 
 <p align="center">
@@ -28,7 +28,7 @@
 
 ---
 
-**vamp** is a personal LLM gateway for Linux x86\_64 written entirely in pure [Blood](https://github.com/anomalyco/blood) with zero native FFI. Point Claude Code, Codex CLI, T3 Code, or any OpenAI / Anthropic / Google SDK at `http://127.0.0.1:8787`, and route across your API keys and ChatGPT, Claude, Gemini, Fireworks Nexus, or RouterPlus Pass subscriptions with automatic protocol translation, smart failover, flat-rate cost guardrails, and a built-in Streamable HTTP MCP server.
+**vamp** is a personal LLM gateway for Linux x86\_64 written in pure [Blood](https://github.com/anomalyco/blood) with zero native FFI. Point Claude Code, Codex CLI, T3 Code, or any OpenAI / Anthropic / Google SDK at `http://127.0.0.1:8787`, and route across your API keys and ChatGPT, Claude, Gemini, Fireworks Nexus, or RouterPlus Pass subscriptions with automatic protocol translation, smart failover, flat-rate cost guardrails, and a built-in Streamable HTTP MCP server.
 
 > [!WARNING]
 > **Experimental project.** vamp uses Blood v0.0.30 on a real systems workload. Both upstream TLS 1.3 and at-rest AES-256-GCM encryption use unaudited pure-Blood implementations, and all verification so far has run against mock upstreams and dummy credentials. Keep every listener on loopback. Never proxy the dashboard port. Verify provider behavior and subscription terms before relying on it.
@@ -40,7 +40,7 @@
 - **Proven routing & failover primitives** — per-connection [CEL routing](#cel-routing), LiteLLM-style cooldowns (`429`/`402` instant cooldown, `5xx` sliding window, `401` single-flight OAuth refresh), Magpie selection modes (`order`, `smart`, `least-used`), and sticky sessions for prompt cache locality.
 - **Hard flat-rate protection** — Paid fallback policy is locked from the configured primary route *before* checking cooldowns, budgets, or stickiness (enforced at the type level and exhaustively model-checked). A cooled-down or exhausted subscription will never silently spill over to a pay-as-you-go API key unless you explicitly opt in.
 - **Built-in Streamable HTTP MCP server (`POST /mcp`)** — Dual-era support for MCP `2026-07-28` (stateless) and `2025-11-25` / `2025-06-18` (session handshake), exposing 20 tools and 4 resources so AI agents can manage routes, inspect cooldowns, run live health checks, and query usage.
-- **Zero native FFI and content-free logs** — Embedded pure-Blood SQLite (WAL + reader pool), Fail-Closed AES-256-GCM vault with origin-bound AAD, strict `NO_CONTENT` storage (prompts and responses are never logged or written to disk), and **0.560 ms** median added time to the first token in our [local mock benchmark](#benchmarks).
+- **Zero native FFI and content-free logs** — Embedded pure-Blood SQLite (WAL + reader pool), Fail-Closed AES-256-GCM vault with origin-bound AAD, strict `NO_CONTENT` storage (prompts and responses are never logged or written to disk), and **0.337 ms** median added time to the first token in our [local mock benchmark](#benchmarks).
 
 ## Quick Start
 
@@ -75,9 +75,8 @@ On first use, initialize vamp and connect a Codex account.
 # 1. Create the 0600 master key and SQLite database under ~/.config/vamp
 vamp init
 
-# 2. Generate separate client (inference) and admin (MCP) tokens
-(set -C; umask 077; printf 'VAMP_CLIENT_TOKEN=%s\nVAMP_ADMIN_TOKEN=%s\n' \
-  "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" > ~/.config/vamp/env)
+# 2. Create the proxy master key once. Keep it separate from master.key.
+(set -C; umask 077; printf 'VAMP_PROXY_MASTER_KEY=sk-%s\n' "$(openssl rand -hex 32)" > ~/.config/vamp/env)
 set -a; . ~/.config/vamp/env; set +a
 
 # 3. Register an account (or import existing CLI logins with `vamp import`)
@@ -90,12 +89,12 @@ vamp serve
 > [!IMPORTANT]
 > Back up `~/.config/vamp/master.key`. If it is lost, stored credentials cannot be decrypted.
 
-Send a test request from another terminal:
+In another terminal, send a test request. Create a key once per client. This example grants all models and connections, including paid routes, for 30 days. Use a [restricted key](#service-api-keys) for narrower access. Save the secret securely when issued.
 
 ```sh
-. ~/.config/vamp/env
+VAMP_API_KEY="$(vamp key all --id quickstart)"
 curl http://127.0.0.1:8787/v1/chat/completions \
-  -H "Authorization: Bearer $VAMP_CLIENT_TOKEN" \
+  -H "Authorization: Bearer $VAMP_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{"model":"openai/gpt-5.4","messages":[{"role":"user","content":"Hello from vamp"}]}'
 ```
@@ -131,33 +130,34 @@ If that command fails, isolation is enforced.
 
 [View the dashboard with sample data](https://upamune.github.io/vamp/dashboard.png)
 
-Open [http://127.0.0.1:8787/](http://127.0.0.1:8787/) directly. The dashboard and `/api/ui/*` work without logging in or sending an admin token. Overview refreshes every 15 seconds. Manage priority and budgets, test a route without sending a request, review usage and metadata, or import a local CLI login. **Check access** sends a real request and can incur charges.
+Run `vamp passkey add` on the gateway host. Open [http://localhost:8787/](http://localhost:8787/) and choose **Register a passkey**. Enter the one-time code within five minutes, then sign in with the new passkey. For a private remote host use an SSH local forward to its loopback port and keep the same localhost URL. Use a browser and authenticator supporting discoverable ES256 credentials and user verification.
+
+- **Passkeys** lets a signed-in admin add another device. `vamp passkey list` shows the credential IDs. `vamp passkey revoke --id ID` invalidates the credential and its sessions. For recovery, run `vamp passkey add` again. A new code replaces the previous unused one.
+- Each credential is bound to its origin. Sessions expire after 12 hours or on restart. The browser has no password or master-key login. The proxy master key authorizes local management API requests and MCP. Keep the separate encryption file `master.key` private.
+- **Upgrading from 0.1.2** requires replacing the old token pair in the service environment with `VAMP_PROXY_MASTER_KEY`, issuing keys to clients, and registering a passkey. Back up the database and encryption key before starting the new version.
+
+Overview refreshes every 15 seconds. Manage priority and budgets, test a route without sending a request, review usage and metadata, or import a local CLI login. **Check access** sends a real request and can incur charges.
 
 - **Model Selector** pins up to 32 models at the front of `/v1/models`. Open **More actions** on a row and choose **Move up** or **Move down** to reorder it. Each pinned model has a reasoning default (Auto, Low, Medium, High). An explicit client setting wins, followed by the feature setting and then the pinned model setting. Auto inherits the next setting or the provider default. Support depends on the upstream model. Unpinning removes the default.
 - Assign `default`, `coding`, `review` or `quick` to a model and optionally set a different reasoning effort for each use. Send that name in the client’s `model` field. Clients control their own picker and new threads. Set the client's starting model to `default` to follow the dashboard. Custom aliases appear under Feature Models too.
 - **Model Routing** shows the first two destinations with healthy accounts and default inputs. Select a model or switch to **By task** to preview its primary and fallback. Use **Test route** to inspect exclusions or **Edit route** to change destinations. A saved route applies to the canonical model and all its aliases. It overrides global selection and stickiness with one primary and an optional fallback. Each destination still has to pass its own CEL rule, limits and billing checks. A disabled or unmatched primary closes the route. Use **Restore automatic routing** to return to the global policy before deleting a referenced connection.
 
-To run without configuring `VAMP_ADMIN_TOKEN`, disable MCP. After `vamp init`, with `VAMP_CLIENT_TOKEN` set for inference, run
+Disable MCP with `vamp serve --no-mcp` if unused. Keep `assets/` next to the executable when installing. The build compiles the shared Blood views to native HTML and a WebAssembly island and copies the official [blood-web runtime](https://github.com/anomalyco/blood-web/tree/7455e0ebf55a8fe4691380ed100dc1eef2054687/js). The small browser adapter in `ui/runtime/passkey.js` calls WebAuthn. Blood validates challenges, origins, authenticator data and signatures. The shared components in `ui/components.blood` use [Basecoat](https://basecoatui.com/) CSS and local SVGs. No Node.js or external asset server is needed.
 
-```sh
-make build
-./build/vamp serve --no-mcp
-```
-
-With MCP enabled, `vamp serve` still requires its separate admin token. Keep `assets/` next to the executable when installing. The build compiles the shared Blood views to native HTML and a WebAssembly island and copies the official [blood-web runtime](https://github.com/anomalyco/blood-web/tree/7455e0ebf55a8fe4691380ed100dc1eef2054687/js). The shared components in `ui/components.blood` use [Basecoat](https://basecoatui.com/) CSS and local SVGs. No Node.js or external asset server is needed.
-
-Use a trusted, single-user machine. **Any local process can manage the gateway.** Keep the listener on loopback and avoid proxies, tunnels and port forwarding. The server validates Host and Origin and requires JSON, `X-Vamp-UI: 1` and a local fetch context for browser writes. Register keys with `vamp login` first. The browser selects a credential reference and sees only a masked preview.
+Use a trusted, single-user machine. Keep the listener on loopback. See the [deployment checklist](deploy/README.md) before considering remote access. The server validates Host and Origin and requires JSON, `X-Vamp-UI: 1` and a local fetch context for browser writes. Register keys with `vamp login` first. The browser selects a credential reference and sees only a masked preview.
 
 ### Service API keys
 
-Give each client its own key with an expiry, allowed models and connections, rate limits and a monthly budget. Paid routes are disabled by default. For an existing `lab` connection, run
+**API Keys** lets you create, rotate and revoke keys. Secrets appear only on creation or rotation. `vamp key all --id editor` grants all models, aliases and connections without per-key limits. It cannot administer vamp. Gateway routing and billing rules still apply.
+
+For restricted access, give each client its own key with an expiry, allowed models and connections, rate limits and a monthly budget. Paid routes are disabled by default. For an existing `lab` connection, run
 
 ```sh
 vamp key create --id amp --model lab/org/fast --connection lab --days 30
 vamp serve --inference-only --port 8788
 ```
 
-Save the secret when it appears. Only the dedicated listener accepts it, with `Host: vamp-inference.invalid`. Use `vamp key list`, `vamp key rotate --id amp` or `vamp key revoke --id amp`. To run the local dashboard alongside this listener in a single process, use `vamp serve --with-inference`. See the [local smoke test and Cloudflare Tunnel template](deploy/README.md) for client setup, billing limits and required edge protections.
+Save the secret when it appears. Both listeners accept issued keys. The dedicated listener requires `Host: vamp-inference.invalid`. Use `vamp key list`, `vamp key rotate --id amp` or `vamp key revoke --id amp`. To run the local dashboard alongside this listener in a single process, use `vamp serve --with-inference`. See the [local smoke test and Cloudflare Tunnel template](deploy/README.md) for client setup, billing limits and required edge protections.
 
 ## Accounts & CLI
 
@@ -251,11 +251,11 @@ Supported `protocol` values: `openai-chat`, `openai-responses`, `anthropic-messa
 | `vamp graph` | Display the routing graph, or dry-run one model with `--explain --model <id>` |
 | `vamp check` | Run a minimal live probe against `--connection <id>` or `--model <id>` |
 
-`status`, `usage`, `alias`, `graph`, and `check` all support `--json`. By default `status`, `alias`, `graph`, and `check` use SQLite directly. Pass `--live` (requires `VAMP_ADMIN_TOKEN`) to use the running gateway. Changes made via the CLI are picked up automatically by a running `vamp serve` within ~1 second.
+`status`, `usage`, `alias`, `graph`, and `check` all support `--json`. By default `status`, `alias`, `graph`, and `check` use SQLite directly. Pass `--live` (requires `VAMP_PROXY_MASTER_KEY`) to use the running gateway. Changes made via the CLI are picked up automatically by a running `vamp serve` within ~1 second.
 
 ## Connecting Clients
 
-Use `$VAMP_CLIENT_TOKEN` for all inference clients. Models use canonical `provider/model` IDs (e.g., `anthropic/claude-opus-5-6`); unprefixed names resolve automatically when present in the built-in catalog.
+Use a separate issued key for each inference client. `VAMP_API_KEY` is a client-side variable only. Models use canonical `provider/model` IDs (e.g., `anthropic/claude-opus-5-6`); unprefixed names resolve automatically when present in the built-in catalog.
 
 ### Model Aliases
 
@@ -293,7 +293,7 @@ The client sends `deepseek`, `coding`, or `review` as its model. Check that the 
 
 ```sh
 export ANTHROPIC_BASE_URL=http://127.0.0.1:8787
-export ANTHROPIC_AUTH_TOKEN="$VAMP_CLIENT_TOKEN"
+export ANTHROPIC_AUTH_TOKEN="$VAMP_API_KEY"
 claude --model claude-opus-5-6
 ```
 
@@ -310,7 +310,7 @@ model_provider = "vamp"
 [model_providers.vamp]
 name = "vamp"
 base_url = "http://127.0.0.1:8787/v1"
-env_key = "VAMP_CLIENT_TOKEN"
+env_key = "VAMP_API_KEY"
 wire_api = "responses"
 ```
 
@@ -318,20 +318,20 @@ wire_api = "responses"
 
 Configure provider environment variables in T3 Code's settings:
 
-- **Claude:** `ANTHROPIC_BASE_URL=http://127.0.0.1:8787` and `ANTHROPIC_AUTH_TOKEN=$VAMP_CLIENT_TOKEN`
-- **Codex:** `VAMP_CLIENT_TOKEN` alongside `CODEX_HOME` pointing to the directory containing the `config.toml` above
+- **Claude:** `ANTHROPIC_BASE_URL=http://127.0.0.1:8787` and `ANTHROPIC_AUTH_TOKEN=$VAMP_API_KEY`
+- **Codex:** `VAMP_API_KEY` alongside `CODEX_HOME` pointing to the directory containing the `config.toml` above
 
 ### Official SDKs
 
 ```python
 from openai import OpenAI
-client = OpenAI(base_url="http://127.0.0.1:8787/v1", api_key="<VAMP_CLIENT_TOKEN>")
+client = OpenAI(base_url="http://127.0.0.1:8787/v1", api_key="<VAMP_API_KEY>")
 
 from anthropic import Anthropic
-client = Anthropic(base_url="http://127.0.0.1:8787", auth_token="<VAMP_CLIENT_TOKEN>")
+client = Anthropic(base_url="http://127.0.0.1:8787", auth_token="<VAMP_API_KEY>")
 
 from google import genai
-client = genai.Client(api_key="<VAMP_CLIENT_TOKEN>", http_options={"base_url": "http://127.0.0.1:8787"})
+client = genai.Client(api_key="<VAMP_API_KEY>", http_options={"base_url": "http://127.0.0.1:8787"})
 ```
 
 > **Note on Amp:** Amp-specific inference endpoints are not yet implemented, so Amp cannot proxy inference through vamp directly. `x-amp-thread-id` sticky routing and `/mcp` administration are supported.
@@ -402,17 +402,17 @@ vamp embeds a Streamable HTTP MCP server at `http://127.0.0.1:8787/mcp` supporti
 ```sh
 # Claude Code
 claude mcp add --transport http vamp http://127.0.0.1:8787/mcp \
-  --header "Authorization: Bearer $VAMP_ADMIN_TOKEN"
+  --header "Authorization: Bearer $VAMP_PROXY_MASTER_KEY"
 ```
 
 ```toml
 # Codex CLI (~/.codex/config.toml)
 [mcp_servers.vamp]
 url = "http://127.0.0.1:8787/mcp"
-bearer_token_env_var = "VAMP_ADMIN_TOKEN"
+bearer_token_env_var = "VAMP_PROXY_MASTER_KEY"
 ```
 
-`/mcp` requires `VAMP_ADMIN_TOKEN` (client tokens are rejected with `401`), validates loopback `Host` and `Origin` headers (`403` on mismatch), rejects duplicate headers and duplicate JSON keys, never accepts or returns raw secrets, and hot-reloads the data plane immediately after configuration changes.
+`/mcp` requires `VAMP_PROXY_MASTER_KEY` (inference keys are rejected with `401`), validates loopback `Host` and `Origin` headers (`403` on mismatch), rejects duplicate headers and duplicate JSON keys, never accepts or returns raw secrets, and hot-reloads the data plane immediately after configuration changes.
 
 | Category | Tools (20) |
 | --- | --- |
@@ -435,14 +435,14 @@ make bench-loopback     # five release-mode runs against a local mock
 ```
 
 - **Exhaustive model checking (`pkg/verify`)** — Finite-state models invoke the production pure-core functions directly and verify flat-rate protection & retry caps (94,993 states / 148,436 transitions and 235,376 states / 256,828 transitions), cooldown state transitions (4,204 states / 62,682 transitions), and shared multi-model budget reservations (967 states / 8,284 transitions) to `Proved`, with 23/23 dropped-guard mutations caught.
-- **Property-based fuzzing (`std.Tape`)** — 32 fuzz targets covering CEL compilation, evaluation and safe remapping, protocol translation, arbitrary SSE chunk splitting, header/URL parsing, egress classification, and MCP header sentinels.
-- **Full-stack E2E suite (`src/e2e/`)** — Runs the real loopback server, SQLite WAL database, encrypted Vault, and mock upstreams to test failover, cross-protocol tool use (non-stream & SSE), dual-era MCP, token separation, and raw SQLite/WAL byte scans verifying that zero secrets or conversation text hit disk.
+- **Property-based fuzzing (`std.Tape`)** — 35 fuzz targets covering CEL compilation, evaluation and safe remapping, protocol translation, arbitrary SSE chunk splitting, header/URL parsing, egress classification, and MCP header sentinels.
+- **Full-stack E2E suite (`src/e2e/`)** — Runs the real loopback server, SQLite WAL database, encrypted Vault, and mock upstreams to test failover, cross-protocol tool use (non-stream & SSE), dual-era MCP, master and inference key separation, and raw SQLite/WAL byte scans verifying that zero secrets or conversation text hit disk.
 
 ## Benchmarks
 
-Measured on 2026-12-31 with Blood v0.0.28 on Ubuntu 26.04 LTS (Linux 7.0.0-48, KVM, 4 Broadwell vCPUs, 5.7 GiB RAM). These numbers cover a local mock. The earlier pre-CEL measurements used a different harness and cannot establish a speedup or regression.
-
 ### First text event over loopback
+
+Measured on 2027-01-02 with Blood v0.0.30 and a database-backed inference key on Ubuntu 24.04 (Linux AMD64 via Rosetta, 5 vCPUs, 6.8 GiB RAM).
 
 Run `make bench-loopback` on Linux AMD64. The [Blood fixture](src/e2e/latency_tests.blood) alternates direct and routed requests to the same mock. Each of five release-mode runs discards 20 warm-up pairs and measures 1,000 pairs with one request in flight. The gateway uses eight workers, a subscription route with a CEL model rewrite and a temporary SQLite database.
 
@@ -450,28 +450,28 @@ Timing starts before opening a fresh TCP connection and ends when the first comp
 
 | Path | Median | Range of medians | p95 |
 | --- | ---: | ---: | ---: |
-| Direct | 0.276 ms | 0.254–0.285 ms | 0.475 ms |
-| Through vamp | 0.834 ms | 0.796–0.873 ms | 1.383 ms |
+| Direct | 0.053 ms | 0.052–0.054 ms | 0.061 ms |
+| Through vamp | 0.389 ms | 0.380–0.426 ms | 0.496 ms |
 
-The added **0.560 ms** is the median of the five differences in run medians. Each percentile above is the median of its five run values.
+The added **0.337 ms** is the median of the five differences in run medians, calculated before rounding. Each percentile above is the median of its five run values. On the same machine the previous shared-token setup took 0.167 ms through vamp (p95 0.187 ms). Issued keys add a database lookup and usage tracking.
 
 <details>
 <summary>Individual runs (milliseconds)</summary>
 
 | Run | Direct median | Direct p95 | Gateway median | Gateway p95 | Added median |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 1 | 0.254 | 0.396 | 0.796 | 1.102 | 0.542 |
-| 2 | 0.277 | 0.476 | 0.858 | 1.383 | 0.582 |
-| 3 | 0.285 | 0.488 | 0.873 | 1.433 | 0.588 |
-| 4 | 0.276 | 0.475 | 0.834 | 1.523 | 0.557 |
-| 5 | 0.262 | 0.410 | 0.822 | 1.213 | 0.560 |
+| 1 | 0.053 | 0.061 | 0.403 | 1.431 | 0.349 |
+| 2 | 0.054 | 0.065 | 0.426 | 0.565 | 0.372 |
+| 3 | 0.053 | 0.062 | 0.388 | 0.496 | 0.335 |
+| 4 | 0.052 | 0.061 | 0.389 | 0.468 | 0.337 |
+| 5 | 0.052 | 0.059 | 0.380 | 0.425 | 0.328 |
 
 </details>
 
 <details>
 <summary><strong>Pure-core and translation microbenchmarks with CEL (<code>blood --json bench --samples 31</code>)</strong></summary>
 
-Five runs with 31 samples each. Median and p95 are medians of the corresponding run statistics. Counts and peak RSS are maxima across runs. Each routing iteration binds one request and dispatches once. Of 12 connections, the first four are subscriptions and the other eight are paid. Two subscriptions are cooling down. The first matching subscription forbids paid fallback, so dispatch evaluates four CEL expressions. Route explanations still evaluate all 12 to distinguish rule rejection from paid fallback protection. The separate policy benchmark starts with the CEL results already available and a flat-rate primary that denies paid fallback. The CEL evaluation benchmark reuses the request bindings.
+Measured on 2026-12-31 with Blood v0.0.28 on Ubuntu 26.04 LTS (KVM, 4 Broadwell vCPUs, 5.7 GiB RAM). Five runs with 31 samples each. Median and p95 are medians of the corresponding run statistics. Counts and peak RSS are maxima across runs. Each routing iteration binds one request and dispatches once. Of 12 connections, the first four are subscriptions and the other eight are paid. Two subscriptions are cooling down. The first matching subscription forbids paid fallback, so dispatch evaluates four CEL expressions. Route explanations still evaluate all 12 to distinguish rule rejection from paid fallback protection. The separate policy benchmark starts with the CEL results already available and a flat-rate primary that denies paid fallback. The CEL evaluation benchmark reuses the request bindings.
 
 | Component | Median | Range of medians | p95 | Heap allocs | Buffer copies | Peak RSS |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |

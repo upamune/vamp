@@ -2,7 +2,7 @@
 namespace vamp.cli
 
 priv const CLIENT: str = "client-token-0123456789"
-priv const ADMIN: str = "admin-token-0123456789"
+priv const ADMIN: str = "sk-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 /// 出力に出てはいけない値。
 priv const DUMMY_KEY: str = "sk-dummy-0123456789-0123456789"
 priv const PONG: str = "{\"id\":\"c1\",\"object\":\"chat.completion\",\"model\":\"up-real\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"private-answer\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}"
@@ -65,7 +65,7 @@ test "commands explain a missing database, key or value" {
             assert vamp_with(["usage", "--period", "forever"], "")?.code == 1
             assert vamp_with(["graph", "--explain"], "")?.err.contains("--model")
             assert vamp_with(["import", "--vendor", "other"], "")?.code == 1
-            assert vamp_with(["status", "--live", "--port", "1"], "")?.err.contains("VAMP_ADMIN_TOKEN")
+            assert vamp_with(["status", "--live", "--port", "1"], "")?.err.contains("VAMP_PROXY_MASTER_KEY")
             for line in ["serve --port 99999", "login", "login codex --token x", "nope"] { assert vamp_with(line.split(" "), "")?.code == 2 }
         }?
         }
@@ -158,12 +158,8 @@ test "serve refuses unsafe settings before it starts" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         provide { std.sys.Env.Test } {
         with_home() { home =>
-            assert vamp_with(["serve", "--port", "0"], "")?.err.contains("VAMP_CLIENT_TOKEN")
-            std.sys.Env.Test.set("VAMP_CLIENT_TOKEN", CLIENT)
-            assert vamp_with(["serve", "--port", "0"], "")?.err.contains("VAMP_ADMIN_TOKEN")
-            std.sys.Env.Test.set("VAMP_ADMIN_TOKEN", CLIENT)
-            assert vamp_with(["serve", "--port", "0"], "")?.err.contains("must differ")
-            std.sys.Env.Test.set("VAMP_ADMIN_TOKEN", ADMIN)
+            assert vamp_with(["serve", "--port", "0"], "")?.err.contains("VAMP_PROXY_MASTER_KEY")
+            std.sys.Env.Test.set("VAMP_PROXY_MASTER_KEY", ADMIN)
             for (option, value, part) in [("--addr", "0.0.0.0", "loopback"), ("--workers", "0", "--workers"), ("--key-file", "$home/none", "no master key")] {
                 let r = vamp_with(["serve", "--port", "0", option.clone(), value.clone()], "")?
                 assert r.code == 1 && r.out.is_empty() && r.err.contains(part) && !r.err.contains(ADMIN)
@@ -180,8 +176,7 @@ test "a running gateway serves clients and live commands" {
             let mock = vamp.proxy.Mock.open()?
             defer vamp.proxy.close_mock(move mock)
             add_mock_connection(home, "a", mock.port()?)?
-            std.sys.Env.Test.set("VAMP_CLIENT_TOKEN", CLIENT)
-            std.sys.Env.Test.set("VAMP_ADMIN_TOKEN", ADMIN)
+            std.sys.Env.Test.set("VAMP_PROXY_MASTER_KEY", ADMIN)
             let seen: Vec<str> = []
             scope {
                 let peer = fork { vamp.proxy.run_mock(mock, [vamp.proxy.reply(200, PONG), vamp.proxy.reply(429, "{}")]) }
@@ -192,7 +187,7 @@ test "a running gateway serves clients and live commands" {
                         let r = try vamp_with("$line --live --port $port".split(" "), "")
                         seen.push(if r is .Ok(done) { "${done.code} ${done.out}${done.err}" } else { "" })
                     }
-                    std.sys.Env.Test.set("VAMP_ADMIN_TOKEN", "wrong-token-0123456789")
+                    std.sys.Env.Test.set("VAMP_PROXY_MASTER_KEY", "sk-BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB")
                     let r = try vamp_with(["status", "--live", "--port", port], "")
                     seen.push(if r is .Ok(done) { "${done.code} ${done.err}" } else { "" })
                 }?
@@ -217,8 +212,7 @@ test "an occupied port is explained" {
         with_home() { _ =>
             let mock = vamp.proxy.Mock.open()?
             defer vamp.proxy.close_mock(move mock)
-            std.sys.Env.Test.set("VAMP_CLIENT_TOKEN", CLIENT)
-            std.sys.Env.Test.set("VAMP_ADMIN_TOKEN", ADMIN)
+            std.sys.Env.Test.set("VAMP_PROXY_MASTER_KEY", ADMIN)
             assert vamp_with(["serve", "--port", "${mock.port()?}"], "")?.err.contains("already in use")
         }?
         }
@@ -344,8 +338,7 @@ test "service keys isolate the inference listener from local administration" {
             let live_issued = vamp_with("key create --id live --model lab/org/fast --connection lab".split(" "), "")?
             let live_token = live_issued.out.trim()
             assert live_issued.code == 0 && live_token.len() == 51
-            std.sys.Env.Test.set("VAMP_CLIENT_TOKEN", CLIENT)
-            std.sys.Env.Test.set("VAMP_ADMIN_TOKEN", ADMIN)
+            std.sys.Env.Test.set("VAMP_PROXY_MASTER_KEY", ADMIN)
             let seen: Vec<str> = []
             scope {
                 let peer = fork { vamp.proxy.run_mock(mock, [vamp.proxy.reply(200, PONG)]) }
@@ -395,6 +388,21 @@ test "service keys isolate the inference listener from local administration" {
             assert vamp_with("key revoke --id amp".split(" "), "")?.code == 0
             assert vamp_with("key rotate --id amp".split(" "), "")?.code == 1
         }?
+        }
+    }
+}
+
+test "enrollment codes are one-time setup material and not inference keys" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
+        provide { std.sys.Env.Test } {
+            with_home() { _ =>
+                let a = vamp_with(["passkey", "add"], "")?
+                let b = vamp_with(["passkey", "add"], "")?
+                assert a.code == 0 && b.code == 0 && a.out.trim().len() == 32 && a.out != b.out
+                assert vamp_with(["passkey", "list"], "")?.out.trim() == "[]"
+                assert vamp_with(["key", "list"], "")?.out.trim() == "[]"
+                assert vamp_with(["passkey", "revoke", "--id", "unknown"], "")?.code == 1
+            }?
         }
     }
 }

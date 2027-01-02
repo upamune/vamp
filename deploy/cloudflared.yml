@@ -8,4 +8,17 @@ ingress:
     originRequest:
       httpHostHeader: vamp-inference.invalid
       connectTimeout: 5s
+  # Optional dashboard. Delete this rule if you only need inference.
+  # Configure Access first, then replace the team name and application audience.
+  - hostname: admin.example.com
+    path: '^/($|assets/[^/]+$|api/ui/[^/]+$|passkeys$|logout$)'
+    service: http://127.0.0.1:8787
+    originRequest:
+      httpHostHeader: vamp-admin.invalid
+      connectTimeout: 5s
+      access:
+        required: true
+        teamName: replace-with-team-slug
+        audTag:
+          - 0000000000000000000000000000000000000000000000000000000000000000
   - service: http_status:404

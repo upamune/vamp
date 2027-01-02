@@ -1,0 +1,36 @@
+namespace vamp.cli
+
+@derive(sql.Row, std.Json)
+priv struct PasskeyInfo { id: str, origin: str, created_ms: u64 }
+
+priv fn manage_passkey(command: PasskeyCommand)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Problem } {
+    let db = match command {
+        .Add(a) | .List(a) => a.db.clone()
+        .Revoke(a) => a.db.clone()
+    }
+    let path = paths_of(db, .None)?.db.clone()
+    prepare_existing(path)?
+    try {
+        provide { sql.sqlite.Open(path, vamp.store.open_options()) } {
+            vamp.store.configure_session()?
+            match command {
+                .Add(_) => {
+                    let code = std.enc.base64_str(std.sys.Random.bytes(24)?, .UrlNoPad)
+                    let digest = std.enc.base64_str(std.crypto.sha256(code), .UrlNoPad)
+                    let expiry = vamp.store.now_ms().saturating_add(300_000)
+                    let _ = sql"INSERT OR REPLACE INTO enrollment(slot,digest,expires_ms) VALUES(1,$digest,$expiry)".exec()?
+                    say(code)
+                }
+                .List(_) => say(std.json.encode(sql"SELECT id,origin,created_ms FROM passkeys ORDER BY created_ms".query_as<PasskeyInfo>()?))
+                .Revoke(a) => {
+                    if sql"DELETE FROM passkeys WHERE id=${a.id}".exec()? != 1 { fail problem("Unknown passkey.") }
+                    say("Passkey revoked.")
+                }
+            }
+        }
+    } catch {
+        Problem { message } => fail problem(message)
+        _ => fail problem("Could not complete the passkey operation.")
+    }
+}

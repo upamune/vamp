@@ -1,0 +1,28 @@
+namespace vamp.store
+
+/// モック要求の固定キー。実際の HTTP 認証と同じ DB 検査を通す。
+pub fn seed_inference_key(token: str) needs { sql.Db } fails { sql.Error } {
+    let digest = key_digest(token)
+    let policy = std.json.encode(vamp.core.KeyPolicy { models: [], connections: [] })
+    let _ = sql"INSERT INTO client_keys(id,digest,all_models,policy,created_ms,expires_ms)
+        VALUES('fixture',$digest,1,$policy,0,4102444800000)".exec()?
+}
+
+test "all-model keys expire, rotate and revoke without becoming scoped credentials" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.Random.Live } {
+        let _ = migrate()?
+        let by = Stamp { actor: .Cli, now_ms: 1000 }
+        let key = issue_full_key("test", 1, by)?
+        assert !admit_full_key("legacy-client", 1000)?
+        assert !admit_full_key(key, 999)?
+        assert admit_full_key(key, 1000)?
+        assert authenticate_key(key, 1000)?.is_none()
+        assert !admit_full_key(key, 86_401_000)?
+        let next = rotate_key("test", by)?
+        assert !admit_full_key(key, 1000)? && admit_full_key(next, 1000)?
+        revoke_key("test", by)?
+        assert !admit_full_key(next, 1000)?
+        let keys = list_keys(1000)?
+        assert keys[0].requests == 2 && keys[0].all_models && keys[0].revoked
+    }
+}

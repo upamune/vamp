@@ -4,13 +4,13 @@ namespace vamp.store
 
 @derive(sql.Row)
 priv struct KeyRow {
-    id: str, policy: str, created_ms: u64, expires_ms: u64, revoked: bool
+    id: str, all_models: bool, policy: str, created_ms: u64, expires_ms: u64, revoked: bool
     last_ms: u64, requests: u64, month: u64, micros: u64, denied: u64
 }
 
 @derive(std.Json)
 pub struct KeyView {
-    pub id: str, pub policy: vamp.core.KeyPolicy, pub created_ms: u64, pub expires_ms: u64, pub revoked: bool
+    pub id: str, pub all_models: bool, pub policy: vamp.core.KeyPolicy, pub created_ms: u64, pub expires_ms: u64, pub revoked: bool
     pub last_ms: u64, pub requests: u64, pub micros: u64, pub denied: u64
 }
 
@@ -25,8 +25,19 @@ priv fn fresh_key() -> str needs { std.sys.Random } fails { std.os.Errno } {
 
 pub fn issue_key(id: str, policy: vamp.core.KeyPolicy, days: u64, by: Stamp) -> str
     needs { sql.Db, std.sys.Random } fails { sql.Error, RepoError, std.os.Errno } {
+    if !policy.valid() { fail RepoError.OutOfRange("policy") }
+    insert_key(id, policy, false, days, by)?
+}
+
+pub fn issue_full_key(id: str, days: u64, by: Stamp) -> str
+    needs { sql.Db, std.sys.Random } fails { sql.Error, RepoError, std.os.Errno } {
+    insert_key(id, vamp.core.KeyPolicy { models: [], connections: [] }, true, days, by)?
+}
+
+priv fn insert_key(id: str, policy: vamp.core.KeyPolicy, all_models: bool, days: u64, by: Stamp) -> str
+    needs { sql.Db, std.sys.Random } fails { sql.Error, RepoError, std.os.Errno } {
     if !is_ref_id(id) { fail RepoError.InvalidId }
-    if !policy.valid() || days < 1 || days > 365 { fail RepoError.OutOfRange("policy") }
+    if days < 1 || days > 365 { fail RepoError.OutOfRange("days") }
     let expires = by.now_ms.saturating_add(days * 86_400_000)
     let token = fresh_key()?
     let hash = key_digest(token)
@@ -36,7 +47,7 @@ pub fn issue_key(id: str, policy: vamp.core.KeyPolicy, days: u64, by: Stamp) -> 
         for name in policy.connections {
             if !is_ref_id(name) || tx.scalar<u64>(sql"SELECT count(*) FROM connections WHERE id = $name")? != 1 { fail RepoError.NotFound }
         }
-        let _ = tx.exec(sql"INSERT INTO client_keys(id,digest,policy,created_ms,expires_ms) VALUES($id,$hash,$encoded,${by.now_ms},$expires)")?
+        let _ = tx.exec(sql"INSERT INTO client_keys(id,digest,all_models,policy,created_ms,expires_ms) VALUES($id,$hash,$all_models,$encoded,${by.now_ms},$expires)")?
         write_audit(tx, by, .KeyIssued, id, .Empty)?
     }?
     token
@@ -61,12 +72,12 @@ pub fn revoke_key(id: str, by: Stamp) needs { sql.Db } fails { sql.Error, RepoEr
 }
 
 pub fn list_keys(now: u64) -> Vec<KeyView> needs { sql.Db } fails { sql.Error, RepoError } {
-    let rows = sql"SELECT id,policy,created_ms,expires_ms,revoked,last_ms,requests,month,micros,denied FROM client_keys ORDER BY created_ms DESC,id".query_as<KeyRow>()?
+    let rows = sql"SELECT id,all_models,policy,created_ms,expires_ms,revoked,last_ms,requests,month,micros,denied FROM client_keys ORDER BY created_ms DESC,id".query_as<KeyRow>()?
     let out: Vec<KeyView> = []
     for k in rows {
         let policy = std.json.decode<vamp.core.KeyPolicy>(k.policy) ?? fail RepoError.Corrupt { table: "client_keys", id: k.id.clone() }
         out.push(KeyView {
-            id: k.id.clone(), policy, created_ms: k.created_ms, expires_ms: k.expires_ms, revoked: k.revoked
+            id: k.id.clone(), all_models: k.all_models, policy, created_ms: k.created_ms, expires_ms: k.expires_ms, revoked: k.revoked
             last_ms: k.last_ms, requests: k.requests, denied: k.denied, micros: if k.month == vamp.core.month_index(now) { k.micros } else { 0 }
         })
     }
@@ -76,10 +87,18 @@ pub fn list_keys(now: u64) -> Vec<KeyView> needs { sql.Db } fails { sql.Error, R
 @derive(sql.Row)
 priv struct KeyMatch { id: str, policy: str }
 
+/// 発行、失効、ローテーションと同じ DB で検査し、受け付けた要求だけ集計する。
+pub fn admit_full_key(token: str, now: u64) -> bool needs { sql.Db } fails { sql.Error } {
+    if token.len() != 51 || !token.starts_with("vamp_sk_") || !is_token(token) { return false }
+    let digest = key_digest(token)
+    sql"UPDATE client_keys SET last_ms=$now,requests=requests+1
+        WHERE digest=$digest AND all_models=1 AND created_ms<=$now AND revoked=0 AND expires_ms>$now".exec()? == 1
+}
+
 pub fn authenticate_key(token: str, now: u64) -> Option<KeyAccess> needs { sql.Db } fails { sql.Error } {
     if token.len() != 51 || !token.starts_with("vamp_sk_") || !is_token(token) { return .None }
     let digest = key_digest(token)
-    let .Some(k) = sql"SELECT id,policy FROM client_keys WHERE digest=$digest AND revoked=0 AND created_ms<=$now AND expires_ms>$now".query_opt<KeyMatch>()? else { return .None }
+    let .Some(k) = sql"SELECT id,policy FROM client_keys WHERE digest=$digest AND all_models=0 AND revoked=0 AND created_ms<=$now AND expires_ms>$now".query_opt<KeyMatch>()? else { return .None }
     let policy = std.json.decode<vamp.core.KeyPolicy>(k.policy) ?? return .None
     if !policy.valid() { return .None }
     .Some(KeyAccess { id: k.id.clone(), digest, policy })

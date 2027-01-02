@@ -58,6 +58,16 @@ priv fn navigation(mut v: web.View<Msg>, s: State, busy: bool, mobile: bool = fa
                 v.text(if tab == "Routing" { "Routing" } else { tab.clone() })
             }
         }
+        v.el("a", .{ class: "passkeys" }) { mut v => v.attr("href", "/passkeys"); v.text("Passkeys") }
+        v.el("form", .{ class: "signout" }) { mut v =>
+            v.attr("method", "post")
+            v.attr("action", "/logout")
+            v.el("button", .{ class: "btn", disabled: busy }) { mut v =>
+                v.attr("type", "submit")
+                v.attr("data-variant", "outline")
+                v.text("Sign out")
+            }
+        }
     }
 }
 
@@ -111,7 +121,9 @@ priv fn draw(s: State, mut v: web.View<Msg>) {
                         line(mut v, "h1", tab_title(s.tab))
                         if s.tab == "Overview" { line(mut v, "small", "${stamp(count(data, "at_ms"))} UTC", "clock") }
                         if s.tab == "Overview" { action(mut v, "refresh", "Refresh", .Refresh, .{ icon: "nav-refresh", disabled: busy }) }
-                        if s.tab == "API Keys" && !rows(data, "keys").is_empty() { action(mut v, "refresh-keys", "Refresh usage", .Refresh, .{ icon: "nav-refresh", disabled: busy }) }
+                        if s.tab == "API Keys" && s.editor.is_empty() {
+                            action(mut v, "new-key", "Create key", .Edit("new-key", ""), .{ icon: "nav-plus", variant: .Primary, disabled: busy })
+                        }
                         if (s.tab == "Connections" || s.tab == "Model Selector" || s.tab == "Routing") && s.editor.is_empty() {
                             action(mut v, "custom", "Custom URL", .Edit("custom", ""), .{ icon: "nav-plus", disabled: busy })
                         }

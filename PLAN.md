@@ -26,7 +26,7 @@
 
 ### 管理 Web UI（ユーザー承認済みの追加範囲）
 
-- `vamp serve` の `/` と `/api/ui/*` はループバック専用で、管理トークンもログインも求めない。`/v1/*` の推論用認証と `/mcp` の管理用認証は独立して維持する。
+- `vamp serve` の `/` と `/api/ui/*` はループバック専用で、管理者認証を必須とする。`/v1/*` の推論用認証と `/mcp` の管理用認証は独立して維持する。
 - [blood-web の pkg/web](https://github.com/anomalyco/blood-web/tree/7455e0ebf55a8fe4691380ed100dc1eef2054687/pkg/web) の Tier 2 を使う。`ui/` の同じビューから `web.page_bytes` と `View.mount` で HTML を生成し、ブラウザーで WASM が引き継ぐ。`ui-wasm/` だけが `bw_call` のエクスポートを宣言する。JS は同じコミットの公式配布物だけを使う。
 - UI の全経路で Host と、指定があれば Origin を検査する。操作は JSON の POST に限定し、`X-Vamp-UI: 1` がない場合や、別のサイトや同じサイト内の別オリジンからの fetch を拒否する。同じマシンのプロセスには管理権限があるため、共有環境や転送経由では使わない。
 - 認証情報は登録済みの ID で選ぶ。接続、経路、使用量、上限、疎通確認、CLI 取り込み、購読ログインは MCP と同じ処理を使う。監査ログの操作元は `ui`。会話本文は取得・保存しない。
@@ -198,7 +198,7 @@ MCP トランスポートは **Streamable HTTP (`POST /mcp`)** に一本化し�
   - Claude Code / Cursor / Amp など既存 MCP クライアントが `initialize` を送ってきた場合は `2025-11-25` をネゴシエートし、暗号論的に安全な `MCP-Session-Id` 発行・検証、`notifications/initialized` 等への `202 Accepted`、`DELETE /mcp` でのセッション終了、`GET /mcp` への `405 Method Not Allowed` を仕様どおり処理。
 - **トランスポートセキュリティ（仕様 MUST 要件）**:
   - 全リクエストで `Origin` ヘッダを検証し、不正な `Origin` は HTTP `403 Forbidden` で拒否（DNSリバインディング防御）。
-  - `127.0.0.1` のみで待ち受け、MCP の管理操作で `Authorization: Bearer <VAMP_ADMIN_TOKEN>` を必須とする。
+  - `127.0.0.1` のみで待ち受け、MCP の管理操作で `Authorization: Bearer <VAMP_PROXY_MASTER_KEY>` を必須とする。
 
 ### 5.2 提供 MCP ツール & リソース
 すべてのツールに厳格な `inputSchema` / `outputSchema`（`structuredContent`）を定義し、設定変更系ツールは SQLite 更新と同時にデータプレーンのインメモリ・スナップショットを即座にアトミック更新します。
@@ -236,7 +236,7 @@ MCP トランスポートは **Streamable HTTP (`POST /mcp`)** に一本化し�
 - 主要テーブル: `connections`, `oauth_tokens`（暗号化済み access/refresh token・有効期限・アカウント識別子）, `account_limits`, `account_runtime_state`, `usage_events`, `model_catalog`, `model_aliases`, `routing_settings`, `audit_log`。
 
 ### セキュリティ（個人用 Credential Vault）
-- ループバック限定。通常の待ち受けでは推論に `VAMP_CLIENT_TOKEN`、MCP には `VAMP_ADMIN_TOKEN` を必須とする。`--no-mcp` で MCP を停止する場合は推論用トークンだけを検証する。未設定、空文字、同一値なら起動しない。各経路は対応するトークンだけを定数時間比較で検証する。
+- ループバック限定。推論には発行・失効可能な API キーを使う。管理 API と MCP には `VAMP_PROXY_MASTER_KEY` を使い、保存データの暗号鍵とは分ける。
 - 推論専用の `--inference-only --port 8788` はサービス別のキーだけを受け付け、管理画面・MCP・ヘルスチェックを提供しない。`--with-inference` は同一プロセスで通常の待ち受けと推論専用の待ち受けを分ける。通常ポートを転送しない。
 - 発行・交換は CLI に限定し、秘密値はその時だけ返す。モデル、接続、上流 ID、課金可否を送信前に検査する。月額・毎分の予約を DB に記録し、同時実行数はプロセス内で制限する。外部接続を検討する場合は [Cloudflare 用設定](deploy/README.md) を参照する。
 - APIキー・OAuthトークンは `VAMP_MASTER_KEY` または `0600` 鍵ファイル（`~/.config/vamp/master.key`）で AES-256-GCM 暗号化（Fail-Closed）。
@@ -331,7 +331,7 @@ upamune/vamp/
 - **`/mcp` の接続**　サービスにはせず、管理用トークンを確かめた `proxy.Server` が `vamp.mcp.serve` を直接呼ぶ。Blood はレイヤーの操作の中での `fork` を認めず、進捗を送りながら切断を待てないため。Phase 3 の `McpEndpoint` は削除した。
 - **検査の順序**　管理用トークン（401）、`Host` と `Origin`（403）、メソッド（405）、`Content-Type` と `Accept`（415・406）、本文とヘッダの一致（400）の順に調べる。
 - **旧世代のセッション**　覚えるのはプロトコルの版と期限だけ。リクエストごとに `mcp.Session` を作って `initialize` を再生するので、同じセッションの同時のリクエストは待ち合わない。最大 64 件、最後の使用から 12 時間で捨てる。
-- **CLI と MCP の共通化**　`status`・`usage`・`graph`・`check` は MCP と同じツールの処理を呼ぶ。既定では DB を直接読む。`--live` を付けると、動作中のゲートウェイの `/mcp` に `VAMP_ADMIN_TOKEN` で問い合わせ、メモリ上のクールダウンなども表示する。
+- **CLI と MCP の共通化**　`status`・`usage`・`graph`・`check` は MCP と同じツールの処理を呼ぶ。既定では DB を直接読む。`--live` を付けると、動作中のゲートウェイの `/mcp` に `VAMP_PROXY_MASTER_KEY` で問い合わせ、メモリ上のクールダウンなども表示する。
 - **CLI は稼働状態を保存しない**　動作中のゲートウェイの値を古い値で上書きしないため。`--live` のない `vamp check` は使用量も記録しない。
 - **別プロセスの変更の反映**　監査ログの最後の ID を設定の版とみなす。動作中のゲートウェイは約 1 秒ごとに比べ、変わっていれば読み直す。CLI でログインした後に再起動しなくてよい。
 - **認証情報のない接続**　`credential_ref` を省略できるのは、送信先がループバックの場合だけ。

@@ -1,5 +1,7 @@
 # Security review for v0.1.1
 
+> This historical review covers v0.1.1. See [the current security guide](../SECURITY.md) for passkeys, administrative access and inference keys.
+
 Reviewed on 2026-12-31 against the Linux AMD64 gateway with Blood 0.0.28.
 The review covers operating assumptions, existing safeguards and their
 regression tests. All test identities and upstreams are fixtures.

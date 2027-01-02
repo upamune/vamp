@@ -1,0 +1,67 @@
+/// Only discoverable ES256 credentials with local user verification are accepted.
+/// Use the official TLS package to verify DER signatures on P-256.
+namespace vamp.mcp
+
+@derive(sql.Row)
+priv struct PassRecord { handle: str, point: str, counter: u64 }
+
+priv fn client_matches(client: [u8], challenge: str, origin: str, register: bool) -> bool fails { std.json.Bad, Fault } {
+    let doc = std.json.Doc.parse_bytes_with(client, std.json.ParseOptions { surrogates: .Reject })?
+    let root = doc.root()
+    if !root.is_object() || single(root, "topOrigin")?.is_some() { return false }
+    if single(root, "crossOrigin")? is .Some(cross) && cross.encode() != "false" { return false }
+    for (name, expected) in [("type", if register { "webauthn.create" } else { "webauthn.get" }), ("challenge", challenge.clone()), ("origin", origin.clone())] {
+        let .Some(node) = single(root, name)? else { return false }
+        if node.as_str() != .Some(expected.clone()) { return false }
+    }
+    true
+}
+
+/// The canonical COSE map is {1: EC2, 3: ES256, -1: P-256, -2: x, -3: y}.
+/// Reject unrequested extensions and unfamiliar encodings rather than guessing.
+priv fn pass_point(data: [u8], id: str) -> Option<str> {
+    if data.len() < 55 { return .None }
+    let n = data[53].to_u64() * 256 + data[54].to_u64()
+    if n == 0 || n > 1023 || data.len() != 55 + n + 77 || std.enc.base64_str(data[55..55+n], .UrlNoPad) != id { return .None }
+    let key = data[55+n..]
+    if !std.bytes.eq(key[..10], b"\xa5\x01\x02\x03\x26\x20\x01\x21\x58\x20") || !std.bytes.eq(key[42..45], b"\x22\x58\x20") { return .None }
+    let point = std.bytes.Bytes.new()
+    point.push_bytes(b"\x04")
+    point.push_bytes(key[10..42])
+    point.push_bytes(key[45..77])
+    .Some(std.enc.base64_str(point.view_of(), .UrlNoPad))
+}
+
+priv fn check_passkey(a: PassInput, p: PassChallenge, origin: str, now: u64, authenticated: bool, digest: str)
+    -> bool needs { sql.Db } fails { sql.Error } {
+    let client = std.enc.base64_decode_vec(a.client, .UrlNoPad) ?? return false
+    let data = std.enc.base64_decode_vec(a.data, .UrlNoPad) ?? return false
+    if data.len() < 37 || !(client_matches(client, a.challenge, origin, p.register) ?? false) { return false }
+    let host = if origin.starts_with("https://") { origin[8..].clone() } else { origin[7..].clone() }
+    let rp = host.split(":")[0].clone()
+    if !std.bytes.eq(data[..32], std.crypto.sha256(rp)) { return false }
+    let flags = data[32]
+    if flags & 5 != 5 || flags & 128 != 0 || (flags & 16 != 0 && flags & 8 == 0) { return false }
+    let counter: u64 = 0
+    for i in 33..37 { counter = counter * 256 + data[i].to_u64() }
+    if p.register {
+        if flags & 64 == 0 { return false }
+        let point = pass_point(data, a.id) ?? return false
+        return sql.tx_write { mut tx =>
+            if !authenticated && tx.exec(sql"DELETE FROM enrollment WHERE digest=$digest AND expires_ms>$now")? != 1 { return false }
+            let _ = tx.exec(sql"INSERT INTO passkeys(id,origin,handle,point,counter,created_ms)
+                VALUES(${a.id},$origin,${p.handle},$point,$counter,$now)")?
+            true
+        }?
+    }
+    if data.len() != 37 || flags & 64 != 0 || a.id.len() > 1364 { return false }
+    let .Some(record) = sql"SELECT handle,point,counter FROM passkeys WHERE id=${a.id} AND origin=$origin".query_opt<PassRecord>()? else { return false }
+    if a.handle != record.handle || (counter != 0 || record.counter != 0) && counter <= record.counter { return false }
+    let point = std.enc.base64_decode_vec(record.point, .UrlNoPad) ?? return false
+    let sig = std.enc.base64_decode_vec(a.signature, .UrlNoPad) ?? return false
+    let signed = std.bytes.Bytes.new()
+    signed.push_bytes(data)
+    signed.push_bytes(std.crypto.sha256(client))
+    if (try tls.ecdsa_verify(.P256, point, std.crypto.sha256(signed.view_of()), sig)).is_err() { return false }
+    sql"UPDATE passkeys SET counter=$counter WHERE id=${a.id} AND origin=$origin AND counter=${record.counter}".exec()? == 1
+}

@@ -42,16 +42,21 @@ priv fn overview(state: ToolState, hub: vamp.store.Hub) -> str
     })
 }
 
-priv fn ui_reply(mut socket: http.Socket, status: u16, mime: str, bytes: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+priv fn ui_reply(mut socket: http.Socket, status: u16, mime: str, bytes: [u8], cookie: str = "") needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let tx = std.bytes.Bytes.with_capacity(bytes.len() + 512)
     let w = http.begin_response(mut tx, status, vamp.proxy.http_date())
     let _ = w.header(mut tx, "content-type", mime)
     let _ = w.header(mut tx, "cache-control", "no-store")
     let _ = w.header(mut tx, "connection", "close")
     let _ = w.header(mut tx, "x-content-type-options", "nosniff")
-    let _ = w.header(mut tx, "referrer-policy", "no-referrer")
+    let _ = w.header(mut tx, "referrer-policy", "same-origin")
     let _ = w.header(mut tx, "cross-origin-resource-policy", "same-origin")
     let _ = w.header(mut tx, "content-security-policy", "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'self'")
+    if !cookie.is_empty() {
+        let _ = w.header(mut tx, "set-cookie", cookie)
+        if status == 303 { let _ = w.header(mut tx, "location", "/") }
+    }
+    if status == 429 { let _ = w.header(mut tx, "retry-after", "300") }
     let b = w.begin_body_sized(mut tx, bytes.len())
     tx.push_bytes(bytes)
     b.finish(mut tx)
@@ -67,6 +72,7 @@ priv fn ui_error(mut socket: http.Socket, status: u16, message: str) needs { std
 /// ビルドした実行ファイルの隣の assets だけを使う。任意の作業ディレクトリから起動できる。
 priv fn asset(path: str, mut socket: http.Socket) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let mime = match path {
+        "/assets/passkey.js" => "text/javascript"
         "/assets/blood-boot.min.js" | "/assets/blood-net.min.js" | "/assets/blood-motion.min.js" => "text/javascript"
         "/assets/vamp_ui.wasm" => "application/wasm"
         "/assets/vamp-light.svg" | "/assets/vamp-dark.svg" | "/assets/route.svg" | "/assets/route-fallback.svg" => "image/svg+xml"
@@ -110,10 +116,30 @@ pub fn serve_ui(state: ToolState, hub: vamp.store.Hub, auth: vamp.auth.AuthManag
     needs { sql.Db, vamp.proxy.AuthProvider, http.HostLookup, http.Tls, tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
     let lines = header_lines(req)
     let h = read_headers(lines)
-    if !is_local_source(h) { return ui_error(mut socket, 403, "Local requests only.") }
+    let .One(host) = h.host else { return ui_error(mut socket, 403, "Invalid host.") }
+    let remote = !state.options.ui_origin.is_empty() && host == "vamp-admin.invalid"
+    let origin = if remote { state.options.ui_origin.clone() } else { "http://$host" }
+    if (!remote && !is_local_authority(host)) || !(h.origin is .Absent || h.origin == .One(origin.clone())) {
+        return ui_error(mut socket, 403, "Invalid host or origin.")
+    }
     let path = std.text.from_utf8_slice(req.path()) ?? ""
+    if req.method() is .Get && path.starts_with("/assets/") { return asset(path, mut socket) }
+    let logged = signed_in(state, req, origin, vamp.store.now_ms())
+    if path == "/passkeys" {
+        if req.method() is .Get { return login_page(mut socket, logged) }
+        if req.method() is .Post { return passkey(state, req, origin, logged, mut socket) }
+        return ui_error(mut socket, 405, "Use POST.")
+    }
+    if path == "/logout" && req.method() is .Post && h.origin == .One(origin.clone()) {
+        let id = admin_id(lines)
+        state.admin.with { mut a => let _ = a.active.remove(id) }
+        return session_reply(mut socket, "", remote)
+    }
+    if !logged && !(path.starts_with("/api/ui/") && !remote && state.has_master(req)) {
+        if path == "/" && req.method() is .Get { return login_page(mut socket, false) }
+        return ui_error(mut socket, 401, "Sign in again by reloading the dashboard.")
+    }
     if req.method() is .Get {
-        if path.starts_with("/assets/") { return asset(path, mut socket) }
         if path != "/" && path != "/api/ui/overview" { return ui_error(mut socket, 404, "Unknown view.") }
         let data = overview(state, hub) ?? return ui_error(mut socket, 500, "Could not load gateway data.")
         if path == "/" { return ui_reply(mut socket, 200, "text/html; charset=utf-8", dashboard.page(data)) }
@@ -128,6 +154,33 @@ pub fn serve_ui(state: ToolState, hub: vamp.store.Hub, auth: vamp.auth.AuthManag
     if req.body_bytes().len() > MAX_MESSAGE { return ui_error(mut socket, 413, "Request too large.") }
     let args = std.text.from_utf8_lossy(req.body_bytes())
     let name = path["/api/ui/".len()..]
+    if name == "create_key" || name == "rotate_key" {
+        let stamp = vamp.store.Stamp { actor: .Ui, now_ms: vamp.store.now_ms() }
+        let key: Option<str> = try {
+            if name == "rotate_key" {
+                let a = std.json.decode<RotateInput>(args)?
+                vamp.store.rotate_key(a.id, stamp)?
+            } else {
+                let a = std.json.decode<IssueInput>(args)?
+                if a.scope == "all" {
+                    if !a.models.is_empty() || !a.connections.is_empty() { return ui_error(mut socket, 400, "Choose restricted access to specify models.") }
+                    vamp.store.issue_full_key(a.id, a.days, stamp)?
+                } else {
+                    if a.scope != "restricted" { return ui_error(mut socket, 400, "Choose an access level.") }
+                    let policy = vamp.core.KeyPolicy {
+                        models: key_names(a.models), connections: key_names(a.connections), upstream: key_names(a.upstream)
+                        rpm: a.rpm, tpm: a.tpm, concurrent: a.concurrent, monthly_micros: a.monthly_cents.saturating_mul(10_000)
+                        allow_paid_fallback: a.allow_paid_fallback
+                    }
+                    vamp.store.issue_key(a.id, policy, a.days, stamp)?
+                }
+            }
+        }
+        let .Some(secret) = key else { return ui_error(mut socket, 400, "Check the key ID, access settings and expiry. IDs cannot be reused.") }
+        let w = std.json.Writer.new()
+        w.object { mut w => w.field_str("key", secret) }
+        return ui_reply(mut socket, 200, "application/json", w.finish())
+    }
     if name == "discover" {
         let _ = std.json.decode<NoArgs>(args) ?? return ui_error(mut socket, 400, "No arguments expected.")
         let found: Vec<str> = []
@@ -145,4 +198,26 @@ pub fn serve_ui(state: ToolState, hub: vamp.store.Hub, auth: vamp.auth.AuthManag
             ui_error(mut socket, 400, if e.message.starts_with("Invalid argument") { "Invalid action arguments." } else { e.message.clone() })
         }
     }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct RotateInput { id: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct IssueInput {
+    id: str, days: u64, scope: str
+    models: str = "", connections: str = "", upstream: str = ""
+    rpm: u64 = 30, tpm: u64 = 100_000, concurrent: u64 = 2, monthly_cents: u64 = 0
+    allow_paid_fallback: bool = false
+}
+
+priv fn key_names(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for name in raw.split("\n") {
+        let id = name.trim()
+        if !id.is_empty() { out.push(id.clone()) }
+    }
+    out
 }

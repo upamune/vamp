@@ -16,6 +16,8 @@ pub enum Command {
     Serve { args: ServeArgs }
     /// Issue, list, rotate or revoke inference keys
     Key { args: KeyArgs }
+    /// Enroll, list or revoke dashboard passkeys
+    Passkey { args: PasskeyArgs }
     /// Register a subscription or an API key
     Login { args: LoginArgs }
     /// Import the logins of the Codex, Claude Code and Gemini CLIs
@@ -51,9 +53,9 @@ pub struct ServeArgs {
     /// Requests handled at the same time (1-256)
     @cli.Command(default: "32")
     pub workers: u64
-    /// Disable MCP and start without an admin token
+    /// Disable the MCP endpoint
     pub no_mcp: bool = false
-    /// Only accept scoped keys on inference endpoints. No dashboard, MCP or shared tokens
+    /// Only serve authenticated inference endpoints. No dashboard or MCP
     pub inference_only: bool = false
     /// Also run the isolated scoped-key listener on 127.0.0.1:8788 alongside local management
     pub with_inference: bool = false
@@ -235,7 +237,7 @@ pub struct ImportArgs {
 
 @derive(cli.Command)
 pub struct StatusArgs {
-    /// Use the running gateway. Needs VAMP_ADMIN_TOKEN
+    /// Use the running gateway with VAMP_PROXY_MASTER_KEY
     pub live: bool
     /// Port of the running gateway
     @cli.Command(default: "8787")
@@ -284,7 +286,7 @@ pub struct GraphArgs {
     pub stream: bool
     /// Conversation ID for CEL and sticky selection with --explain
     pub thread_id: Option<str>
-    /// Use the running gateway. Needs VAMP_ADMIN_TOKEN
+    /// Use the running gateway with VAMP_PROXY_MASTER_KEY
     pub live: bool
     /// Port of the running gateway
     @cli.Command(default: "8787")
@@ -303,7 +305,7 @@ pub struct CheckArgs {
     pub connection: Option<str>
     /// Model ID or alias to request. Uses the normal fallback order without `--connection`
     pub model: Option<str>
-    /// Ask the running gateway, so that the request counts toward usage and budgets. Needs VAMP_ADMIN_TOKEN
+    /// Ask the running gateway, so that the request counts toward usage and budgets
     pub live: bool
     /// Port of the running gateway
     @cli.Command(default: "8787")
@@ -335,7 +337,7 @@ pub struct AliasSetArgs {
     pub alias: str
     @cli.Command(positional: true)
     pub target_model: str
-    /// Use the running gateway. Needs VAMP_ADMIN_TOKEN
+    /// Use the running gateway with VAMP_PROXY_MASTER_KEY
     pub live: bool
     /// Port of the running gateway
     @cli.Command(default: "8787")
@@ -352,7 +354,7 @@ pub struct AliasSetArgs {
 pub struct AliasRemoveArgs {
     @cli.Command(positional: true)
     pub alias: str
-    /// Use the running gateway. Needs VAMP_ADMIN_TOKEN
+    /// Use the running gateway with VAMP_PROXY_MASTER_KEY
     pub live: bool
     /// Port of the running gateway
     @cli.Command(default: "8787")
@@ -372,6 +374,8 @@ pub struct KeyArgs { pub command: KeyCommand }
 pub enum KeyCommand {
     /// Create a service key. The secret is printed once
     Create { args: CreateKeyArgs }
+    /// Issue an unrestricted inference key for all models, aliases and connections
+    All { args: AccessKeyArgs }
     /// Rotate the secret without changing expiry, scopes or counters
     Rotate { args: NamedKeyArgs }
     /// Permanently disable a key
@@ -385,6 +389,14 @@ pub struct KeyListArgs { pub db: Option<str> }
 
 @derive(cli.Command)
 pub struct NamedKeyArgs { pub id: str, pub db: Option<str> }
+
+@derive(cli.Command)
+pub struct AccessKeyArgs {
+    pub id: str
+    @cli.Command(default: "30")
+    pub days: u64
+    pub db: Option<str>
+}
 
 @derive(cli.Command)
 pub struct CreateKeyArgs {
@@ -414,4 +426,17 @@ pub struct CreateKeyArgs {
     /// Permit paid fallback within this key's budget and the original account policy
     pub allow_paid_fallback: bool
     pub db: Option<str>
+}
+
+@derive(cli.Command)
+pub struct PasskeyArgs { pub command: PasskeyCommand }
+
+@derive(cli.Command)
+pub enum PasskeyCommand {
+    /// Generate one enrollment code, valid for five minutes
+    Add { args: KeyListArgs }
+    /// List credential IDs and origins
+    List { args: KeyListArgs }
+    /// Revoke a passkey and its sessions
+    Revoke { args: NamedKeyArgs }
 }

@@ -1,8 +1,8 @@
 /// ループバックのモック上流と、実際に待ち受けるゲートウェイをつなぐテスト用の部品。鍵と本文はすべて作り物。
 namespace vamp.proxy
 
-priv const CLIENT_TOKEN: str = "client-token-0123456789"
-priv const ADMIN_TOKEN: str = "admin-token-0123456789"
+priv const CLIENT_TOKEN: str = "vamp_sk_CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"
+priv const ADMIN_TOKEN: str = "sk-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 
 /// テスト用の接続。モデル `test/m1` を `up-<id>` に読み替える。
 priv struct Peer {
@@ -207,7 +207,7 @@ priv fn test_timeouts() -> Timeouts { Timeouts { connect_ms: 2_000, stream_head_
 /// ゲートウェイを起動し、リクエストを順に送り、使用量が保存されるまで待つ。
 priv fn play(s: Scenario) -> Observed
     needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, std.sys.Unix, std.sys.Process, tls.Tls }
-    fails { sql.Error, vamp.store.RepoError, vamp.store.VaultError, vamp.store.TokenConfigError, vamp.store.PathError, BindError, std.sys.IoError, std.os.Errno } {
+    fails { sql.Error, vamp.store.RepoError, vamp.store.VaultError, vamp.store.PathError, BindError, std.sys.IoError, std.os.Errno } {
     let dir = std.r#test.TempDir.with_prefix("vamp-proxy")?
     defer std.r#test.TempDir.close_quiet(move dir)
     let path = dir.join("vamp/vamp.db")?
@@ -218,7 +218,7 @@ priv fn play(s: Scenario) -> Observed
     let issuer = Mock.open()?
     defer close_mock(move issuer)
     let issuer_port = issuer.port()?
-    let tokens = vamp.store.AuthTokens.new(.Some(CLIENT_TOKEN), .Some(ADMIN_TOKEN))?
+
     provide { sql.sqlite.Open(path, vamp.store.open_options()), http.DnsLookup } {
         vamp.store.configure_session()?
         let now = vamp.store.now_ms()
@@ -226,18 +226,19 @@ priv fn play(s: Scenario) -> Observed
         defer auth.close()
         auth.vault.with { mut v => seed(s.peers, mock_port, v, now)? }
         vamp.store.save_routing_settings(vamp.store.RoutingSettings { mode: s.mode }, vamp.store.Stamp { actor: .Cli, now_ms: now })?
+        vamp.store.seed_inference_key(CLIENT_TOKEN)?
         let hub = vamp.store.Hub.open(now)?
         defer hub.release()
         let server = Server.bind(ServerConfig { workers: if s.at_once { s.requests.len() } else { 2 }, timeouts: s.timeouts })?
         defer server.close()
-        let tools = vamp.mcp.ToolState.new(vamp.mcp.ToolOptions { home: "" })?
+        let tools = vamp.mcp.ToolState.new(vamp.mcp.ToolOptions { master: std.Redacted.new(ADMIN_TOKEN.clone()), home: "" })?
         defer tools.close()
         let answers: Vec<str> = []
         scope {
             let writer = fork { hub.run() }
             let upstream = fork { run_mock(mock, s.replies) }
             let tokens_mock = fork { run_mock(issuer, s.token_replies) }
-            let gateway = fork { server.run(hub, auth, tokens, tools) }
+            let gateway = fork { server.run(hub, auth, tools) }
             if s.at_once { answers = call_all(server.port(), s.requests) } else { for r in s.requests { answers.push(call(server.port(), r)) } }
             server.stop()
             std.tasks.Task.join_ok(move gateway)
