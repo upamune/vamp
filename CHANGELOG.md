@@ -1,5 +1,7 @@
 # Changelog
 
+## [v0.1.6](https://github.com/upamune/vamp/compare/v0.1.5...v0.1.6) - 2027-01-02
+
 ## [v0.1.5](https://github.com/upamune/vamp/compare/v0.1.4...v0.1.5) - 2027-01-02
 
 ### Encrypted service credentials
