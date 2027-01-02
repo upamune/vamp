@@ -18,9 +18,9 @@ paseo plugin install "$PWD/deepseek-harness"
 
 ## Connect vamp
 
-Create a separate [inference key](../docs/guide.md#service-api-keys). Save just the key in `~/.config/vamp/paseo.key` on the daemon host with mode 0600. Use a restricted key for untrusted workspaces. The child process receives the key through its environment.
+Create a separate [inference key](../docs/guide.md#service-api-keys). In Paseo settings, select the daemon host, open **Providers**, and set `VAMP_API_KEY` in the **vamp** provider environment. Use a restricted key for untrusted workspaces. DeepSeek Harness inherits this key.
 
-Set `VAMP_BASE_URL` for the vamp provider in Paseo to your inference origin. It defaults to `http://127.0.0.1:8787` and accepts HTTPS or loopback HTTP, with or without `/v1`. The host must accept bearer authentication on both `/v1/models` and `/v1/chat/completions`. An interactive Access login will block discovery. You can override the key file with `VAMP_API_KEY_FILE` or supply `VAMP_API_KEY` directly.
+Set `VAMP_BASE_URL` in the same environment to your inference origin. It defaults to `http://127.0.0.1:8787` and accepts HTTPS or loopback HTTP, with or without `/v1`. The host must accept bearer authentication on both `/v1/models` and `/v1/chat/completions`. An interactive Access login will block discovery.
 
 Run `paseo plugin reload vamp` and `paseo provider models vamp` after setup or changes to credentials or routing. The first allowed model is the default. Discovery makes one authenticated catalog request per connection. The adapter uses a 65,536-token context estimate and a 16,384-token output limit. Confirm that your model supports these settings. Harness may persist session history on the daemon host.
 

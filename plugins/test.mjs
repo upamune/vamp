@@ -9,12 +9,26 @@ import register from "./vamp/index.server.ts";
 import { gatewayURL, inferenceKey, listModels } from "./vamp/server/gateway.ts";
 
 const key = "vamp_sk_" + "x".repeat(43);
-test("URL and key boundaries", async () => {
+test("URL and key boundaries", () => {
   assert.equal(gatewayURL("https://gateway.example/v1/"), "https://gateway.example/v1");
   for (const url of ["http://gateway.example", "https://a@b", "https://b/?key=x", "https://b/admin"]) {
     assert.throws(() => gatewayURL(url));
   }
-  await assert.rejects(inferenceKey({ VAMP_API_KEY: "sk-master" }));
+  assert.equal(inferenceKey({ VAMP_API_KEY: key }), key);
+  assert.throws(() => inferenceKey({ VAMP_API_KEY: "sk-master" }), /Invalid VAMP_API_KEY/);
+});
+
+test("vamp requires the provider environment key before connecting", async () => {
+  let provider;
+  register({ registerProvider(p) { provider = p; } });
+  for (const env of [{}, { VAMP_API_KEY: "" }]) {
+    const launch = { env };
+    const status = await provider.status({ launch });
+    assert.equal(status.available, false);
+    assert.match(status.diagnostic, /Set VAMP_API_KEY in Paseo/);
+    await assert.rejects(provider.connect({ launch }), /Set VAMP_API_KEY in Paseo/);
+  }
+  assert.deepEqual(await provider.status({ launch: { env: { VAMP_API_KEY: key } } }), { available: true });
 });
 
 test("Paseo lists and runs only the vamp catalog through Harness ACP", {timeout: 30000}, async t => {

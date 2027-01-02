@@ -1,6 +1,3 @@
-import { readFile, stat } from "node:fs/promises";
-import { homedir } from "node:os";
-import { join } from "node:path";
 import { z } from "zod";
 
 export function gatewayURL(input = "http://127.0.0.1:8787") {
@@ -14,18 +11,13 @@ export function gatewayURL(input = "http://127.0.0.1:8787") {
   return url.origin + "/v1";
 }
 
-export async function inferenceKey(env: Record<string, string>) {
-  const file = env.VAMP_API_KEY_FILE || join(homedir(), ".config", "vamp", "paseo.key");
-  let key = env.VAMP_API_KEY;
+export function inferenceKey(env: Record<string, string>): string {
+  const key = env.VAMP_API_KEY;
   if (!key) {
-    const info = await stat(file).catch(() => null);
-    if (!info?.isFile() || info.mode & 0o077 || info.size > 128) {
-      throw new Error("Provide a private vamp inference key file (0600) at " + file);
-    }
-    key = (await readFile(file, "utf8")).trim();
+    throw new Error("Set VAMP_API_KEY in Paseo’s provider settings for vamp.");
   }
   if (!/^vamp_sk_[A-Za-z0-9_-]{43}$/.test(key)) {
-    throw new Error("Expected an issued vamp inference key.");
+    throw new Error("Invalid VAMP_API_KEY. Use an inference key issued by vamp.");
   }
   return key;
 }

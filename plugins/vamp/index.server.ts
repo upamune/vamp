@@ -18,7 +18,7 @@ export default function contribute(server: PluginServerContext) {
     async status({ launch }) {
       try {
         gatewayURL(launch?.env.VAMP_BASE_URL);
-        await inferenceKey(launch?.env ?? {});
+        inferenceKey(launch?.env ?? {});
         return { available: true };
       } catch (error) {
         return { available: false, diagnostic: (error as Error).message };
@@ -28,8 +28,7 @@ export default function contribute(server: PluginServerContext) {
       const { launch } = request;
       if (!launch) throw new Error("Paseo did not supply a launch command.");
       const baseURL = gatewayURL(launch.env.VAMP_BASE_URL);
-      const key = await inferenceKey(launch.env);
-      const ids = await listModels(baseURL, key);
+      const ids = await listModels(baseURL, inferenceKey(launch.env));
       const patch = join(server.dataDir, randomUUID() + ".patch.yml");
       await writeFile(patch, JSON.stringify(profile(baseURL, ids)), { flag: "wx", mode: 0o600 });
       const remove = () => rm(patch, { force: true });
@@ -39,7 +38,7 @@ export default function contribute(server: PluginServerContext) {
           launch: {
             command: launch.command,
             args: [...launch.args, "--patch", patch],
-            env: { ...launch.env, DSH_HOME: join(server.dataDir, "harness"), VAMP_API_KEY: key },
+            env: { ...launch.env, DSH_HOME: join(server.dataDir, "harness") },
           },
         });
         return {
