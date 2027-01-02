@@ -111,18 +111,27 @@ async function flow(p, route) {
       break;
     case "usage":
       await click("Today");
-      await p.getByLabel("Group by").selectOption("model");
+      await p.getByLabel("Group by").click();
+      await p.getByRole("option", { name: "Model", exact: true }).click();
       break;
     case "models":
+      await click("Add model");
+      await p.getByLabel("Model", { exact: true }).click();
       await p.getByPlaceholder("Search models").fill("missing");
+      await p.keyboard.press("Escape");
+      await click("Cancel");
       break;
     case "routing":
       await p.getByPlaceholder("Search models").fill("missing");
       break;
     case "connections":
-      await click("Add connection");
+      await click("Custom URL");
       await click("Cancel");
-      await click("Limits");
+      await p
+        .getByRole("button", { name: /^Actions for / })
+        .first()
+        .click();
+      await p.getByRole("menuitem", { name: "Limits" }).click();
       break;
     case "keys":
       await click("New key");

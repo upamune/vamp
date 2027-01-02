@@ -1,3 +1,4 @@
+import { SelectField } from "@/components/ui/select";
 import { ConnectionStatus, ProviderIcon } from "@/components/connection";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
@@ -114,6 +115,15 @@ export const Fields: Story = {
         </label>
         <Input id="email" defaultValue="invalid@" aria-invalid="true" />
         <p className="text-xs text-destructive">Enter a valid email address.</p>
+      </div>
+      <div className="space-y-1.5">
+        <label htmlFor="example-effort">Reasoning effort</label>
+        <SelectField
+          id="example-effort"
+          label="Reasoning effort"
+          options={["auto", "low", "medium", "high"]}
+          defaultValue="auto"
+        />
       </div>
       <div className="space-y-1.5">
         <label htmlFor="notes" className="text-sm font-medium">

@@ -94,7 +94,8 @@ Run `vamp passkey add` on the gateway host. Open [http://localhost:8787/admin/](
 
 Overview refreshes every 15 seconds. The dashboard shows timestamps in your browser’s time zone. Billing periods still use UTC. Manage priority and budgets, test a route without sending a request, review usage and metadata, or import a local CLI login. **Check access** sends a real request and can incur charges.
 
-- **Model Selector** pins up to 32 models at the front of `/v1/models`. Open **More actions** on a row and choose **Move up** or **Move down** to reorder it. Reasoning effort options follow the primary upstream model, including xhigh and max where supported. An explicit client setting wins, followed by the feature setting and then the pinned model setting. Auto inherits the next setting or the provider default. Support depends on the upstream model. Unpinning removes the default.
+- **Connections** lists upstreams in priority order. Drag the handle to reorder a row, or focus it and use Space, the arrow keys and Space again. Escape cancels. Use the row menu to move to a specific position across pages, edit limits, test access or change state. Select a connection name to see usage and credential details.
+- **Model Selector** pins up to 32 models at the front of `/v1/models`. Open the row menu and choose **Move up** or **Move down** to reorder it. Reasoning effort options follow the primary upstream model, including xhigh and max where supported. An explicit client setting wins, followed by the feature setting and then the pinned model setting. Auto inherits the next setting or the provider default. Support depends on the upstream model. Unpinning removes the default.
 - Assign `default`, `coding`, `review` or `quick` to a model and optionally set a different reasoning effort for each use. Send that name in the client’s `model` field. Clients control their own picker and new threads. Set the client's starting model to `default` to follow the dashboard. Custom aliases appear under Feature Models too.
 - **Subscriptions** scans the gateway host for CLI accounts. Use **Import** to create a connection or **Refresh** to update the imported credentials. For a separate account, choose **Sign in** next to Codex or Gemini and give it a new credential ID.
 - **Model Routing** lists all models and their primary connections. Type to filter the list or switch to **By task**. Select a row to preview the primary and fallback using healthy accounts and default inputs. Use **Test route** to inspect exclusions or **Edit route** to change destinations. A saved route applies to the canonical model and all its aliases. It overrides global selection and stickiness with one primary and an optional fallback. Each destination still has to pass its own CEL rule, limits and billing checks. A disabled or unmatched primary closes the route. Use **Restore automatic routing** to return to the global policy before deleting a referenced connection.
@@ -203,11 +204,11 @@ vamp login custom-url --id local --base-url http://127.0.0.1:11434/v1 \
   --no-auth --billing free --model llama3:8b
 ```
 
-In **Connections**, choose **Add connection** and **Custom API**. Model Selector and Model Routing open the same form through **Custom URL**.
+Choose **Custom URL** in **Connections**, **Model selector** or **Routing**. To configure a connection with an existing credential and a routing rule, choose **Use credential** in **Connections**.
 
 1. Set a connection ID, billing type, API protocol and base URL such as `https://api.example.com/v1`. Paste a provider API key or select a saved key for the same origin. Only loopback servers can omit the key.
 2. Choose **Fetch models**. The gateway sends a GET to the provider's model list, such as `/v1/models`. This contacts the provider without creating a connection or running inference.
-3. Filter the list and check the models to expose. **Create connection** stores the connection and encrypts a new key under its ID. **Edit** keeps saved models selected, including any no longer returned by the provider. Uncheck those to remove them.
+3. Filter the list and check the models to expose. **Add connection** stores the connection and encrypts a new key under its ID. **Edit** keeps saved models selected, including any no longer returned by the provider. Uncheck those to remove them.
 
 If a provider does not publish a compatible list, use the CLI example above.
 

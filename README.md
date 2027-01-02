@@ -39,6 +39,7 @@ The React dashboard uses TanStack Router, TanStack Query, Tailwind CSS and shadc
 - `mise run storybook` opens a local design system at [localhost:6006](http://127.0.0.1:6006/). Use **Pages / Stress** to switch between demo, worst case, empty, one and 1,000 rows. The standalone canvas keeps the selection in its URL.
 - `mise run dev` serves a [read-only demo](http://127.0.0.1:5173/admin/) with synthetic data. `mise run preview` serves the production build on port 4173 with the same mock API.
 - `mise run build` writes production files to `build/assets/`. Only the gateway serves the authenticated dashboard. Storybook stays in `build/storybook/`.
+- With the preview running, use `mise run interaction` to check reordering, rollback, model selection and mobile controls in Chrome. Writes are intercepted in the browser.
 - To compare layout shifts, run `mise run preview` and `mise run layout-shift before` in separate terminals. Rebuild after changes and run `mise run layout-shift after`. The harness uses Chrome, Playwright FFmpeg, a cold cache and Slow 4G. Reports and recordings are in `out/layout-shift/`.
 
 [Guide](docs/guide.md) · [Paseo and DeepSeek Harness](plugins/README.md) · [Deployment](deploy/README.md) · [Security](SECURITY.md) · [License and artwork](docs/guide.md#security-and-license)

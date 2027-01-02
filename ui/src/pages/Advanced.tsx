@@ -1,3 +1,4 @@
+import { SelectField } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { Button } from "@/components/ui/button";
 import { useState } from "react";
@@ -60,19 +61,17 @@ export default function Advanced({
             ID
             <input name="id" required defaultValue="" />
           </label>
-          <label>
-            Credential
-            <select name="credential_ref" required defaultValue="">
-              <option value="" disabled>
-                Select credential
-              </option>
-              {data.credentials.map((cr) => (
-                <option key={cr.ref_id} value={cr.ref_id}>
-                  {cr.ref_id}
-                </option>
-              ))}
-            </select>
-          </label>
+          <div className="flex flex-col gap-1.5">
+            <label htmlFor="advanced-credential">Credential</label>
+            <SelectField
+              id="advanced-credential"
+              label="Credential"
+              options={data.credentials.map((credential) => credential.ref_id)}
+              name="credential_ref"
+              required
+              placeholder="Select credential"
+            />
+          </div>
           <label>
             Provider
             <input name="provider" required defaultValue="" />
@@ -81,34 +80,41 @@ export default function Advanced({
             Base URL
             <input name="base_url" type="url" required defaultValue="" />
           </label>
-          <label>
-            Protocol
-            <select name="protocol" required defaultValue="openai-chat">
-              <option value="openai-chat">openai-chat</option>
-              <option value="openai-responses">openai-responses</option>
-              <option value="anthropic-messages">anthropic-messages</option>
-              <option value="google-genai">google-genai</option>
-            </select>
-          </label>
-          <label>
-            Auth
-            <select name="auth" required defaultValue="api_key">
-              <option value="api_key">api_key</option>
-              <option value="oauth">oauth</option>
-            </select>
-          </label>
+          <div className="flex flex-col gap-1.5">
+            <label htmlFor="advanced-protocol">Protocol</label>
+            <SelectField
+              id="advanced-protocol"
+              label="Protocol"
+              name="protocol"
+              options={["openai-chat", "openai-responses", "anthropic-messages", "google-genai"]}
+              defaultValue="openai-chat"
+              required
+            />
+          </div>
+          <div className="flex flex-col gap-1.5">
+            <label htmlFor="advanced-auth">Auth</label>
+            <SelectField
+              id="advanced-auth"
+              label="Auth"
+              name="auth"
+              options={["api_key", "oauth"]}
+              defaultValue="api_key"
+              required
+            />
+          </div>
         </div>
       )}
       <div className="grid2">
-        <label>
-          Billing
-          <select name="billing" defaultValue={c?.billing ?? "subscription"}>
-            <option value="subscription">subscription</option>
-            <option value="credits">credits</option>
-            <option value="free">free</option>
-            <option value="paid">paid</option>
-          </select>
-        </label>
+        <div className="flex flex-col gap-1.5">
+          <label htmlFor="advanced-billing">Billing</label>
+          <SelectField
+            id="advanced-billing"
+            label="Billing"
+            name="billing"
+            options={["subscription", "credits", "free", "paid"]}
+            defaultValue={c?.billing ?? "subscription"}
+          />
+        </div>
         <label>
           Priority
           <input name="priority" type="number" defaultValue={c?.priority ?? 0} />

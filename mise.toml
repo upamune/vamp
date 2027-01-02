@@ -29,6 +29,9 @@ run = "cd ui && bun run storybook"
 [tasks.build-storybook]
 run = "cd ui && bun run build-storybook"
 
+[tasks.interaction]
+run = "cd ui && node scripts/interaction.mjs"
+
 [tasks.layout-shift]
 usage = 'arg "<label>"'
 run = 'cd ui && bunx playwright-core install ffmpeg && node scripts/layout-shift.mjs "$usage_label"'

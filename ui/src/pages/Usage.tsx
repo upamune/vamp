@@ -1,3 +1,4 @@
+import { SelectField } from "@/components/ui/select";
 import { Pagination } from "@/components/pagination";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
@@ -210,18 +211,14 @@ export default function Usage() {
             >
               Group by
             </label>
-            <select
+            <SelectField
+              label="Group by"
               id="usage-group-by"
               value={groupBy}
-              onChange={(e) => setGroupBy(e.target.value)}
-              className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm text-foreground shadow-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:w-48"
-            >
-              {GROUPS.map(([k, l]) => (
-                <option key={k} value={k}>
-                  {l}
-                </option>
-              ))}
-            </select>
+              onValueChange={setGroupBy}
+              options={GROUPS.map(([value, label]) => ({ value, label }))}
+              className="sm:w-48"
+            />
           </div>
         </div>
         {q.data ? (

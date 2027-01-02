@@ -1,3 +1,4 @@
+import { SelectField } from "@/components/ui/select";
 import { Button } from "@/components/ui/button";
 import { useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
@@ -210,32 +211,29 @@ export default function Custom({
               }}
             />
           </label>
-          <label>
-            <span>Protocol</span>
-            <select
+          <div className="flex flex-col gap-1.5">
+            <label htmlFor="custom-protocol">Protocol</label>
+            <SelectField
+              id="custom-protocol"
+              label="Protocol"
+              options={PROTOCOLS}
               value={protocol}
-              onChange={(e) => {
-                setProtocol(e.target.value as Protocol);
+              onValueChange={(x) => {
+                setProtocol(x as Protocol);
                 resetLoaded();
               }}
-            >
-              {PROTOCOLS.map((p) => (
-                <option key={p} value={p}>
-                  {p}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label>
-            <span>Billing</span>
-            <select value={billing} onChange={(e) => setBilling(e.target.value as Billing)}>
-              {BILLINGS.map((b) => (
-                <option key={b} value={b}>
-                  {b}
-                </option>
-              ))}
-            </select>
-          </label>
+            />
+          </div>
+          <div className="flex flex-col gap-1.5">
+            <label htmlFor="custom-billing">Billing</label>
+            <SelectField
+              id="custom-billing"
+              label="Billing"
+              options={BILLINGS}
+              value={billing}
+              onValueChange={(x) => setBilling(x as Billing)}
+            />
+          </div>
         </div>
 
         <div className="stack">
@@ -291,23 +289,23 @@ export default function Custom({
                 </label>
               </div>
               {keyMode === "saved" && (
-                <label>
-                  <span>Saved credential</span>
-                  <select
+                <div className="flex flex-col gap-1.5">
+                  <label htmlFor="custom-saved-credential">Saved credential</label>
+                  <SelectField
+                    id="custom-saved-credential"
+                    label="Saved credential"
+                    options={savedCredentials.map((c) => ({
+                      value: c.ref_id,
+                      label: c.provider + " · " + c.ref_id,
+                    }))}
                     value={savedRef}
-                    onChange={(e) => {
-                      setSavedRef(e.target.value);
+                    placeholder="Select credential"
+                    onValueChange={(x) => {
+                      setSavedRef(x);
                       resetLoaded();
                     }}
-                  >
-                    <option value="">Select a credential…</option>
-                    {savedCredentials.map((c) => (
-                      <option key={c.ref_id} value={c.ref_id}>
-                        {c.provider} — {c.ref_id}
-                      </option>
-                    ))}
-                  </select>
-                </label>
+                  />
+                </div>
               )}
               {keyMode === "new" && (
                 <label>

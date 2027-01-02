@@ -203,9 +203,9 @@ function Shell() {
 
   return (
     <div className="min-h-screen bg-background text-foreground">
-      <div className="mx-auto flex min-h-screen max-w-[1440px]">
-        <aside className="hidden sticky top-0 h-dvh w-56 shrink-0 overflow-y-auto bg-sidebar border-r border-border px-5 py-6 md:flex md:flex-col">
-          <div className="mb-8 px-1">
+      <div className="flex min-h-screen w-full">
+        <aside className="hidden sticky top-0 h-dvh w-56 shrink-0 overflow-y-auto bg-sidebar border-r border-border px-3 py-6 md:flex md:flex-col">
+          <div className="mb-8 px-3">
             <Brand />
           </div>
           <nav aria-label="Main" className="flex-1">
@@ -264,7 +264,7 @@ function Shell() {
             </nav>
           )}
 
-          <main className="flex-1 px-4 py-6 md:px-8 md:py-8">
+          <main className="w-full max-w-[1480px] flex-1 px-4 py-6 md:px-8 md:py-8">
             {isError && data && (
               <div
                 role="alert"

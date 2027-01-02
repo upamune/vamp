@@ -31,7 +31,7 @@ ui:
 	cp ui/runtime/passkey.js build/assets/
 	cp ui/runtime/login.css build/assets/
 	cp ui/vendor/LICENSE-Lobe-Icons.txt build/assets/
-	cp docs/brand/identity/mark.svg docs/brand/identity/pixel.svg docs/brand/identity/vamp-dark.svg docs/brand/identity/vamp-light.svg build/assets/
+	cp docs/brand/identity/mark.svg docs/brand/identity/favicon.svg docs/brand/identity/vamp-dark.svg docs/brand/identity/vamp-light.svg build/assets/
 
 build: ui
 	$(BLOOD) build vamp.main -o build/vamp
@@ -55,7 +55,7 @@ website:
 	cp website/index.html website/site.css website/diagram.js website/night.svg website/social.png website/dashboard.png build/website/
 	rm -f build/website/ja/social.png
 	cp website/redirect.html build/website/ja/index.html
-	cp docs/brand/identity/mark.svg docs/brand/identity/pixel.svg docs/brand/identity/vamp-dark.svg build/website/assets/
+	cp docs/brand/identity/mark.svg docs/brand/identity/favicon.svg docs/brand/identity/vamp-dark.svg build/website/assets/
 	cp docs/brand/mascot/poses/021.png build/website/assets/courier.png
 	cp docs/brand/mascot/coding.webp docs/brand/mascot/typing.webp docs/brand/mascot/waiting.webp build/website/assets/
 	cp docs/brand/router/router-*.webp build/website/assets/

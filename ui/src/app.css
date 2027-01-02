@@ -66,10 +66,10 @@
     accent-color: var(--primary);
   }
   @media (pointer: coarse) {
-    :is(main, header, nav) :is(button, a, select, input:not([type="checkbox"], [type="radio"])) {
+    :is(main, header, nav) :is(button, a, input:not([type="checkbox"], [type="radio"])) {
       min-height: 44px;
     }
-    main :is(input, select, textarea) {
+    main :is(input, textarea) {
       font-size: 16px;
     }
   }
@@ -201,7 +201,6 @@
   }
 
   input:not([type="checkbox"], [type="radio"]),
-  select,
   textarea {
     width: 100%;
     box-sizing: border-box;
@@ -218,13 +217,11 @@
   }
 
   input:not([type="checkbox"], [type="radio"]):hover,
-  select:hover,
   textarea:hover {
     border-color: color-mix(in srgb, var(--border) 60%, var(--foreground));
   }
 
   input:focus-visible,
-  select:focus-visible,
   textarea:focus-visible {
     outline: none;
     border-color: var(--primary);

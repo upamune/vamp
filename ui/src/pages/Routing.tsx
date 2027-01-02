@@ -1,8 +1,10 @@
+import Custom from "./Custom";
+import { SelectField } from "@/components/ui/select";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { useMemo, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { ArrowDown, ChevronLeft, ChevronRight, Search } from "lucide-react";
+import { Link2, ArrowDown, ChevronLeft, ChevronRight, Search } from "lucide-react";
 import {
   type Connection,
   type Overview,
@@ -129,9 +131,8 @@ function PathEdit({
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [ok, setOk] = useState<string | null>(null);
-  const field =
-    (k: keyof PathForm) => (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) =>
-      setForm((f) => ({ ...f, [k]: e.target.value }));
+  const field = (k: keyof PathForm) => (e: React.ChangeEvent<HTMLInputElement>) =>
+    setForm((f) => ({ ...f, [k]: e.target.value }));
   const reset = () => {
     setForm(emptyPath());
     setErr(null);
@@ -198,17 +199,18 @@ function PathEdit({
           required
         />
       </label>
-      <label>
-        First connection
-        <select value={form.first} onChange={field("first")} required>
-          <option value="">Select connection</option>
-          {connections.map((c) => (
-            <option key={c.id} value={c.id}>
-              {c.id} — {c.provider}
-            </option>
-          ))}
-        </select>
-      </label>
+      <div className="flex flex-col gap-1.5">
+        <label htmlFor="routing-first-connection">First connection</label>
+        <SelectField
+          id="routing-first-connection"
+          label="First connection"
+          required
+          value={form.first}
+          placeholder="Select connection"
+          options={connections.map((c) => ({ value: c.id, label: c.id + " · " + c.provider }))}
+          onValueChange={(first) => setForm((f) => ({ ...f, first }))}
+        />
+      </div>
       <label>
         First upstream model
         <Input
@@ -217,17 +219,19 @@ function PathEdit({
           placeholder="defaults to canonical"
         />
       </label>
-      <label>
-        Second connection
-        <select value={form.second} onChange={field("second")}>
-          <option value="">None</option>
-          {connections.map((c) => (
-            <option key={c.id} value={c.id}>
-              {c.id} — {c.provider}
-            </option>
-          ))}
-        </select>
-      </label>
+      <div className="flex flex-col gap-1.5">
+        <label htmlFor="routing-second-connection">Second connection</label>
+        <SelectField
+          id="routing-second-connection"
+          label="Second connection"
+          value={form.second}
+          options={[
+            { value: "", label: "None" },
+            ...connections.map((c) => ({ value: c.id, label: c.id + " · " + c.provider })),
+          ]}
+          onValueChange={(second) => setForm((f) => ({ ...f, second }))}
+        />
+      </div>
       <label>
         Second upstream model
         <Input
@@ -299,16 +303,16 @@ function DryRun({ initial, connections }: { initial: string; connections: Connec
         Model
         <Input value={model} onChange={(e) => setModel(e.target.value)} required />
       </label>
-      <label>
-        Protocol
-        <select value={protocol} onChange={(e) => setProtocol(e.target.value)}>
-          {PROTOCOLS.map((p) => (
-            <option key={p} value={p}>
-              {p}
-            </option>
-          ))}
-        </select>
-      </label>
+      <div className="flex flex-col gap-1.5">
+        <label htmlFor="routing-protocol">Protocol</label>
+        <SelectField
+          id="routing-protocol"
+          label="Protocol"
+          value={protocol}
+          options={PROTOCOLS}
+          onValueChange={setProtocol}
+        />
+      </div>
       <label className="row flex-row!">
         <input type="checkbox" checked={stream} onChange={(e) => setStream(e.target.checked)} />{" "}
         Stream
@@ -384,19 +388,16 @@ function PolicyEdit({ policy, onSaved }: { policy: Policy; onSaved: () => void }
   return (
     <form className="stack panel" onSubmit={submit}>
       <h3>Global routing policy</h3>
-      <label>
-        Mode
-        <select
+      <div className="flex flex-col gap-1.5">
+        <label htmlFor="routing-mode">Mode</label>
+        <SelectField
+          id="routing-mode"
+          label="Mode"
           value={form.mode}
-          onChange={(e) => setForm((f) => ({ ...f, mode: e.target.value }))}
-        >
-          {MODES.map((m) => (
-            <option key={m} value={m}>
-              {m}
-            </option>
-          ))}
-        </select>
-      </label>
+          options={MODES}
+          onValueChange={(mode) => setForm((f) => ({ ...f, mode }))}
+        />
+      </div>
       <label>
         Allowed fails
         <Input
@@ -466,6 +467,7 @@ export default function Routing({ data }: { data: Overview }) {
     [graph.data, aliasMap],
   );
   const [search, setSearch] = useState("");
+  const [customOpen, setCustomOpen] = useState(false);
   const [byAlias, setByAlias] = useState(false);
   const [page, setPage] = useState(0);
   const [selected, setSelected] = useState<string | null>(null);
@@ -499,6 +501,19 @@ export default function Routing({ data }: { data: Overview }) {
   );
   return (
     <div className="stack">
+      <div className="flex justify-end">
+        <Button
+          size="sm"
+          variant="outline"
+          aria-expanded={customOpen}
+          disabled={customOpen}
+          onClick={() => setCustomOpen(true)}
+        >
+          <Link2 aria-hidden />
+          Custom URL
+        </Button>
+      </div>
+      {customOpen && <Custom data={data} onClose={() => setCustomOpen(false)} />}
       <section className="grid2">
         <div className="stack panel">
           <div className="spread">
@@ -644,7 +659,7 @@ export default function Routing({ data }: { data: Overview }) {
           </div>
         ) : (
           <PathEdit
-            key={current?.model ?? "none"}
+            key={"edit-" + (current?.model ?? "none")}
             initial={
               (current && data.paths.find((p) => p.model === current.model)) ??
               emptyPath(current?.model ?? "")

@@ -1,6 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { Meta, StoryObj } from "@storybook/react-vite";
-import { expect, fn, userEvent, waitFor } from "storybook/test";
+import { expect, fn, userEvent, waitFor, within } from "storybook/test";
 import Connections from "./pages/Connections";
 import { healthy } from "./fixtures";
 
@@ -83,7 +83,7 @@ export const Main: Story = {
 
   play: async ({ canvas }) => {
     await expect(canvas.getByLabelText("Search connections")).toBeInTheDocument();
-    await expect(canvas.getByRole("button", { name: /add connection/i })).toBeInTheDocument();
+    await expect(canvas.getByRole("button", { name: /custom url/i })).toBeInTheDocument();
   },
 };
 
@@ -91,10 +91,10 @@ export const ProbeSendsOneCheckAccess: Story = {
   name: "Probe sends one check_access",
 
   play: async ({ canvas }) => {
-    const testButtons = canvas.getAllByRole("button", { name: /test/i });
-    await expect(testButtons.length).toBeGreaterThan(0);
-    await userEvent.click(testButtons[0]);
-
+    const actions = canvas.getAllByRole("button", { name: /^Actions for / });
+    await userEvent.click(actions[0]);
+    const popup = within(document.body);
+    await userEvent.click(await popup.findByRole("menuitem", { name: "Test" }));
     const sendButton = await canvas.findByRole("button", { name: /send probe/i });
     await userEvent.click(sendButton);
 

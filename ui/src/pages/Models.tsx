@@ -1,12 +1,19 @@
-import { Pagination } from "@/components/pagination";
-import { Input } from "@/components/ui/input";
-import { Button } from "@/components/ui/button";
-import { useState } from "react";
+import Custom from "./Custom";
+import { useLayoutEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { Pin, ArrowUp, ArrowDown, PinOff, Plus, Trash2, Search } from "lucide-react";
+import { Link2, Pencil, ArrowUp, ArrowDown, PinOff, Plus, Trash2, Search } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { ActionMenu } from "@/components/action-menu";
+import { ModelPicker } from "@/components/model-picker";
+import { SelectField } from "@/components/ui/select";
+import { Pagination } from "@/components/pagination";
 import { type Overview, type RouteModel, post, useGraph } from "../api";
-const PAGE = 25;
+
 const FEATURES = ["default", "coding", "review", "quick"];
+const FEATURE_PAGE = 20;
+const MAX_PINS = 32;
+
 function errText(e: unknown) {
   return e instanceof Error ? e.message : String(e);
 }
@@ -21,430 +28,211 @@ function uniqueEfforts(efforts: string[]): string[] {
   }
   return out;
 }
-function EffortSelect({
-  value,
-  options,
-  onChange,
-  name,
-}: {
-  value: string;
-  options: string[];
-  onChange: (v: string) => void;
-  name: string;
-}) {
-  return (
-    <select
-      name={name}
-      value={value}
-      onChange={(e) => onChange(e.target.value)}
-      aria-label="Effort"
-    >
-      {options.map((x) => (
-        <option key={x} value={x}>
-          {x}
-        </option>
-      ))}
-    </select>
-  );
-}
-function PinnedRow({
-  m,
-  index,
-  count,
-  savedEffort,
-  efforts,
-  onWrite,
-  pending,
-}: {
-  m: RouteModel;
-  index: number;
-  count: number;
-  savedEffort: string | null;
-  efforts: string[];
-  onWrite: (action: string, effort?: string) => void;
-  pending: boolean;
-}) {
-  const options = uniqueEfforts(efforts);
-  const initial = savedEffort && options.includes(savedEffort) ? savedEffort : options[0];
-  const [effort, setEffort] = useState(initial);
 
-  return (
-    <div className="spread gap-2 items-center border-b border-border py-2 last:border-0">
-      <span className="mono truncate" title={m.model}>
-        {m.model}
-      </span>
-      <div className="row">
-        <EffortSelect
-          name={`eff-${m.model}`}
-          value={effort}
-          options={options}
-          onChange={setEffort}
-        />
-        <Button
-          variant="outline"
-          disabled={pending}
-          title="Set effort"
-          onClick={() => onWrite("effort", effort)}
-        >
-          Set effort
-        </Button>
-        <Button
-          variant="outline"
-          disabled={pending || index <= 0}
-          aria-label={`Move ${m.model} up`}
-          onClick={() => onWrite("up")}
-        >
-          <ArrowUp aria-hidden />
-        </Button>
-        <Button
-          variant="outline"
-          disabled={pending || index >= count - 1}
-          aria-label={`Move ${m.model} down`}
-          onClick={() => onWrite("down")}
-        >
-          <ArrowDown aria-hidden />
-        </Button>
-        <Button
-          variant="destructive"
-          disabled={pending}
-          aria-label={`Unpin ${m.model}`}
-          onClick={() => {
-            if (confirm(`Unpin ${m.model}?`)) onWrite("unpin");
-          }}
-        >
-          <PinOff aria-hidden />
-        </Button>
-      </div>
-    </div>
-  );
-}
-function PinPanel({
-  data,
+type EditorDraft = {
+  kind: "pin" | "effort" | "alias" | "feature";
+  key: string;
+  model: string;
+  effort: string;
+};
+
+function Editor({
+  draft,
   models,
-  onWrite,
   pending,
+  onCancel,
+  onClear,
+  onSave,
+  onChange,
 }: {
-  data: Overview;
+  draft: EditorDraft;
   models: RouteModel[];
-  onWrite: (model: string, action: string, effort?: string) => void;
   pending: boolean;
+  onCancel: () => void;
+  onClear?: () => void;
+  onSave: () => void;
+  onChange: (patch: Partial<EditorDraft>) => void;
 }) {
-  const pins = data.pins ?? [];
-  const map = new Map(models.map((m) => [m.model, m]));
-  const rows = pins.map((p) => ({
-    pin: p,
-    model: map.get(p.model) ?? {
-      model: p.model,
-      efforts: [],
-      primary: null,
-      paid_allowed: false,
-      routes: [],
-      excluded: [],
-    },
-  }));
+  const editorRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    editorRef.current?.scrollIntoView({ block: "nearest" });
+  }, []);
+  const selected = models.find((m) => m.model === draft.model);
+  const options = uniqueEfforts(selected?.efforts ?? []);
+  if (!options.includes(draft.effort)) options.push(draft.effort);
   return (
-    <section className="panel stack" aria-label="Pinned models">
-      <h3 className="font-semibold">Pinned models</h3>
-      {rows.length === 0 && <p className="muted">No pinned models.</p>}
-      {rows.map(({ pin, model }, i) => (
-        <PinnedRow
-          key={model.model + ":" + pin.effort}
-          m={model}
-          index={i}
-          count={rows.length}
-          savedEffort={pin.effort}
-          efforts={model.efforts}
-          pending={pending}
-          onWrite={(a, e) => onWrite(model.model, a, e)}
-        />
-      ))}
-    </section>
-  );
-}
-function UnpinnedPicker({
-  models,
-  pinned,
-  onPin,
-  pending,
-}: {
-  models: RouteModel[];
-  pinned: Set<string>;
-  onPin: (m: string) => void;
-  pending: boolean;
-}) {
-  const [q, setQ] = useState("");
-  const [page, setPage] = useState(0);
-  const [model, setModel] = useState("");
-  const list = models.filter(
-    (m) => !pinned.has(m.model) && m.model.toLowerCase().includes(q.toLowerCase()),
-  );
-  const pages = Math.max(1, Math.ceil(list.length / PAGE));
-  const cur = Math.min(page, pages - 1);
-  const slice = list.slice(cur * PAGE, cur * PAGE + PAGE);
-  return (
-    <section className="panel stack" aria-label="Pin a model">
-      <h3 className="font-semibold">Pin a model</h3>
-      <label className="relative">
-        <Search
-          aria-hidden
-          size={16}
-          className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground"
-        />
-        <Input
-          className="pl-8"
-          aria-label="Filter"
-          value={q}
-          placeholder="Search models"
-          onChange={(e) => {
-            setQ(e.target.value);
-            setPage(0);
-          }}
-        />
-      </label>
-      <div className="scroll h-40">
-        {slice.map((m) => (
-          <label key={m.model} className="row flex-nowrap! gap-2 py-1">
-            <input
-              type="radio"
-              name="pinpick"
-              checked={model === m.model}
-              onChange={() => setModel(m.model)}
+    <div
+      ref={editorRef}
+      className="scroll-mt-20 border border-border bg-muted/20 p-3 rounded-lg grid grid-cols-1 gap-3"
+    >
+      {draft.kind === "alias" && (
+        <label>
+          Alias
+          <Input
+            autoFocus
+            value={draft.key}
+            onChange={(e) => onChange({ key: e.target.value })}
+            placeholder="Alias name"
+            disabled={pending}
+          />
+        </label>
+      )}
+      {draft.kind === "feature" && <h3>Assign {draft.key}</h3>}
+      <div className="flex flex-col md:flex-row gap-3 md:items-end">
+        <div className="flex-1 min-w-0">
+          <span className="block mb-1 text-xs text-muted-foreground">Model</span>
+          {draft.kind === "effort" ? (
+            <div className="py-2 font-mono text-sm">{draft.model}</div>
+          ) : (
+            <ModelPicker
+              label={draft.kind === "alias" ? "Target model" : "Model"}
+              models={models}
+              value={draft.model}
+              disabled={pending}
+              onValueChange={(m) => onChange({ model: m, effort: "auto" })}
             />
-            <span className="mono flex-1" title={m.model}>
-              {m.model}
-            </span>
-          </label>
-        ))}
-        {slice.length === 0 && <p className="muted">No matching models.</p>}
+          )}
+        </div>
+        <div className="md:w-36 shrink-0">
+          <span className="block mb-1 text-xs text-muted-foreground">Reasoning effort</span>
+          <SelectField
+            label="Effort"
+            options={options}
+            value={draft.effort}
+            disabled={pending}
+            onValueChange={(e) => onChange({ effort: e })}
+          />
+        </div>
       </div>
-      <div className="spread">
-        <div className="row">
-          <Button variant="outline" disabled={cur <= 0} onClick={() => setPage(cur - 1)}>
-            Prev
+      <div className="flex items-center justify-between gap-1">
+        {onClear ? (
+          <Button
+            variant="ghost"
+            size="sm"
+            className="text-destructive"
+            disabled={pending}
+            onClick={onClear}
+          >
+            <Trash2 className="hidden sm:block" aria-hidden /> Clear
           </Button>
-          <span className="muted">
-            {cur + 1} / {pages}
-          </span>
-          <Button variant="outline" disabled={cur >= pages - 1} onClick={() => setPage(cur + 1)}>
-            Next
+        ) : (
+          <span />
+        )}
+        <div className="flex gap-2">
+          <Button variant="outline" size="sm" disabled={pending} onClick={onCancel}>
+            Cancel
+          </Button>
+          <Button
+            disabled={
+              pending || !draft.model.trim() || (draft.kind === "alias" && !draft.key.trim())
+            }
+            size="sm"
+            onClick={onSave}
+          >
+            Save
           </Button>
         </div>
-        <Button
-          variant="default"
-          disabled={pending || !model}
-          onClick={() => {
-            onPin(model);
-            setModel("");
-          }}
-        >
-          <Pin aria-hidden /> Pin
-        </Button>
-      </div>
-    </section>
-  );
-}
-function FeatureForm({
-  alias,
-  onSave,
-  onRemove,
-  pending,
-  data,
-  models,
-}: {
-  alias: string;
-  onSave: (target: string, effort: string) => void;
-  onRemove: () => void;
-  pending: boolean;
-  data: Overview;
-  models: RouteModel[];
-}) {
-  const current = data.aliases.find((a) => a.alias === alias);
-  const savedEffort = data.features.find((f) => f.alias === alias)?.effort ?? "auto";
-  const [target, setTarget] = useState(current?.target_model ?? "");
-  const [effort, setEffort] = useState(savedEffort);
-  const selected = models.find((m) => m.model === target);
-  const efforts = uniqueEfforts(selected?.efforts ?? []);
-
-  return (
-    <div className="stack gap-2 border-t border-border pt-2">
-      {current ? (
-        <p className="muted">
-          Target: <span className="mono">{current.target_model}</span>
-        </p>
-      ) : (
-        <p className="muted">Not configured.</p>
-      )}
-      <label className="stack gap-1">
-        Target model
-        <select
-          value={target}
-          onChange={(e) => {
-            setTarget(e.target.value);
-            setEffort("auto");
-          }}
-          aria-label="Target model"
-        >
-          <option value="">Select model…</option>
-          {models.map((m) => (
-            <option key={m.model} value={m.model}>
-              {m.model}
-            </option>
-          ))}
-        </select>
-      </label>
-      <label className="stack gap-1">
-        Effort
-        <EffortSelect name={`fe-${alias}`} value={effort} options={efforts} onChange={setEffort} />
-      </label>
-      <div className="row">
-        <Button
-          variant="default"
-          disabled={pending || !target.trim()}
-          onClick={() => onSave(target.trim(), effort)}
-        >
-          Save
-        </Button>
-        {current && (
-          <Button
-            variant="destructive"
-            disabled={pending}
-            onClick={() => {
-              if (confirm(`Remove alias ${alias}?`)) onRemove();
-            }}
-          >
-            <Trash2 aria-hidden /> Remove
-          </Button>
-        )}
       </div>
     </div>
   );
 }
-function FeaturePanel({
-  data,
-  models,
-  onFeature,
-  onRemove,
-  pending,
-}: {
-  data: Overview;
-  models: RouteModel[];
-  onFeature: (alias: string, target: string, effort: string) => void;
-  onRemove: (alias: string) => void;
-  pending: boolean;
-}) {
-  const [custom, setCustom] = useState("");
-  const [aliases, setAliases] = useState<string[]>(FEATURES);
-  const targets = new Set([
-    ...FEATURES,
-    ...data.aliases.map((a) => a.alias).filter((a) => !FEATURES.includes(a)),
-    ...aliases,
-  ]);
-  const [q, setQ] = useState("");
-  const all = Array.from(targets)
-    .filter((a) => a.toLowerCase().includes(q.toLowerCase()))
-    .toSorted();
-  const [page, setPage] = useState(0);
-  const pages = Math.max(1, Math.ceil(all.length / 20));
-  const cursor = Math.min(page, pages - 1);
-  const [open, setOpen] = useState<string>("default");
-  return (
-    <section className="panel stack" aria-label="Feature assignments">
-      <h3 className="font-semibold">Feature assignments</h3>
-      <div className="row gap-2">
-        <Input
-          aria-label="Filter"
-          value={q}
-          placeholder="Filter aliases"
-          onChange={(e) => {
-            setQ(e.target.value);
-            setPage(0);
-          }}
-        />
-        <Input
-          value={custom}
-          aria-label="New custom alias"
-          placeholder="New custom alias"
-          onChange={(e) => setCustom(e.target.value)}
-        />
-        <Button
-          variant="outline"
-          disabled={!custom.trim()}
-          onClick={() => {
-            const a = custom.trim();
-            if (!targets.has(a)) setAliases((s) => [...s, a]);
-            setOpen(a);
-            setQ(a);
-            setPage(0);
-            setCustom("");
-          }}
-        >
-          <Plus aria-hidden /> Add
-        </Button>
-      </div>
-      <Pagination page={cursor} pages={pages} onPage={setPage} />{" "}
-      <div className="grid2">
-        {all.slice(cursor * 20, cursor * 20 + 20).map((alias) => (
-          <div key={alias} className="panel">
-            <Button
-              variant="ghost"
-              className="w-full h-auto min-h-8 justify-between whitespace-normal text-left"
-              aria-expanded={open === alias}
-              onClick={() => setOpen(open === alias ? "" : alias)}
-            >
-              <span className="font-medium">{alias}</span>
-              {data.features.find((f) => f.alias === alias) && (
-                <span className="meta-label">
-                  {data.features.find((f) => f.alias === alias)?.effort}
-                </span>
-              )}
-            </Button>
-            {open === alias && (
-              <FeatureForm
-                key={alias + ":" + data.policy.config_version}
-                alias={alias}
-                pending={pending}
-                data={data}
-                models={models}
-                onSave={(t, e) => onFeature(alias, t, e)}
-                onRemove={() => onRemove(alias)}
-              />
-            )}
-          </div>
-        ))}
-        {all.length === 0 && <p className="muted">No aliases.</p>}
-      </div>
-    </section>
-  );
-}
+
 export default function Models({ data }: { data: Overview }) {
   const qc = useQueryClient();
   const graph = useGraph();
   const models = graph.data?.models ?? [];
   const [pending, setPending] = useState(false);
   const [err, setErr] = useState<string | null>(null);
-  async function run(fn: () => Promise<unknown>, routing = true) {
+  const [editor, setEditor] = useState<EditorDraft | null>(null);
+  const [customOpen, setCustomOpen] = useState(false);
+  const [featFilter, setFeatFilter] = useState("");
+  const [featPage, setFeatPage] = useState(0);
+
+  async function run(fn: () => Promise<unknown>) {
     setPending(true);
     setErr(null);
     try {
       await fn();
       await qc.invalidateQueries({ queryKey: ["overview"] });
-      if (routing) await qc.invalidateQueries({ queryKey: ["graph"] });
+      await qc.invalidateQueries({ queryKey: ["graph"] });
+      setEditor(null);
     } catch (e) {
       setErr(errText(e));
     } finally {
       setPending(false);
     }
   }
+
   const onWrite = (model: string, action: string, effort?: string) =>
     run(() => post("change_top", { model, action, ...(effort ? { effort } : {}) }));
   const onFeature = (alias: string, target_model: string, effort: string) =>
     run(() => post("set_feature", { alias, target_model, effort }));
   const onRemove = (alias: string) => run(() => post("remove_model_alias", { alias }));
-  const pinned = new Set((data.pins ?? []).map((p) => p.model));
+
+  const pins = data.pins ?? [];
+  const pinnedSet = new Set(pins.map((p) => p.model));
+  const allAliases = Array.from(
+    new Set([
+      ...FEATURES,
+      ...data.aliases.map((a) => a.alias),
+      ...data.features.map((f) => f.alias),
+    ]),
+  );
+  const filteredAliases = allAliases.filter((a) =>
+    a.toLowerCase().includes(featFilter.toLowerCase()),
+  );
+  const featPages = Math.max(1, Math.ceil(filteredAliases.length / FEATURE_PAGE));
+  const featCur = Math.min(featPage, featPages - 1);
+  const pagedAliases = filteredAliases.slice(
+    featCur * FEATURE_PAGE,
+    featCur * FEATURE_PAGE + FEATURE_PAGE,
+  );
+
+  const availableForPin = models.filter((m) => !pinnedSet.has(m.model));
+  const featAliasInEditor = editor?.kind === "alias" || editor?.kind === "feature";
+
+  function openPin() {
+    if (pins.length >= MAX_PINS) return;
+    setEditor({ kind: "pin", key: "new", model: "", effort: "auto" });
+  }
+  function openAlias() {
+    setEditor({ kind: "alias", key: "", model: "", effort: "auto" });
+  }
+  function openEffort(model: string, effort: string | null) {
+    setEditor({ kind: "effort", key: model, model, effort: effort ?? "auto" });
+  }
+  function openFeature(alias: string) {
+    const cur = data.aliases.find((a) => a.alias === alias);
+    const eff = data.features.find((f) => f.alias === alias)?.effort ?? "auto";
+    setEditor({
+      kind: "feature",
+      key: alias,
+      model: cur?.target_model ?? "",
+      effort: eff,
+    });
+  }
+
+  function saveEditor() {
+    if (!editor) return;
+    const target = editor.model.trim();
+    const eff = editor.effort || "auto";
+    if (editor.kind === "pin" || editor.kind === "effort") {
+      void onWrite(target, editor.kind, eff);
+    } else {
+      const alias = editor.key.trim();
+      if (editor.kind === "alias" && allAliases.includes(alias))
+        return setErr("That alias already exists. Edit its assignment instead.");
+      void onFeature(alias, target, eff);
+    }
+  }
+  function clearEditor() {
+    if (editor?.kind === "feature" && confirm("Clear the assignment for " + editor.key + "?"))
+      void onRemove(editor.key);
+  }
   return (
-    <div className="stack">
+    <div className="stack gap-6">
       {err && (
-        <div role="alert" className="error">
+        <div role="alert" className="panel text-destructive">
           {err}
         </div>
       )}
@@ -453,20 +241,175 @@ export default function Models({ data }: { data: Overview }) {
           Failed to load models: {errText(graph.error)}
         </div>
       )}
-      <PinPanel data={data} models={models} onWrite={onWrite} pending={pending} />
-      <UnpinnedPicker
-        models={models}
-        pinned={pinned}
-        onPin={(m) => onWrite(m, "pin")}
-        pending={pending}
-      />
-      <FeaturePanel
-        data={data}
-        models={models}
-        onFeature={onFeature}
-        onRemove={onRemove}
-        pending={pending}
-      />
+
+      <section className="panel stack" aria-label="Pinned models">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="font-semibold">Pinned models</h3>
+          <div className="flex flex-wrap gap-2">
+            <Button
+              size="sm"
+              variant="outline"
+              aria-expanded={customOpen}
+              disabled={customOpen || !!editor || pending}
+              onClick={() => setCustomOpen(true)}
+            >
+              <Link2 aria-hidden />
+              Custom URL
+            </Button>
+            <Button
+              size="sm"
+              disabled={
+                customOpen ||
+                pending ||
+                !!editor ||
+                pins.length >= MAX_PINS ||
+                !availableForPin.length
+              }
+              onClick={openPin}
+            >
+              <Plus aria-hidden /> Add model
+            </Button>
+          </div>
+        </div>
+        {customOpen && <Custom data={data} onClose={() => setCustomOpen(false)} />}
+        {editor && (editor.kind === "pin" || editor.kind === "effort") && (
+          <Editor
+            draft={editor}
+            models={editor.kind === "pin" ? availableForPin : models}
+            pending={pending}
+            onCancel={() => {
+              setErr(null);
+              setEditor(null);
+            }}
+            onChange={(p) => setEditor((e) => (e ? { ...e, ...p } : e))}
+            onSave={saveEditor}
+          />
+        )}
+        <ul className="divide-y divide-border">
+          {pins.length === 0 && <li className="py-2 muted">No pinned models.</li>}
+          {pins.map((p, i) => (
+            <li key={p.model + ":" + p.effort} className="flex items-center gap-2 py-2">
+              <span className="mono min-w-0 wrap-anywhere flex-1" title={p.model}>
+                {p.model}
+              </span>
+              <span className="meta-label shrink-0">{p.effort ?? "auto"}</span>
+              <ActionMenu
+                label={`Actions for ${p.model}`}
+                disabled={customOpen || pending || !!editor}
+                items={[
+                  { value: "edit", label: "Edit effort", icon: Pencil },
+                  { value: "up", label: "Move up", icon: ArrowUp, disabled: i === 0 },
+                  {
+                    value: "down",
+                    label: "Move down",
+                    icon: ArrowDown,
+                    disabled: i === pins.length - 1,
+                  },
+                  {
+                    value: "unpin",
+                    label: "Unpin",
+                    icon: PinOff,
+                    destructive: true,
+                  },
+                ]}
+                onAction={(a) => {
+                  if (a === "edit") openEffort(p.model, p.effort ?? null);
+                  else if (a !== "unpin" || confirm("Unpin " + p.model + "?"))
+                    void onWrite(p.model, a);
+                }}
+              />
+            </li>
+          ))}
+        </ul>
+      </section>
+
+      <section className="panel stack" aria-label="Feature models">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="font-semibold">Feature models</h3>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={customOpen || pending || !!editor}
+            onClick={openAlias}
+          >
+            <Plus aria-hidden /> Add alias
+          </Button>
+        </div>
+        {editor && featAliasInEditor && (
+          <Editor
+            draft={editor}
+            models={models}
+            pending={pending}
+            onCancel={() => {
+              setErr(null);
+              setEditor(null);
+            }}
+            onClear={
+              editor.kind === "feature" && data.aliases.some((a) => a.alias === editor.key)
+                ? clearEditor
+                : undefined
+            }
+            onChange={(p) => setEditor((e) => (e ? { ...e, ...p } : e))}
+            onSave={saveEditor}
+          />
+        )}
+        {allAliases.length > FEATURE_PAGE && (
+          <label className="relative">
+            <Search
+              aria-hidden
+              size={16}
+              className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground"
+            />
+            <Input
+              className="pl-8"
+              aria-label="Filter aliases"
+              placeholder="Filter aliases"
+              value={featFilter}
+              onChange={(e) => {
+                setFeatFilter(e.target.value);
+                setFeatPage(0);
+              }}
+            />
+          </label>
+        )}
+        <ul className="divide-y divide-border">
+          {pagedAliases.length === 0 && <li className="py-2 muted">No aliases.</li>}
+          {pagedAliases.map((alias) => {
+            const current = data.aliases.find((a) => a.alias === alias);
+            const feat = data.features.find((f) => f.alias === alias);
+            return (
+              <li
+                key={alias}
+                className="grid grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-x-3 gap-y-1 py-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,2fr)_5rem_auto]"
+              >
+                <span className="font-medium min-w-0 wrap-anywhere">{alias}</span>
+                <span
+                  className="min-w-0 wrap-anywhere text-sm text-muted-foreground max-sm:col-start-1"
+                  title={current?.target_model ?? ""}
+                >
+                  {current?.target_model ?? "Not assigned"}
+                </span>
+                <span className="meta-label max-sm:col-start-2 max-sm:row-start-1">
+                  {current ? (feat?.effort ?? "auto") : ""}
+                </span>
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  className="max-sm:col-start-3 max-sm:row-start-1 max-sm:row-span-2"
+                  aria-label={`Edit ${alias}`}
+                  disabled={customOpen || pending || !!editor}
+                  onClick={() => openFeature(alias)}
+                >
+                  <Pencil aria-hidden />
+                </Button>
+              </li>
+            );
+          })}
+        </ul>
+        {filteredAliases.length > FEATURE_PAGE && (
+          <Pagination page={featCur} pages={featPages} onPage={setFeatPage} />
+        )}
+      </section>
     </div>
   );
 }

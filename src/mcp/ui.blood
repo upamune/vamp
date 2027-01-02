@@ -104,7 +104,7 @@ priv fn asset_mime(path: str, shell: bool) -> str {
         "/assets/passkey.js" => "text/javascript"
         "/assets/login.css" => "text/css"
         "/assets/vamp-light.svg" | "/assets/vamp-dark.svg" => "image/svg+xml"
-        "/assets/pixel.svg" | "/assets/mark.svg" | "/assets/anthropic.svg" | "/assets/claude.svg" => "image/svg+xml"
+        "/assets/favicon.svg" | "/assets/mark.svg" | "/assets/anthropic.svg" | "/assets/claude.svg" => "image/svg+xml"
         "/assets/codex.svg" | "/assets/deepseek.svg" | "/assets/fireworks.svg" => "image/svg+xml"
         "/assets/gemini.svg" | "/assets/kimi.svg" => "image/svg+xml"
         "/assets/openai.svg" | "/assets/qwen.svg" | "/assets/routerplus.svg" => "image/svg+xml"

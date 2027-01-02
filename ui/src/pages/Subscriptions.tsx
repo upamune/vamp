@@ -1,3 +1,4 @@
+import { SelectField } from "@/components/ui/select";
 import { ProviderIcon } from "@/components/connection";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
@@ -182,31 +183,31 @@ export default function Subscriptions() {
       <section className="stack">
         <h3>Log in to a subscription</h3>
         <div className="grid2">
-          <label>
-            Vendor
-            <select
+          <div className="flex flex-col gap-1.5">
+            <label htmlFor="subscriptions-vendor">Vendor</label>
+            <SelectField
+              id="subscriptions-vendor"
+              label="Vendor"
+              options={["codex", "gemini"]}
               value={loginVendor}
               disabled={loginActive}
-              onChange={(e) => {
-                setLoginVendor(e.target.value as "codex" | "gemini");
-                if (e.target.value === "gemini") setMethod("browser");
+              onValueChange={(x) => {
+                setLoginVendor(x as "codex" | "gemini");
+                if (x === "gemini") setMethod("browser");
               }}
-            >
-              <option value="codex">codex</option>
-              <option value="gemini">gemini</option>
-            </select>
-          </label>
-          <label>
-            Method
-            <select
+            />
+          </div>
+          <div className="flex flex-col gap-1.5">
+            <label htmlFor="subscriptions-method">Method</label>
+            <SelectField
+              id="subscriptions-method"
+              label="Method"
+              options={loginVendor === "codex" ? ["device", "browser"] : ["browser"]}
               value={method}
               disabled={loginActive}
-              onChange={(e) => setMethod(e.target.value as "device" | "browser")}
-            >
-              {loginVendor === "codex" && <option value="device">device</option>}
-              <option value="browser">browser</option>
-            </select>
-          </label>
+              onValueChange={(x) => setMethod(x as "device" | "browser")}
+            />
+          </div>
         </div>
         <label>
           Credential reference
