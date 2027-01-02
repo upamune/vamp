@@ -17,6 +17,9 @@ pub struct State {
     pub result: str = ""
     pub period: str = "today"
     pub group: str = "connection"
+    pub discovery: str = ""
+    pub next_tab: str = ""
+    pub inflight: Option<web.RequestId> = .None
     pub pending: str = ""
     pub error: str = ""
     pub notice: str = ""
@@ -27,17 +30,18 @@ pub enum Msg {
     Edit(str, str)
     Scope(bool)
     Inspect(str)
+    Search(str)
     Page(u64)
     AliasPage(u64)
     Run(str, str)
     Submit(str, web.Form)
     Refresh
-    Reply(Result<web.Response, web.NetError>)
+    Reply(web.RequestId, Result<web.Response, web.NetError>)
 }
 
 pub fn page(data: str) -> Vec<u8> {
     web.page_bytes(web.Head {
-        title: "vamp · Gateway", color_scheme: "light dark", noindex: true
+        title: "vamp · Gateway", icon: "/assets/pixel.svg", color_scheme: "light dark", noindex: true
         styles: ["/assets/basecoat.min.css", "/assets/vamp.css"], more: [web.Head.Tag.script("/assets/blood-boot.min.js")]
     }) { mut v => v.mount(app().with(data.clone()), .{ src: "/assets/vamp_ui.wasm" }) }
 }
@@ -49,7 +53,7 @@ pub fn app() -> web.App<State, Msg, str> {
 priv fn init(move data: str) -> State { State { data } }
 
 priv fn listen(s: State, mut sub: web.Subs<Msg>) {
-    sub.responses { _, move reply => .Reply(move reply) }
+    sub.responses { id, move reply => .Reply(id, move reply) }
     if s.tab == "Overview" { sub.every("refresh", std.time.millis(15_000), .Refresh) }
 }
 
@@ -60,7 +64,7 @@ priv fn request(mut s: State, mut c: web.Cmds<Msg>, name: str, args: str) {
     let r = if name == "overview" { web.Request.get(url) } else {
         web.Request.post(url, .Json(args.clone())).with_header("X-Vamp-UI", "1")
     }
-    let _ = c.fetch(r.with_timeout(std.time.millis(60_000)))
+    s.inflight = .Some(c.fetch(r.with_timeout(std.time.millis(60_000))))
 }
 
 priv fn usage(mut s: State, mut c: web.Cmds<Msg>) {
@@ -68,26 +72,51 @@ priv fn usage(mut s: State, mut c: web.Cmds<Msg>) {
     request(mut s, mut c, "get_usage", args)
 }
 
+priv fn enter_tab(mut s: State, tab: str) {
+    s.tab = tab.clone()
+    s.alias_query = ""
+    s.alias_offset = 0
+    s.selected = ""
+    s.by_task = false
+    s.query = ""
+    s.offset = 0
+    s.editor = ""
+    s.id = ""
+    s.result = ""
+    s.error = ""
+    s.notice = ""
+}
+
+priv fn reading(name: str) -> bool {
+    name == "overview" || name == "get_routing_graph" || name == "get_usage" || name == "discover"
+}
+
 priv fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
-    if !s.pending.is_empty() && !(msg is .Reply(_)) { c.skip_draw(); return }
+    if s.inflight is .Some(id) && !(msg is .Reply(_, _)) {
+        // Navigation may supersede a read, never a mutation. A late reply must not
+        // overwrite the new tab, even when the host has already received it.
+        if !(msg is .Tab(_) && reading(s.pending)) && !(s.pending == "overview" && !(msg is .Refresh)) {
+            c.skip_draw()
+            return
+        }
+        c.abort(id)
+        s.inflight = .None
+        s.pending = ""
+        s.next_tab = ""
+    }
     match move msg {
         .Tab(tab) => {
-            s.tab = move tab
-            s.alias_query = ""
-            s.alias_offset = 0
-            s.selected = ""
-            s.by_task = false
-            s.query = ""
-            s.offset = 0
-            s.editor = ""
-            s.result = ""
-            s.error = ""
-            s.notice = ""
-            if s.tab == "Routing" || s.tab == "Model Selector" { request(mut s, mut c, "get_routing_graph", "{}") }
-            else if s.tab == "Usage" { usage(mut s, mut c) }
-            else if s.tab == "Subscriptions" { request(mut s, mut c, "discover", "{}") }
+            let graph = tab == "Routing" || tab == "Model Selector"
+            // Commit data-dependent views together with their first response.
+            if (graph || tab == "Usage" || tab == "Subscriptions") && s.editor != "issued" {
+                s.next_tab = tab.clone()
+            } else { enter_tab(mut s, tab) }
+            if graph { request(mut s, mut c, "get_routing_graph", "{}") }
+            else if tab == "Usage" { usage(mut s, mut c) }
+            else if tab == "Subscriptions" { request(mut s, mut c, "discover", "{}") }
             else { request(mut s, mut c, "overview", "") }
         }
+        .Search(query) => { s.query = move query; s.selected = "" }
         .Scope(tasks) => { s.by_task = tasks; s.offset = 0; s.selected = ""; s.query = "" }
         .Inspect(model) => { s.selected = move model }
         .AliasPage(offset) => {
@@ -156,7 +185,11 @@ priv fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
             request(mut s, mut c, name, body)
         }
         .Refresh => request(mut s, mut c, "overview", "")
-        .Reply(reply) => {
+        .Reply(id, reply) => {
+            if s.inflight != .Some(id) { c.skip_draw(); return }
+            s.inflight = .None
+            let next = s.next_tab.clone()
+            s.next_tab = ""
             let action = s.pending.clone()
             s.pending = ""
             let r = match move reply {
@@ -166,6 +199,7 @@ priv fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
             }
             let body = r.text()
             if r.status != 200 { s.error = text_of(json(body), "error"); return }
+            if !next.is_empty() { enter_tab(mut s, next) }
             match action {
                 "create_key" | "rotate_key" => {
                     s.editor = "issued"
@@ -175,10 +209,12 @@ priv fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
                 "overview" => s.data = move body
                 "get_routing_graph" => { s.graph = move body; request(mut s, mut c, "overview", "") }
                 "get_usage" => { s.result = move body; request(mut s, mut c, "overview", "") }
-                "explain_route" | "discover" | "check_access" | "start_subscription_login" => s.result = move body
+                "discover" => { s.discovery = move body; s.result = "" }
+                "explain_route" | "check_access" | "start_subscription_login" => s.result = move body
                 "complete_subscription_login" => {
                     if text_of(json(body), "status") == "pending" { s.notice = "Waiting for approval. Try again shortly."; return }
                     s.notice = "Subscription connected."
+                    s.editor = ""
                     s.result = ""
                     request(mut s, mut c, "overview", "")
                 }

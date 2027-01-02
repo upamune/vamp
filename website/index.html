@@ -4,7 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#19171d">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
+  <script defer src="./diagram.js"></script>
   <title>vamp — One local gateway for your LLMs</title>
   <meta name="description" content="Pool DeepSeek across RouterPlus Pass and Fireworks Nexus. Route OpenAI, Claude, and Gemini through the same local gateway, written in Blood.">
   <link rel="canonical" href="https://upamune.github.io/vamp/">
@@ -17,7 +18,7 @@
   <meta property="og:image:height" content="630">
   <meta property="og:image:alt" content="vamp, a personal LLM gateway in Blood, with its bat courier flying past the moon">
   <meta name="twitter:card" content="summary_large_image">
-  <link rel="icon" href="./assets/mark.svg">
+  <link rel="icon" type="image/svg+xml" href="./assets/pixel.svg">
   <link rel="stylesheet" href="./site.css">
 </head>
 <body id="top">
@@ -58,7 +59,7 @@
           </div>
           <div>
             <p>Your coding agent asks for <code>deepseek</code>. If RouterPlus Pass hits a rate limit, vamp retries on Fireworks Nexus with the same model.</p>
-            <a class="textlink" href="https://github.com/upamune/vamp#deepseek-model-pool">Set up this pool</a>
+            <a class="textlink" href="https://github.com/upamune/vamp/blob/main/docs/guide.md#deepseek-model-pool">Set up this pool</a>
           </div>
         </div>
         <div class="example" role="group" aria-label="Try changing subscription availability">
@@ -120,12 +121,18 @@
         <div class="eyebrow">Local dashboard</div>
         <h2 id="inspect">Choose a route.</h2>
         <p>Pick a model to see its primary connection and fallback. Test the route locally before sending a request.</p>
-        <a class="textlink" href="https://github.com/upamune/vamp#web-ui">Explore the controls <svg class="icon" aria-hidden="true" viewBox="0 0 20 20"><path d="M10 5Q6 2 1.5 3.5V16Q6 14.5 10 17Q14 14.5 18.5 16V3.5Q14 2 10 5V17"/></svg></a>
+        <a class="textlink" href="https://github.com/upamune/vamp/blob/main/docs/guide.md#web-ui">Explore the controls <svg class="icon" aria-hidden="true" viewBox="0 0 20 20"><path d="M10 5Q6 2 1.5 3.5V16Q6 14.5 10 17Q14 14.5 18.5 16V3.5Q14 2 10 5V17"/></svg></a>
       </div>
-      <figure>
-        <a href="./dashboard.png"><img src="./dashboard.png" alt="Model Routing shows RouterPlus Pass as the primary connection and Fireworks Nexus as the fallback for DeepSeek. Open full size." width="1280" height="930" loading="lazy"></a>
-        <figcaption><svg class="icon" aria-hidden="true" viewBox="0 0 20 20"><path d="M14 8a6 6 0 1 1-12 0 6 6 0 0 1 12 0Zm-2 4 6 6M5 8h6M8 5v6"/></svg> Enlarge the sample routing diagram</figcaption>
-      </figure>
+      <a class="preview" href="./dashboard.png" aria-label="Enlarge routing diagram">
+        <img src="./dashboard.png" alt="DeepSeek routes to RouterPlus Pass first, then Fireworks Nexus." width="1280" height="930" loading="lazy">
+        <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M14 4h6v6m0-6-6 6M4 14v6h6m-6 0 6-6"/></svg>
+      </a>
+      <dialog aria-label="Model routing diagram" id="viewer">
+        <button type="button" aria-label="Close diagram" autofocus>
+          <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg>
+        </button>
+        <div class="canvas" tabindex="0" role="region" aria-label="Scrollable routing diagram"></div>
+      </dialog>
     </section>
     <section id="benchmarks" class="performance" aria-labelledby="speed">
       <div class="wrap">
@@ -133,7 +140,7 @@
           <div class="eyebrow">Loopback benchmark</div>
           <h2 id="speed">Time to first token</h2>
           <p>We timed the first text from the same local mock server with and without vamp. The extra wait was 0.034% of a second.</p>
-          <a class="textlink" href="https://github.com/upamune/vamp#benchmarks">See the methodology <svg class="icon" aria-hidden="true" viewBox="0 0 20 20"><path d="M2 2v16h16M6 14v-4M11 14V4M16 14V7"/></svg></a>
+          <a class="textlink" href="https://github.com/upamune/vamp/blob/main/docs/guide.md#benchmarks">See the methodology <svg class="icon" aria-hidden="true" viewBox="0 0 20 20"><path d="M2 2v16h16M6 14v-4M11 14V4M16 14V7"/></svg></a>
         </div>
         <figure>
           <figcaption>Median time added by vamp</figcaption>
@@ -150,7 +157,7 @@
       <div class="lead">
         <div class="eyebrow">Quick start</div>
         <h2 id="setup">Run vamp locally.</h2>
-        <p>This example uses ChatGPT. You can also start with a <a href="https://github.com/upamune/vamp#deepseek-model-pool">DeepSeek model pool</a> or <a href="https://github.com/upamune/vamp#accounts--cli">another provider</a>.</p>
+        <p>This example uses ChatGPT. You can also start with a <a href="https://github.com/upamune/vamp/blob/main/docs/guide.md#deepseek-model-pool">DeepSeek model pool</a> or <a href="https://github.com/upamune/vamp#accounts--cli">another provider</a>.</p>
         <a href="https://github.com/upamune/vamp/releases/latest" class="textlink">Download for Linux</a>
         <small id="select-tip">Click Select all in a command block, then press Ctrl+C or Command+C to copy.</small>
       </div>

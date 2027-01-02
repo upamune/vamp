@@ -174,6 +174,8 @@ test "custom alias pages and search are independent of other models" {
     assert t.render_html().contains("No matching aliases.")
     assert t.fetches().len() == 2
     t.send(.Tab("Routing"))
+    let routes = t.fetches()[2].0
+    t.reply_text(routes, 200, "{}")
     assert t.state().alias_query.is_empty() && t.state().alias_offset == 0
 }
 
@@ -189,4 +191,55 @@ test "model revisions stay visible while route actions retain the entire ID" {
     assert html.contains("aria-label=\"$name\"") && html.contains(">revision01</span>")
     t.send(.Edit("dry", ""))
     assert t.state().id == name
+}
+
+test "navigation preserves the last complete view and supersedes pending reads" {
+    let t = web.TestApp.new(app(), "{}")?
+    t.send(.Tab("Usage"))
+    let usage_id = t.fetches()[0].0
+    let before = t.render_html()
+    assert before.contains("Gateway usage") && !before.contains("Updating")
+    t.send(.Tab("Subscriptions"))
+    let scan = t.fetches()[1].0
+    t.send(.Reply(usage_id, .Err(.Timeout)))
+    assert t.state().pending == "discover" && t.state().error.is_empty()
+    t.reply_text(scan, 200, r#"["codex","claude"]"#)
+    let page = t.render_html()
+    assert page.contains("Import Codex") && page.contains("Import Claude Code")
+    assert !page.contains("Sign in to Claude") && !page.contains("Credential ID")
+    t.send(.Edit("login", "gemini"))
+    assert !t.render_html().contains("Device code")
+    t.send(.Edit("login", "codex"))
+    assert t.render_html().contains("Device code")
+    t.send(.Edit("", ""))
+    assert t.render_html().contains("Import Codex")
+    t.send(.Run("import_cli_subscriptions", "{}"))
+    t.send(.Tab("Connections"))
+    assert t.state().tab == "Subscriptions"
+    let imported = t.fetches()[2].0
+    t.reply_text(imported, 200, r#"{"results":[{"vendor":"codex","status":"imported"}]}"#)
+    assert t.render_html().contains("Refresh Codex") && t.render_html().contains("Import Claude Code")
+}
+
+test "routing exposes the entire catalog and filters locally beyond the first eight" {
+    let models: Vec<str> = []
+    for i in 0..42 { models.push("{\"model\":\"lab/model-$i\",\"primary\":\"main\"}") }
+    let t = web.TestApp.new(app(), "{}")?
+    t.send(.Tab("Routing"))
+    let g = t.fetches()[0].0
+    t.reply_text(g, 200, "{\"models\":[${std.text.join(models, ",")}]}")
+    let o = t.fetches()[1].0
+    t.reply_text(o, 200, "{}")
+    let html = t.render_html()
+    assert html.contains("lab/model-41") && !html.contains("Next models")
+    t.send(.Inspect("lab/model-40"))
+    t.send(.Edit("dry", ""))
+    assert t.state().id == "lab/model-40"
+    t.send(.Edit("", ""))
+    t.send(.Search("MODEL-41"))
+    let filtered = t.render_html()
+    assert filtered.contains("lab/model-41") && !filtered.contains("lab/model-40")
+    t.send(.Search("nothing"))
+    assert t.render_html().contains("No matches")
+    assert t.fetches().len() == 2
 }

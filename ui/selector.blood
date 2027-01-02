@@ -135,8 +135,7 @@ priv fn selector(mut v: web.View<Msg>, s: State, data: std.json.Value) {
             feature_row(mut v, s, text_of(aliases[i], "alias"), "Custom", aliases, features, names)
         }
     }
-    v.el("details", .{ class: "compact-disclosure" }) { mut v =>
-        line(mut v, "summary", "Other Models")
+    disclosure(mut v, "Other Models", "", { mut v => v.text("Other Models") }) { mut v =>
         let other: Vec<str> = []
         for name in names {
             if matches_filter(name, s.query) && find_row(pins, "model", name).is_null() { other.push(name.clone()) }

@@ -228,13 +228,23 @@ footer .brand { margin-right: auto }
 }
 
 .dashboard, .performance .wrap { display: grid; grid-template-columns: 37% 56%; align-items: center; justify-content: space-between; gap: 38px 0; padding-block: clamp(64px, 7vw, 102px) }
-.dashboard .lead p, .dashboard figcaption { color: var(--muted) }
+.dashboard .lead p { color: var(--muted) }
 figure { margin: 0 }
-.dashboard img { width: 100%; height: auto; border: 1px solid #514951; border-radius: 12px; box-shadow: 0 16px 48px #0003 }
-.dashboard figure a { cursor: zoom-in }
+.preview { position: relative; cursor: zoom-in; min-width: 0 }
+.preview img { width: 100%; height: auto; border: 1px solid #514951; border-radius: 12px; box-shadow: 0 16px 48px #0003 }
+.preview .icon, #viewer button {
+  position: absolute; right: 12px; bottom: 12px; display: grid; place-items: center;
+  color: var(--paper); background: var(--ink); border: 1px solid #746c75;
+  width: 44px; height: 44px; border-radius: 9px; padding: 9px;
+}
+.preview:hover .icon, #viewer button:hover { background: var(--paper); color: var(--ink) }
+html:has(#viewer[open]) { overflow: hidden }
+#viewer { padding: 0; border: 0; max-width: 96vw; max-height: 94dvh; background: transparent; overflow: visible }
+#viewer::backdrop { background: rgb(11 9 14 / 92%) }
+#viewer button { position: fixed; top: 10px; right: 12px; cursor: pointer; font-size: 20px }
+#viewer .canvas { max-width: 96vw; max-height: calc(100dvh - 128px); overflow: auto; border-radius: 10px; color: var(--paper) }
+#viewer img { display: block; width: clamp(960px, 96vw, 1280px); height: auto }
 figcaption { font: 14px/1.6 var(--mono) }
-.dashboard figcaption .icon { vertical-align: -.2em }
-.dashboard figcaption { margin-top: 15px; text-align: center; text-wrap: balance }
 .lead .textlink { margin-top: 24px }
 .performance { background: var(--paper); color: var(--ink) }
 .performance .textlink { color: var(--brick) }

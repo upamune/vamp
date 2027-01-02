@@ -33,11 +33,16 @@ priv fn login_page(mut socket: http.Socket, enrolled: bool) needs { std.sys.Net,
     let controls = if enrolled {
         "<button class='btn' id='add'>Add a passkey</button><a href='/'>Back to dashboard</a>"
     } else {
-        "<button class='btn' id='signin'>Sign in with a passkey</button><details><summary>Register a passkey</summary><p>Run <code>vamp passkey add</code> on the gateway. The code expires in five minutes.</p><label>Enrollment code<input class='input' id='code' type='password' autocomplete='off'></label><button class='btn' id='add'>Register passkey</button></details>"
+        "<button class='btn' id='signin'>Sign in with a passkey</button><details><summary>Register a passkey</summary><p>Run <code>vamp passkey add</code> on the gateway. The code expires in five minutes.</p><form id='enroll'><label>Enrollment code<input class='input' id='code' type='password' autocomplete='one-time-code' placeholder='XXXX-XXXX-XXXX-XXXX' required></label><button class='btn' id='add'>Register passkey</button></form></details>"
     }
     let title = if enrolled { "Passkeys" } else { "Sign in to vamp" }
-    let page = "<!doctype html><html lang='en'><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>$title</title><link rel='stylesheet' href='/assets/basecoat.min.css'><link rel='stylesheet' href='/assets/vamp.css'><script defer src='/assets/passkey.js'></script><main class='login'><img src='/assets/mark.svg' width='52' height='34' alt='vamp'><h1>$title</h1>$controls<p role='status' id='result'></p></main></html>"
+    let page = "<!doctype html><html lang='en'><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>$title</title><link rel='icon' type='image/svg+xml' href='/assets/pixel.svg'><link rel='stylesheet' href='/assets/basecoat.min.css'><link rel='stylesheet' href='/assets/vamp.css'><script defer src='/assets/passkey.js'></script><main class='login'><img src='/assets/mark.svg' width='52' height='34' alt='vamp'><h1>$title</h1>$controls<p role='status' id='result'></p><button id='cancel' hidden>Cancel</button></main></html>"
     ui_reply(mut socket, 200, "text/html; charset=utf-8", page)
+}
+
+pub fn enrollment_digest(code: str) -> str {
+    let compact = code.trim().replace("-", "").replace(" ", "").ascii_lower_str()
+    std.enc.base64_str(std.crypto.sha256(compact), .UrlNoPad)
 }
 
 @derive(std.Json)
@@ -55,7 +60,7 @@ priv fn passkey(t: ToolState, req: http.Request, origin: str, authenticated: boo
     }
     let a = std.json.decode<PassInput>(std.text.from_utf8_slice(req.body_bytes()) ?? "") ?? return ui_error(mut socket, 400, "Invalid request.")
     let now = vamp.store.now_ms()
-    let digest = std.enc.base64_str(std.crypto.sha256(a.code), .UrlNoPad)
+    let digest = enrollment_digest(a.code)
     if a.action == "register" || a.action == "login" {
         let register = a.action == "register"
         if register && !authenticated && (sql"SELECT count(*) FROM enrollment WHERE digest=$digest AND expires_ms>$now".scalar<u64>() ?? 0) != 1 {

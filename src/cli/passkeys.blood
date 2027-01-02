@@ -3,6 +3,18 @@ namespace vamp.cli
 @derive(sql.Row, std.Json)
 priv struct PasskeyInfo { id: str, origin: str, created_ms: u64 }
 
+// 32 symbols, five independent bits per character. Omit 0/O and 1/I.
+priv fn enrollment_code(random: [u8]) -> str {
+    let alphabet = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+    let code = ""
+    for i in 0..random.len() {
+        if i > 0 && i % 4 == 0 { code.push("-") }
+        let index = (random[i] & 31).to_u64()
+        code.push(alphabet[index..index + 1])
+    }
+    code
+}
+
 priv fn manage_passkey(command: PasskeyCommand)
     needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Problem } {
     let db = match command {
@@ -16,8 +28,8 @@ priv fn manage_passkey(command: PasskeyCommand)
             vamp.store.configure_session()?
             match command {
                 .Add(_) => {
-                    let code = std.enc.base64_str(std.sys.Random.bytes(24)?, .UrlNoPad)
-                    let digest = std.enc.base64_str(std.crypto.sha256(code), .UrlNoPad)
+                    let code = enrollment_code(std.sys.Random.bytes(16)?)
+                    let digest = vamp.mcp.enrollment_digest(code)
                     let expiry = vamp.store.now_ms().saturating_add(300_000)
                     let _ = sql"INSERT OR REPLACE INTO enrollment(slot,digest,expires_ms) VALUES(1,$digest,$expiry)".exec()?
                     say(code)

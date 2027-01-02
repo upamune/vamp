@@ -25,11 +25,11 @@ fuzz:
 	$(BLOOD) test --fuzz $(FUZZ)
 
 UI_ICONS := anthropic claude codex deepseek fireworks gemini kimi ollama openai qwen routerplus zai \
-            nav-bar nav-base nav-bolt nav-code nav-cube nav-grid nav-key nav-layers nav-left nav-menu nav-more nav-plus nav-power nav-refresh nav-right nav-review nav-route
+            nav-bar nav-base nav-bolt nav-code nav-cube nav-grid nav-key nav-layers nav-left nav-menu nav-passkey nav-more nav-plus nav-power nav-refresh nav-right nav-review nav-route
 
 ui: $(addprefix ui/icons/,$(addsuffix .svg,$(UI_ICONS)))
 	mkdir -p build/assets
-	cp ui/vendor/basecoat.min.css ui/vendor/LICENSE-* $(filter ui/icons/%.svg,$^) docs/brand/identity/mark.svg build/assets/
+	cp ui/vendor/basecoat.min.css ui/vendor/LICENSE-* $(filter ui/icons/%.svg,$^) docs/brand/identity/mark.svg docs/brand/identity/pixel.svg build/assets/
 	cp ui/runtime/blood-*.min.js ui/runtime/passkey.js ui/vamp.css ui/route*.svg docs/brand/identity/vamp-light.svg docs/brand/identity/vamp-dark.svg docs/brand/pixel/loops/idle.gif build/assets/
 	$(BLOOD) build vamp_ui.bw_call -o build/assets/vamp_ui.wasm --emit cdylib --target wasm32-unknown-unknown --opt z --lto full
 
@@ -52,10 +52,10 @@ clean:
 website:
 	mkdir -p build/website/ja build/website/assets
 	cp ui/icons/deepseek.svg ui/icons/routerplus.svg ui/icons/fireworks.svg ui/vendor/LICENSE-Lobe-Icons.txt build/website/assets/
-	cp website/index.html website/site.css website/night.svg website/social.png website/dashboard.png build/website/
+	cp website/index.html website/site.css website/diagram.js website/night.svg website/social.png website/dashboard.png build/website/
 	rm -f build/website/ja/social.png
 	cp website/redirect.html build/website/ja/index.html
-	cp docs/brand/identity/mark.svg docs/brand/identity/vamp-dark.svg build/website/assets/
+	cp docs/brand/identity/mark.svg docs/brand/identity/pixel.svg docs/brand/identity/vamp-dark.svg build/website/assets/
 	cp docs/brand/mascot/poses/021.png build/website/assets/courier.png
 	cp docs/brand/mascot/coding.webp docs/brand/mascot/typing.webp docs/brand/mascot/waiting.webp build/website/assets/
 	cp docs/brand/router/router-*.webp build/website/assets/

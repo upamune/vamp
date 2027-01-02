@@ -1,0 +1,21 @@
+# Optional DeepSeek Harness overlay for the web and headless profiles.
+# Keep credentials outside the profile. Use an issued vamp inference key.
+- id: llm-pi-ai
+  config:
+    providers:
+      vamp:
+        displayName: vamp
+        apiKeyEnv: VAMP_API_KEY
+        api: openai-completions
+        baseURL: http://127.0.0.1:8787/v1
+        retryPolicy:
+          mode: normal
+          maxRetries: 0
+        models:
+          - id: !!js process.env.VAMP_MODEL || 'deepseek'
+            contextWindow: 65536
+            maxTokens: 16384
+- id: agent-default-model
+  config:
+    provider: vamp
+    model: !!js process.env.VAMP_MODEL || 'deepseek'

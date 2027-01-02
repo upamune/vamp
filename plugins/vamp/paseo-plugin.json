@@ -1,0 +1,8 @@
+{
+  "id": "vamp",
+  "requirements": {
+    "paseo": ">=0.23.3"
+  },
+  "name": "vamp",
+  "description": "Use the models allowed by your vamp inference key through DeepSeek Harness."
+}

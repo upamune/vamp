@@ -220,7 +220,7 @@ priv fn endpoint_of(method: http.Method, path: str) -> Endpoint {
     if fixed is .Some(protocol) { return if post { .Infer { protocol, gemini: .None } } else { .WrongMethod } }
     if vamp.core.parse_gemini_path(path) is .Some(g) { return if post { .Infer { protocol: .GoogleGenAi, gemini: .Some(g) } } else { .WrongMethod } }
     match path {
-        "/v1/models" => if get { .Models } else { .WrongMethod }
+        "/v1/models" | "/models" => if get { .Models } else { .WrongMethod }
         "/healthz" => if get { .Health } else { .WrongMethod }
         "/mcp" => .Mcp
         _ => .Missing

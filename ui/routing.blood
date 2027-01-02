@@ -1,14 +1,5 @@
 namespace dashboard
 
-/// 左右の行を半行単位の同じグリッド上に置く。接続ごとに終点を一つにまとめる。
-priv fn wire(mut v: web.View<Msg>, from_row: u64, to_row: u64, kind: str) {
-    let start = std.num.min(from_row, to_row)
-    let end = std.num.max(from_row, to_row)
-    let direction = if from_row == to_row { "flat" } else if from_row > to_row { "upward" } else { "downward" }
-    let wire_class = "wire start-$start end-$end $direction $kind"
-    v.span(.{ class: wire_class, decorative: true }) { mut _v => }
-}
-
 priv fn route_names(s: State, data: std.json.Value, models: [std.json.Value]) -> Vec<str> {
     let names: Vec<str> = []
     if s.by_task {
@@ -37,11 +28,9 @@ priv fn route_names(s: State, data: std.json.Value, models: [std.json.Value]) ->
 }
 
 priv fn selected_route(s: State, matched: [str]) -> str {
-    if s.offset >= matched.len() { return "" }
-    for i in s.offset..std.num.min(s.offset + 8, matched.len()) {
-        if s.selected == matched[i] { return s.selected.clone() }
-    }
-    matched[s.offset].clone()
+    if matched.is_empty() { return "" }
+    for name in matched { if name == s.selected { return name.clone() } }
+    matched[0].clone()
 }
 
 /// Keep the revision visible when the middle of an ASCII model ID is clipped.
@@ -77,88 +66,69 @@ priv fn route_map(mut v: web.View<Msg>, s: State, data: std.json.Value) {
                 }
             }
         }
-        filter_bar(mut v, s, matched.len(), 8)
+        v.field("route-filter", if s.by_task { "Filter tasks" } else { "Filter models" }, s.query,
+            .{ kind: .Search, class: "input", placeholder: if s.by_task { "Filter tasks or models" } else { "Filter by provider or model" }, autocomplete: "off" }
+        ) { move query => .Search(move query) }
     }
-    let page: Vec<str> = []
-    let destinations: Vec<str> = []
-    let steps: Vec<Vec<std.json.Value>> = []
-    for i in s.offset..std.num.min(s.offset + 8, matched.len()) {
-        let model = if s.by_task { text_of(find_row(aliases, "alias", matched[i]), "target_model") } else { matched[i].clone() }
-        page.push(model.clone())
-        let routes = rows(find_row(models, "model", model), "routes")
-        for j in 0..std.num.min(2, routes.len()) {
-            let id = text_of(routes[j], "connection_id")
-            if !destinations.contains(id) { destinations.push(id.clone()) }
-        }
-        steps.push(move routes)
+    if matched.is_empty() {
+        line(mut v, "p", if s.by_task && aliases.is_empty() { "Assign a task in Model Selector or add an alias in Routing settings." } else if models.is_empty() && s.query.is_empty() { "No catalog routes. Connect an account or add a model alias below." } else { "No matches. Try a different filter." }, "quiet")
+        return
     }
-    if page.is_empty() {
-        line(mut v, "p", if s.by_task && aliases.is_empty() { "Assign a task in Model Selector or add an alias in Routing settings." } else if models.is_empty() { "No catalog routes. Connect an account or add a model alias below." } else { "No matching models." }, "quiet")
-    } else {
-        let n = std.num.max(page.len(), destinations.len())
-        let left = n - page.len() + 1
-        let right = n - destinations.len() + 1
-        let selected_id = selected_route(s, matched)
-        v.div(.{ class: "map-labels" }) { mut v =>
-            line(mut v, "strong", if s.by_task { "Task" } else { "Model" })
-            line(mut v, "strong", "Connections")
-        }
-        v.div(.{ class: "route-map" }) { mut v =>
-            for i in 0..page.len() {
-                let model = page[i]
-                let pos = left + 2 * i
-                let name = matched[s.offset + i]
-                let current = name == selected_id
-                let selected = if current { "selected" } else { "" }
+    // One index per catalog. Build detailed routes only for the selected row.
+    let index: Map<str, u64> = Map.new()
+    for i in 0..models.len() { index.insert(text_of(models[i], "model"), i) }
+    let targets: Map<str, str> = Map.new()
+    for alias in aliases { targets.insert(text_of(alias, "alias"), text_of(alias, "target_model")) }
+    let selected = selected_route(s, matched)
+    let list_key = if s.by_task { "tasks-${s.query}" } else { "models-${s.query}" }
+    v.div(.{ class: "route-map" }) { mut v =>
+        v.div(.{ class: "route-list", key: list_key, role: "group", label: if s.by_task { "Tasks" } else { "Models" } }) { mut v =>
+            for name in matched {
+                let model = if s.by_task { targets.lookup(name) ?? "" } else { name.clone() }
+                let current = name == selected
                 let source_key = "model-$name"
-                let source_class = "btn source start-$pos $selected"
-                v.el("button", .{ key: source_key, class: source_class, label: name, title: model }) { mut v =>
+                let route = if index.lookup(model) is .Some(i) { models[i].clone() } else { std.json.Value.Null }
+                let primary = text_of(route, "primary")
+                v.el("button", .{ key: source_key, class: "btn source", label: name, title: model }) { mut v =>
                     v.attr("type", "button")
                     v.attr("aria-pressed", if current { "true" } else { "false" })
-                    v.attr("data-variant", "outline")
+                    v.attr("data-variant", "ghost")
                     v.on_click(.Inspect(name.clone()))
                     symbol(mut v, model_brand(model))
                     v.span { mut v =>
                         route_id(mut v, name)
-                        if s.by_task { line(mut v, "small", model) }
-                        else if steps[i].is_empty() { line(mut v, "small", "Unavailable") }
-                        else { line(mut v, "small", text_of(steps[i][0], "connection_id"), "mobile-destination") }
-                    }
-                }
-                if current {
-                    v.div(.{ class: "route-summary" }) { mut v =>
-                        line(mut v, "strong", model, "full-model")
-                        for (j, label) in [(0u64, "Primary"), (1u64, "Fallback")] {
-                            let value = if j < steps[i].len() { text_of(steps[i][j], "connection_id") } else { "None" }
-                            v.div(.{ class: if j == 0 { "legend" } else { "legend backup" } }) { mut v =>
-                                line(mut v, "small", label)
-                                line(mut v, "strong", value)
-                            }
-                        }
-                        action(mut v, "edit-route", "Edit route", .Edit("path", model.clone()), .{ variant: .Primary })
-                    }
-                }
-                for j in 0..std.num.min(2, steps[i].len()) {
-                    let id = text_of(steps[i][j], "connection_id")
-                    for k in 0..destinations.len() {
-                        if destinations[k] == id {
-                            let role = if j == 0 { "primary-link" } else { "backup" }
-                            wire(mut v, pos + 1, right + 2 * k + 1, "$role $selected")
-                        }
+                        line(mut v, "small", if s.by_task { model.clone() } else if primary.is_empty() { "Unavailable" } else { primary.clone() })
                     }
                 }
             }
-            for k in 0..destinations.len() {
-                let id = destinations[k]
+        }
+        let model = if s.by_task { targets.lookup(selected) ?? "" } else { selected.clone() }
+        let steps = rows(find_row(models, "model", model), "routes")
+        v.section(.{ class: "route-summary", label: "Selected route" }) { mut v =>
+            v.div(.{ class: "route-origin" }) { mut v =>
+                symbol(mut v, model_brand(model))
+                line(mut v, "h3", model)
+            }
+            for (j, label) in [(0u64, "Primary"), (1u64, "Fallback")] {
+                let id = if j < steps.len() { text_of(steps[j], "connection_id") } else { "" }
                 let account = find_row(accounts, "id", id)
-                let position = right + 2 * k
-                let destination_class = "destination start-$position"
-                v.div(.{ class: destination_class, title: id }) { mut v =>
-                    symbol(mut v, provider_brand(text_of(account, "provider")))
-                    route_id(mut v, id)
-                    let state = text_of(account, "state")
-                    line(mut v, "small", state, "state $state")
+                v.div(.{ class: if j == 0 { "destination" } else { "destination backup selected" } }) { mut v =>
+                    line(mut v, "small", label)
+                    if id.is_empty() { line(mut v, "span", if j == 0 { "Unavailable" } else { "None" }, "quiet") }
+                    else {
+                        v.div(.{ class: "route-target" }) { mut v =>
+                            symbol(mut v, provider_brand(text_of(account, "provider")))
+                            line(mut v, "strong", id)
+                            let state = text_of(account, "state")
+                            if !state.is_empty() { line(mut v, "small", state, "state $state") }
+                        }
+                        let upstream = text_of(steps[j], "upstream_model")
+                        if !upstream.is_empty() && upstream != model { line(mut v, "small", upstream) }
+                    }
                 }
+            }
+            action_bar(mut v) { mut v =>
+                action(mut v, "edit-route", "Edit route", .Edit("path", model.clone()), .{ variant: .Primary })
             }
         }
     }

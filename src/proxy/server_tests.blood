@@ -229,6 +229,24 @@ test "health, models and unknown paths" {
     }
 }
 
+test "models aliases v1 models without upstream or usage" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
+        let o = play(Scenario {
+            peers: chat_peers(["a"]), replies: []
+            requests: [
+                get("/v1/models"), get("/models"),
+                "GET /models HTTP/1.1\r\nhost: x\r\n\r\n",
+                post("/models", "{}"), get("/models/extra"),
+            ]
+        })?
+        assert body_of(o.answers[0]) == body_of(o.answers[1]) && body_of(o.answers[0]).contains("\"object\":\"model\"")
+        let codes: Vec<str> = []
+        for a in o.answers { codes.push(status_of(a)) }
+        assert std.text.join(codes, " ") == "200 200 401 405 404"
+        assert o.received.is_empty() && o.events.is_empty()
+    }
+}
+
 test "only issued keys open inference and only the proxy master key opens MCP" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         let requests: Vec<str> = []

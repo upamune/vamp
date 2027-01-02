@@ -42,7 +42,7 @@ priv fn line(mut v: web.View<Msg>, tag: str, label: str, class: str = "") {
 priv fn navigation(mut v: web.View<Msg>, s: State, busy: bool, mobile: bool = false) {
     v.el("nav", .{ key: if mobile { "mobile-nav" } else { "desktop-nav" }, class: "navigation", label: "Gateway" }) { mut v =>
         for (tab, icon) in [("Overview", "grid"), ("Model Selector", "cube"), ("Routing", "route"), ("Connections", "power"), ("API Keys", "key"), ("Usage", "bar"), ("Subscriptions", "layers")] {
-            let current = s.tab == tab
+            let current = if s.next_tab.is_empty() { s.tab == tab } else { s.next_tab == tab }
             v.el("button", .{ key: tab, class: "btn nav-item", disabled: busy && !mobile }) { mut v =>
                 v.attr("type", "button")
                 v.attr("data-variant", "ghost")
@@ -58,7 +58,12 @@ priv fn navigation(mut v: web.View<Msg>, s: State, busy: bool, mobile: bool = fa
                 v.text(if tab == "Routing" { "Routing" } else { tab.clone() })
             }
         }
-        v.el("a", .{ class: "passkeys" }) { mut v => v.attr("href", "/passkeys"); v.text("Passkeys") }
+        v.el("a", .{ class: "btn nav-item" }) { mut v =>
+            v.attr("href", "/passkeys")
+            v.attr("data-variant", "ghost")
+            symbol(mut v, "nav-passkey")
+            v.text("Passkeys")
+        }
         v.el("form", .{ class: "signout" }) { mut v =>
             v.attr("method", "post")
             v.attr("action", "/logout")
@@ -73,7 +78,7 @@ priv fn navigation(mut v: web.View<Msg>, s: State, busy: bool, mobile: bool = fa
 
 priv fn draw(s: State, mut v: web.View<Msg>) {
     let data = json(s.data)
-    let busy = !s.pending.is_empty()
+    let busy = !s.pending.is_empty() && !reading(s.pending)
     v.div(.{ class: "shell" }) { mut v =>
         v.el("aside", .{ class: "side" }) { mut v =>
             v.div(.{ class: "brand" }) { mut v =>
@@ -113,6 +118,7 @@ priv fn draw(s: State, mut v: web.View<Msg>) {
         }
         v.el("main", .{ class: "pane" }) { mut v =>
             v.div(.{ class: "page" }) { mut v =>
+                if !s.pending.is_empty() { v.attr("aria-busy", "true") }
                 v.div(.{ class: "heading" }) { mut v =>
                     if s.editor == "custom" {
                         line(mut v, "h1", if s.id.is_empty() { "Custom URL" } else { "Edit ${s.id}" }, "endpoint")
@@ -121,6 +127,9 @@ priv fn draw(s: State, mut v: web.View<Msg>) {
                         line(mut v, "h1", tab_title(s.tab))
                         if s.tab == "Overview" { line(mut v, "small", "${stamp(count(data, "at_ms"))} UTC", "clock") }
                         if s.tab == "Overview" { action(mut v, "refresh", "Refresh", .Refresh, .{ icon: "nav-refresh", disabled: busy }) }
+                        if s.tab == "Subscriptions" && s.editor.is_empty() {
+                            action(mut v, "discover", "Scan again", .Run("discover", "{}"), .{ icon: "nav-refresh", disabled: busy })
+                        }
                         if s.tab == "API Keys" && s.editor.is_empty() {
                             action(mut v, "new-key", "Create key", .Edit("new-key", ""), .{ icon: "nav-plus", variant: .Primary, disabled: busy })
                         }
@@ -135,7 +144,7 @@ priv fn draw(s: State, mut v: web.View<Msg>) {
                 }
                 v.div(.{ role: "status", class: "notice" }) { mut v =>
                     if !s.error.is_empty() { line(mut v, "strong", s.error, "danger") }
-                    else if busy { v.text("Updating") } else { v.text(s.notice) }
+                    else if !s.notice.is_empty() { v.text(s.notice) }
                 }
                 v.div(.{ key: s.tab }) { mut v =>
                     if s.editor == "custom" { custom_editor(mut v, s, data); return }
@@ -145,7 +154,7 @@ priv fn draw(s: State, mut v: web.View<Msg>) {
                         "Routing" => routing(mut v, s, data)
                         "API Keys" => key_view(mut v, s, data)
                         "Usage" => usage_view(mut v, s, data)
-                        "Subscriptions" => subscriptions(mut v, s)
+                        "Subscriptions" => subscriptions(mut v, s, data)
                         _ => overview(mut v, data)
                     }
                 }

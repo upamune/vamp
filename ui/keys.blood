@@ -58,14 +58,13 @@ priv fn key_view(mut v: web.View<Msg>, s: State, data: std.json.Value) {
         let models = scope_list(p, "models")
         let full = text_of(k, "all_models") == "true"
         let connections = if full { "All models" } else { scope_list(p, "connections") }
-        v.el("details", .{ key: id, class: "key-row compact-disclosure" }) { mut v =>
-            v.el("summary") { mut v =>
-                line(mut v, "span", id, "key-id")
-                line(mut v, "span", state, "state $state")
-                line(mut v, "span", connections, "key-conn")
-                line(mut v, "span", request_count(requests), "key-requests")
-                if denied > 0 { line(mut v, "span", "$denied denied", "key-denied") }
-            }
+        disclosure(mut v, id, "key-row", { mut v =>
+            line(mut v, "span", id, "key-id")
+            line(mut v, "span", state, "state $state")
+            line(mut v, "span", connections, "key-conn")
+            line(mut v, "span", request_count(requests), "key-requests")
+            if denied > 0 { line(mut v, "span", "$denied denied", "key-denied") }
+        }) { mut v =>
             v.div(.{ class: "key-body" }) { mut v =>
                 if full {
                     line(mut v, "span", "Scope", "key-label")
@@ -91,7 +90,7 @@ priv fn key_view(mut v: web.View<Msg>, s: State, data: std.json.Value) {
                 line(mut v, "span", stamp(expires), "mono key-value")
             }
             if state == "active" && !((s.editor == "revoke" || s.editor == "rotate") && s.id == id) {
-                v.div(.{ class: "key-actions" }) { mut v =>
+                action_bar(mut v) { mut v =>
                     action(mut v, "rotate", "Rotate", .Edit("rotate", id.clone()))
                     action(mut v, "revoke", "Revoke", .Edit("revoke", id.clone()), .{ variant: .Danger })
                 }

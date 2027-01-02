@@ -1,0 +1,12 @@
+{
+  "name": "vamp-paseo-plugins",
+  "private": true,
+  "workspaces": [
+    "vamp",
+    "deepseek-harness"
+  ],
+  "scripts": {
+    "typecheck": "npm run typecheck --workspaces",
+    "test": "node --test test.mjs"
+  }
+}

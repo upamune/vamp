@@ -38,6 +38,7 @@ test "local management guards the dashboard and reloads inference" {
             assert status(page) == "200" && vamp.proxy.header_of(page, "content-type").starts_with("text/html")
             assert page.contains("Sign in with a passkey") && !page.contains("Overview") && !page.contains("smart")
             assert page.contains("/assets/basecoat.min.css") && page.contains("/assets/vamp.css")
+            assert page.contains("/assets/pixel.svg") && page.contains("id='cancel'")
             let data = ui_call(s, "GET", "/api/ui/overview", "host: [::1]\r\n")
             assert status(data) == "200" && field(data, ["policy", "mode"]) == "smart"
             assert field(data, ["connections", "0", "state"]) == "paused"

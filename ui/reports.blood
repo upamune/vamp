@@ -20,8 +20,7 @@ priv fn routing(mut v: web.View<Msg>, s: State, data: std.json.Value) {
     }
     route_map(mut v, s, data)
     if s.editor == "path" { return }
-    v.el("details", .{ class: "compact-disclosure" }) { mut v =>
-        line(mut v, "summary", "Routing settings")
+    disclosure(mut v, "Routing settings", "", { mut v => v.text("Routing settings") }) { mut v =>
         let p = get(data, "policy")
         line(mut v, "h2", "Selection policy")
         form(mut v, "set_routing_policy", "Save policy") { mut v =>
@@ -170,42 +169,78 @@ priv fn meter(mut v: web.View<Msg>, label: str, used: f64) {
     }
 }
 
-priv fn subscriptions(mut v: web.View<Msg>, s: State) {
+priv fn subscriptions(mut v: web.View<Msg>, s: State, data: std.json.Value) {
     let result = json(s.result)
-    line(mut v, "h2", "Local CLI accounts")
-    line(mut v, "p", "Importing creates a connection or refreshes a previous import. Credentials stay in the local vault.")
-    let found = std.json.decode<Vec<str>>(s.result) ?? []
-    v.div(.{ class: "row" }) { mut v =>
-        action(mut v, "discover", "Scan again", .Run("discover", "{}"))
-        if result.is_array() && found.is_empty() { line(mut v, "small", "No local CLI accounts found.") }
-    }
-    for vendor in ["codex", "claude", "gemini"] {
-        if !found.contains(vendor) { continue }
-        v.div(.{ class: "vendor-line" }) { mut v =>
-            symbol(mut v, provider_brand(vendor))
-            action(mut v, vendor, "Import $vendor", .Run("import_cli_subscriptions", "{\"vendors\":[\"$vendor\"]}"))
+    let found = std.json.decode<Vec<str>>(s.discovery) ?? []
+    let credentials = rows(data, "credentials")
+    let results = rows(result, "results")
+    if s.editor == "login" {
+        let vendor = s.id
+        let name = if vendor == "codex" { "Codex" } else { "Gemini" }
+        v.section(.{ class: "login-flow" }) { mut v =>
+            v.div(.{ class: "row" }) { mut v =>
+                symbol(mut v, vendor)
+                line(mut v, "h2", "Sign in to $name")
+                action(mut v, "cancel", "Cancel", .Edit("", ""))
+            }
+            if get(result, "session_id").is_null() {
+                form(mut v, "start_subscription_login", "Continue") { mut v =>
+                    hidden(mut v, "vendor", vendor)
+                    input(mut v, "credential_ref", "Credential ID", "", "text", true, "$vendor-work")
+                    if vendor == "codex" {
+                        select_field(mut v, "method", "Sign in with") { mut v =>
+                            for (value, label) in [("browser", "Browser"), ("device", "Device code")] {
+                                v.el("option") { mut v => v.attr("value", value); v.text(label) }
+                            }
+                        }
+                    } else { hidden(mut v, "method", "browser") }
+                    line(mut v, "small", "Use a new ID or enter an existing one to replace its credentials.")
+                }
+                return
+            }
+            let code = text_of(result, "user_code")
+            let url = text_of(result, "url")
+            v.link(url) { mut v => v.attr("target", "_blank"); v.attr("rel", "noopener noreferrer"); v.text("Open $name sign-in") }
+            if !code.is_empty() { line(mut v, "h3", "Device code · $code") }
+            else { line(mut v, "p", "After approval, copy the full callback address from the browser, even if the page fails to load.") }
+            form(mut v, "complete_subscription_login", "Complete login") { mut v =>
+                hidden(mut v, "session_id", text_of(result, "session_id"))
+                if code.is_empty() { input(mut v, "callback_url", "Callback URL", "", "url") }
+            }
         }
+        return
     }
-    for item in rows(result, "results") {
-        line(mut v, "p", "${text_of(item, "vendor")} · ${text_of(item, "status")} ${text_of(item, "reason")}")
-    }
-    line(mut v, "h2", "Subscription login")
-    if !get(result, "session_id").is_null() {
-        let code = text_of(result, "user_code")
-        let url = text_of(result, "url")
-        v.link(url) { mut v => v.attr("target", "_blank"); v.attr("rel", "noopener noreferrer"); v.text(url) }
-        if !code.is_empty() { line(mut v, "h3", "Device code · $code") }
-        else { line(mut v, "p", "After approval, copy the full callback address from the browser, even if the page fails to load.") }
-        form(mut v, "complete_subscription_login", "Complete login") { mut v =>
-            hidden(mut v, "session_id", text_of(result, "session_id"))
-            if code.is_empty() { input(mut v, "callback_url", "Callback URL", "", "url") }
+    v.section(.{ class: "records" }) { mut v =>
+        for (vendor, name) in [("codex", "Codex"), ("claude", "Claude Code"), ("gemini", "Gemini CLI")] {
+            let detected = found.contains(vendor)
+            let imported = !find_row(credentials, "ref_id", "$vendor-import").is_null()
+            let item = find_row(results, "vendor", vendor)
+            let status = text_of(item, "status")
+            v.div(.{ class: "provider-row", key: vendor }) { mut v =>
+                symbol(mut v, vendor)
+                v.div(.{ class: "provider-info" }) { mut v =>
+                    line(mut v, "h3", name)
+                    if status == "failed" { line(mut v, "small", text_of(item, "reason"), "danger") }
+                    else if status == "not_found" { line(mut v, "small", "Account not found. Scan again.") }
+                    else if status == "imported" || imported { line(mut v, "small", "Imported as $vendor-import") }
+                    else if detected { line(mut v, "small", "CLI account found on the gateway") }
+                    else if vendor == "claude" { line(mut v, "code", "vamp login claude") }
+                    else { line(mut v, "small", if vendor == "codex" { "Browser or device code" } else { "Browser sign-in" }) }
+                }
+                if detected || vendor != "claude" {
+                    action_bar(mut v) { mut v =>
+                        if detected {
+                            let title = if imported || status == "imported" { "Refresh" } else { "Import" }
+                            let label = "$title $name"
+                            action(mut v, "import", title, .Run("import_cli_subscriptions", "{\"vendors\":[\"$vendor\"]}"), .{ label })
+                        }
+                        if vendor != "claude" {
+                            let label = "Sign in to $name"
+                            action(mut v, "login", "Sign in", .Edit("login", vendor.clone()), .{ label })
+                        }
+                    }
+                }
+            }
         }
-    } else {
-        form(mut v, "start_subscription_login", "Start login") { mut v =>
-            choose(mut v, "vendor", "Provider", ["codex", "gemini", "claude"])
-            choose(mut v, "method", "Login method", ["browser", "device"])
-            input(mut v, "credential_ref", "Credential ID")
-        }
-        line(mut v, "p", "Claude uses vamp login claude or a local CLI import. Device login requires provider support.", "quiet")
     }
 }

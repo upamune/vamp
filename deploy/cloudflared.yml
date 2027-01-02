@@ -3,7 +3,7 @@ tunnel: 00000000-0000-0000-0000-000000000000
 credentials-file: /etc/cloudflared/00000000-0000-0000-0000-000000000000.json
 ingress:
   - hostname: inference.example.com
-    path: '^/(v1/(models|chat/completions|responses|messages)|v1beta/models/[A-Za-z0-9._/~:-]+:(generateContent|streamGenerateContent))$'
+    path: '^/(models|v1/(models|chat/completions|responses|messages)|v1beta/models/[A-Za-z0-9._/~:-]+:(generateContent|streamGenerateContent))$'
     service: http://127.0.0.1:8788
     originRequest:
       httpHostHeader: vamp-inference.invalid

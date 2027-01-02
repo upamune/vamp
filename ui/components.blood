@@ -146,3 +146,20 @@ priv fn data_table(mut v: web.View<Msg>, label: str, body: (mut web.View<Msg>) -
         v.el("table", .{ class: "table", label }) { mut v => body(mut v) }
     }
 }
+
+priv fn disclosure(mut v: web.View<Msg>, id: str, kind: str, summary: (mut web.View<Msg>) -> (), body: (mut web.View<Msg>) -> ()) {
+    let classes = if kind.is_empty() { "compact-disclosure" } else { "$kind compact-disclosure" }
+    v.el("details", .{ key: id, class: classes }) { mut v =>
+        v.el("summary") { mut v => summary(mut v) }
+        v.div(.{ class: "disclosure-body" }) { mut v => body(mut v) }
+    }
+}
+
+priv fn action_bar(mut v: web.View<Msg>, body: (mut web.View<Msg>) -> ()) {
+    v.div(.{ class: "action-bar" }) { mut v => body(mut v) }
+}
+
+priv fn fact(mut v: web.View<Msg>, label: str, value: str) {
+    line(mut v, "dt", label)
+    line(mut v, "dd", value)
+}

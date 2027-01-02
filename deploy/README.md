@@ -86,7 +86,7 @@ unset key
 After a future HTTPS rollout, an OpenAI-compatible custom URL client would use `https://inference.example.com/v1`, model `lab/org/fast` and the issued key. Clients that append `/v1` themselves need just the origin. Never give a client an upstream secret, a tunnel credential or a gateway management token.
 
 - Use one header only, `Authorization: Bearer …`, `x-api-key` or `x-goog-api-key`. Browser Origin headers, compressed requests, query credentials and the proxy master key are refused.
-- `GET /v1/models` lists allowed catalog IDs. A listing does not guarantee a route is currently available.
+- `GET /models` and `GET /v1/models` list allowed catalog IDs. A listing does not guarantee a route is currently available.
 - `POST /v1/chat/completions`, `/v1/responses`, `/v1/messages` and `/v1beta/models/{model}:generateContent` accept JSON. Gemini streaming uses `:streamGenerateContent?alt=sse`. No other query is supported.
 - Request limits are 2 MiB, 15 seconds to receive and a maximum explicit output of 65,536 tokens. Use a single generation and simple text or local function calls. Only a subset of SDK options is supported. The Claude CLI bridge is disabled for these keys.
 
@@ -128,4 +128,4 @@ cloudflared tunnel --config deploy/cloudflared.yml ingress rule https://inferenc
 
 Keep the admin rule out of your tunnel unless you need the dashboard remotely. First create a [self-hosted Access application](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/self-hosted-public-app/) for the entire admin hostname with an explicit Allow policy for the owner. Do not add a bypass. Configure HTTPS only, disable caching and replace the example hostname, team slug and application audience in the [tunnel configuration](cloudflared.yml). The connector must [verify the Access token](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/configure-tunnels/origin-parameters/#access) before proxying. Keep the Host override and the final 404. Set `VAMP_UI_ORIGIN=https://admin.example.com` to the exact public origin on the gateway. This rule excludes MCP and inference.
 
-Before publishing DNS, verify the rule for the root, the static assets and the UI API. Check that `/mcp` and `/v1/models` both hit the final 404 on the admin hostname. Test rejection without Access and without a vamp session separately.
+Before publishing DNS, verify the rule for the root, the static assets and the UI API. Check that `/mcp`, `/models` and `/v1/models` hit the final 404 on the admin hostname. Test rejection without Access and without a vamp session separately.
