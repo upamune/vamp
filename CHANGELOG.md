@@ -2,6 +2,15 @@
 
 ## [v0.1.5](https://github.com/upamune/vamp/compare/v0.1.4...v0.1.5) - 2027-01-02
 
+### Encrypted service credentials
+
+- Use [systemd Credentials](https://github.com/upamune/vamp/blob/v0.1.5/deploy/README.md#encrypted-credentials-for-the-user-service) to protect the vault key and admin key across unattended restarts. The release includes the optional user service drop-in.
+- The CLI can read keys from the running user service. If managed credentials are unavailable, vamp stops without generating replacements or using old plaintext keys.
+
+### DeepSeek routing demo
+
+- The [interactive diagram](https://upamune.github.io/vamp/#routing) now shows the active route on a 3D router. The bat keeps typing while either subscription is available. Narrow screens stack the diagram vertically.
+
 ## [v0.1.4](https://github.com/upamune/vamp/compare/v0.1.3...v0.1.4) - 2027-01-02
 
 ### Simpler startup
