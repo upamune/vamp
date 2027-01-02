@@ -23,6 +23,17 @@ pub const NEXUS_MODELS: [str; 20] = [
     "fireworks/glm-flash-latest", "fireworks/kimi-latest", "fireworks/kimi-fast-latest", "fireworks/minimax-latest",
 ]
 
+/// https://docs.fireworks.ai/serverless/serverless-modes#flex
+/// Flex は明示的なモデル選択に限定し、上流にはルーターの完全な ID を渡す。
+pub const NEXUS_FLEX_MODELS: [str; 6] = [
+    "fireworks/deepseek-v4p1-flash-1214-flex",
+    "fireworks/deepseek-v4p1-flash-1017-flex",
+    "fireworks/glm-5p3-flex",
+    "fireworks/glm-5p3-flash-flex",
+    "fireworks/kimi-k3p1-pro-flex",
+    "fireworks/kimi-k3p2-flash-flex",
+]
+
 /// https://app.routerplus.com/docs/pricing
 pub const PASS_MODEL: str = "routerplus/deepseek-v4.1-flash-1214"
 pub const PASS_UPSTREAM: str = "deepseek/deepseek-v4.1-flash-1214"

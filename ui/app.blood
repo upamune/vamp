@@ -1,7 +1,6 @@
 /// SSR とブラウザーで同じ初期値を使う。API の結果はマスク済みの JSON のまま保持する。
 namespace dashboard
 
-@derive(web.Wire)
 pub struct State {
     pub data: str
     pub tab: str = "Overview"
@@ -17,6 +16,7 @@ pub struct State {
     pub result: str = ""
     pub period: str = "today"
     pub group: str = "connection"
+    pub saved_key: bool = false
     pub discovery: str = ""
     pub next_tab: str = ""
     pub inflight: Option<web.RequestId> = .None
@@ -31,6 +31,7 @@ pub enum Msg {
     Scope(bool)
     Inspect(str)
     Search(str)
+    SavedKey(bool)
     Page(u64)
     AliasPage(u64)
     Run(str, str)
@@ -39,11 +40,11 @@ pub enum Msg {
     Reply(web.RequestId, Result<web.Response, web.NetError>)
 }
 
-pub fn page(data: str) -> Vec<u8> {
+pub fn page(data: str, boot_url: str) -> Vec<u8> {
     web.page_bytes(web.Head {
-        title: "vamp · Gateway", icon: "/assets/pixel.svg", color_scheme: "light dark", noindex: true
-        styles: ["/assets/basecoat.min.css", "/assets/vamp.css"], more: [web.Head.Tag.script("/assets/blood-boot.min.js")]
-    }) { mut v => v.mount(app().with(data.clone()), .{ src: "/assets/vamp_ui.wasm" }) }
+        title: "vamp · Gateway", icon: "/admin/assets/pixel.svg", color_scheme: "light dark", noindex: true
+        styles: ["/admin/assets/basecoat.min.css", "/admin/assets/vamp.css"], more: [web.Head.Tag.script(boot_url)]
+    }) { mut v => v.mount(app().with(data.clone()), src: "/admin/assets/vamp_ui.wasm") }
 }
 
 pub fn app() -> web.App<State, Msg, str> {
@@ -60,7 +61,7 @@ priv fn listen(s: State, mut sub: web.Subs<Msg>) {
 priv fn request(mut s: State, mut c: web.Cmds<Msg>, name: str, args: str) {
     s.pending = name.clone()
     s.error = ""
-    let url = "/api/ui/$name"
+    let url = "/admin/api/ui/$name"
     let r = if name == "overview" { web.Request.get(url) } else {
         web.Request.post(url, .Json(args.clone())).with_header("X-Vamp-UI", "1")
     }
@@ -74,6 +75,7 @@ priv fn usage(mut s: State, mut c: web.Cmds<Msg>) {
 
 priv fn enter_tab(mut s: State, tab: str) {
     s.tab = tab.clone()
+    s.saved_key = false
     s.alias_query = ""
     s.alias_offset = 0
     s.selected = ""
@@ -127,7 +129,9 @@ priv fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
             s.notice = ""
         }
         .Page(offset) => { s.selected = ""; s.offset = offset; s.editor = ""; s.id = ""; s.notice = ""; s.error = "" }
+        .SavedKey(saved) => { s.saved_key = saved; s.error = "" }
         .Edit(editor, id) => {
+            s.saved_key = false
             s.editor = move editor
             s.id = move id
             if s.editor == "dry" {
@@ -182,6 +186,16 @@ priv fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
                 return
             }
             let body = encode_form(form) ?? { s.error = "Check the numeric fields."; return }
+            // Never retain a pasted secret in State or include it in the generic serializer.
+            if name == "add_custom_url" && form.get("api_key") is .Some(key) && !key.is_empty() {
+                let w = std.json.Writer.new()
+                w.object { mut w =>
+                    w.field("connection", json(body))
+                    w.field_str("api_key", key)
+                }
+                request(mut s, mut c, "add_custom_url_with_key", w.finish())
+                return
+            }
             request(mut s, mut c, name, body)
         }
         .Refresh => request(mut s, mut c, "overview", "")
@@ -220,7 +234,7 @@ priv fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
                 }
                 "import_cli_subscriptions" => { s.result = move body; request(mut s, mut c, "overview", "") }
                 _ => {
-                    if action == "add_custom_url" || action == "edit_custom_url" { s.query = ""; s.offset = 0; s.by_task = false; s.selected = "" }
+                    if action == "add_custom_url" || action == "add_custom_url_with_key" || action == "edit_custom_url" { s.query = ""; s.offset = 0; s.by_task = false; s.selected = "" }
                     if action == "remove_model_alias" || action == "change_top" { s.offset = 0 }
                     if action == "remove_model_alias" || action == "set_model_alias" || action == "set_feature" { s.alias_offset = 0 }
                     s.notice = "Changes saved."

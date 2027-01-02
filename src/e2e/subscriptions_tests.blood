@@ -56,3 +56,23 @@ test "a Pass quota error and cooldown cannot spill into a paid connection" {
         }?
     }
 }
+
+test "Nexus flex models use router ids and reject unknown flex and spot" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
+        with_gateway(Plan { key_plans: [.FireworksNexus], upstreams: [[vamp.proxy.reply(200, CHAT_ANSWER) for _ in vamp.core.NEXUS_FLEX_MODELS]] }) { s, mocks, _ =>
+            for model in vamp.core.NEXUS_FLEX_MODELS {
+                assert vamp.proxy.status_of(ask(s, CHAT, CHAT_ASK.replace("test/m1", model))) == "200"
+            }
+            let sent = mocks[0].requests()
+            assert sent.len() == 6
+            for i in 0..sent.len() {
+                let model = vamp.core.NEXUS_FLEX_MODELS[i]
+                assert sent[i].starts_with("POST /inference/v1/chat/completions HTTP/1.1\r\n")
+                assert vamp.proxy.header_of(sent[i], "authorization") == "Bearer ${key_of(0)}"
+                assert text_at(vamp.proxy.body_of(sent[i]), "model") == model.replace("fireworks/", "accounts/fireworks/routers/")
+            }
+            assert vamp.proxy.status_of(ask(s, CHAT, CHAT_ASK.replace("test/m1", "fireworks/unknown-flex"))) == "404"
+            assert vamp.proxy.status_of(ask(s, CHAT, CHAT_ASK.replace("test/m1", "fireworks/glm-5p3-spot"))) == "404"
+        }?
+    }
+}

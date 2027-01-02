@@ -18,7 +18,7 @@ pub fn ToolState.has_master(t: ToolState, req: http.Request) -> bool {
 
 priv fn admin_id(lines: [u8]) -> str {
     let .One(cookies) = find_header(lines, "cookie") else { return "" }
-    http.Cookie.get(cookies, "vamp_session") ?? ""
+    http.Cookie.get(cookies, "vamp_admin_session") ?? ""
 }
 
 priv fn signed_in(t: ToolState, req: http.Request, origin: str, now: u64) -> bool needs { sql.Db } {
@@ -31,12 +31,12 @@ priv fn signed_in(t: ToolState, req: http.Request, origin: str, now: u64) -> boo
 
 priv fn login_page(mut socket: http.Socket, enrolled: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let controls = if enrolled {
-        "<button class='btn' id='add'>Add a passkey</button><a href='/'>Back to dashboard</a>"
+        "<button class='btn' id='add'>Add a passkey</button><a href='/admin/'>Back to dashboard</a>"
     } else {
         "<button class='btn' id='signin'>Sign in with a passkey</button><details><summary>Register a passkey</summary><p>Run <code>vamp passkey add</code> on the gateway. The code expires in five minutes.</p><form id='enroll'><label>Enrollment code<input class='input' id='code' type='password' autocomplete='one-time-code' placeholder='XXXX-XXXX-XXXX-XXXX' required></label><button class='btn' id='add'>Register passkey</button></form></details>"
     }
     let title = if enrolled { "Passkeys" } else { "Sign in to vamp" }
-    let page = "<!doctype html><html lang='en'><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>$title</title><link rel='icon' type='image/svg+xml' href='/assets/pixel.svg'><link rel='stylesheet' href='/assets/basecoat.min.css'><link rel='stylesheet' href='/assets/vamp.css'><script defer src='/assets/passkey.js'></script><main class='login'><img src='/assets/mark.svg' width='52' height='34' alt='vamp'><h1>$title</h1>$controls<p role='status' id='result'></p><button id='cancel' hidden>Cancel</button></main></html>"
+    let page = "<!doctype html><html lang='en'><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>$title</title><link rel='icon' type='image/svg+xml' href='/admin/assets/pixel.svg'><link rel='stylesheet' href='/admin/assets/basecoat.min.css'><link rel='stylesheet' href='/admin/assets/vamp.css'><script defer src='/admin/assets/passkey.js'></script><main class='login'><img src='/admin/assets/mark.svg' width='52' height='34' alt='vamp'><h1>$title</h1>$controls<p role='status' id='result'></p><button id='cancel' hidden>Cancel</button></main></html>"
     ui_reply(mut socket, 200, "text/html; charset=utf-8", page)
 }
 
@@ -101,8 +101,8 @@ priv fn passkey(t: ToolState, req: http.Request, origin: str, authenticated: boo
 }
 
 priv fn session_reply(mut socket: http.Socket, id: str, remote: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
-    let cookie = http.Cookie.format("vamp_session", id, http.CookieOptions {
-        secure: remote, same_site: .Strict, max_age: .Some(if id.is_empty() { 0 } else { SESSION_TTL_MS / 1000 })
+    let cookie = http.Cookie.format("vamp_admin_session", id, http.CookieOptions {
+        path: "/admin", secure: remote, same_site: .Strict, max_age: .Some(if id.is_empty() { 0 } else { SESSION_TTL_MS / 1000 })
     }) ?? return ui_error(mut socket, 500, "Cannot set session.")
     ui_reply(mut socket, if id.is_empty() { 303 } else { 200 }, "application/json", b"{}", cookie)
 }

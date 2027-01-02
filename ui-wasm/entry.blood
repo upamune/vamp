@@ -2,5 +2,5 @@ namespace vamp_ui
 
 @export("bw_call")
 pub fn bw_call(op: u32, h: u64, arg: u32, input: [u8], mut out: [u8]) -> u64 {
-    web.host.dispatch(dashboard.app(), op, h, arg, input, mut out)
+    web.host.dispatch_prod(dashboard.app(), op, h, arg, input, mut out)
 }

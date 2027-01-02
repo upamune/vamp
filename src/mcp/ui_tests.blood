@@ -13,7 +13,7 @@ priv fn ui_call(s: Site, method: str, path: str, headers: str, body: str = "") -
 }
 
 priv fn ui_action(s: Site, action: str, args: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
-    let reply = ui_call(s, "POST", "/api/ui/$action", "$LOCAL_UI$JSON_UI", args)
+    let reply = ui_call(s, "POST", "/admin/api/ui/$action", "$LOCAL_UI$JSON_UI", args)
     assert status(reply) == "200"
     vamp.proxy.body_of(reply)
 }
@@ -34,12 +34,12 @@ test "local management guards the dashboard and reloads inference" {
             assert json_field(why, ["routes", "0", "upstream_model"]) == "up-a"
             assert !json_field(why, ["excluded", "0", "reason"]).is_empty()
             assert json_field(ui_action(s, "get_usage", "{\"period\":\"today\"}"), ["total", "requests"]) == "3"
-            let page = ui_call(s, "GET", "/", LOCAL_UI)
+            let page = ui_call(s, "GET", "/admin/", LOCAL_UI)
             assert status(page) == "200" && vamp.proxy.header_of(page, "content-type").starts_with("text/html")
             assert page.contains("Sign in with a passkey") && !page.contains("Overview") && !page.contains("smart")
-            assert page.contains("/assets/basecoat.min.css") && page.contains("/assets/vamp.css")
-            assert page.contains("/assets/pixel.svg") && page.contains("id='cancel'")
-            let data = ui_call(s, "GET", "/api/ui/overview", "host: [::1]\r\n")
+            assert page.contains("/admin/assets/basecoat.min.css") && page.contains("/admin/assets/vamp.css")
+            assert page.contains("/admin/assets/pixel.svg") && page.contains("id='cancel'")
+            let data = ui_call(s, "GET", "/admin/api/ui/overview", "host: [::1]\r\n")
             assert status(data) == "200" && field(data, ["policy", "mode"]) == "smart"
             assert field(data, ["connections", "0", "state"]) == "paused"
             assert field(data, ["requests", "0", "model"]) == "test/m1"
@@ -50,12 +50,23 @@ test "local management guards the dashboard and reloads inference" {
 test "UI rejects non-local and ambiguous sources, simple writes and secret fields" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         with_site([]) { s =>
-            for path in ["/", "/api/ui/overview", "/assets/vamp.css", "/assets/basecoat.min.css", "/assets/deepseek.svg"] {
+            for path in ["/", "/api/ui/overview", "/assets/vamp.css", "/passkeys", "/logout", "/adminx"] {
+                for method in ["GET", "POST"] {
+                    let reply = ui_call(s, method, path, "$LOCAL_UI$JSON_UI")
+                    assert status(reply) == "404" && vamp.proxy.header_of(reply, "location").is_empty()
+                }
+            }
+            assert status(ui_call(s, "GET", "/admin", LOCAL_UI)) == "200"
+            let boot = ui_call(s, "GET", web.runtime.boot_url("/admin/assets"), LOCAL_UI)
+            assert status(boot) == "200" && boot.contains(web.runtime.NET_HASHED_NAME)
+            assert status(ui_call(s, "GET", web.runtime.net_url("/admin/assets"), LOCAL_UI)) == "200"
+            assert status(ui_call(s, "GET", web.runtime.boot_url("/admin/assets", false), LOCAL_UI)) == "404"
+            for path in ["/admin", "/admin/", "/admin/api/ui/overview", "/admin/assets/vamp.css", "/admin/assets/basecoat.min.css", "/admin/assets/deepseek.svg"] {
                 for headers in ["host: evil.test\r\n", "host: localhost\r\norigin: http://evil.test\r\n", "host: localhost\r\norigin: null\r\n", "${LOCAL_UI}origin: http://localhost\r\n"] {
                     assert status(ui_call(s, "GET", path, headers)) == "403"
                 }
             }
-            let path = "/api/ui/set_routing_policy"
+            let path = "/admin/api/ui/set_routing_policy"
             let body = "{\"mode\":\"least-used\"}"
             for method in ["POST", "PUT", "DELETE"] {
                 for headers in ["content-type: application/json\r\n", "${JSON_UI}sec-fetch-site: cross-site\r\n", "${JSON_UI}sec-fetch-site: same-site\r\n", "${JSON_UI}x-vamp-ui: 1\r\n"] {
@@ -66,7 +77,7 @@ test "UI rejects non-local and ambiguous sources, simple writes and secret field
             for args in ["{\"api_key\":\"$DUMMY_SECRET\"}", "{\"access_token\":\"dummy-oauth-access\",\"refresh_token\":\"dummy-oauth-refresh\"}", "{\"$ADMIN\":\"$VAULT_KEY\"}", "{\"messages\":[{\"content\":\"private-prompt\"}]}"] {
                 assert status(ui_call(s, "POST", path, "$LOCAL_UI$JSON_UI", args)) == "400"
             }
-            assert field(ui_call(s, "GET", "/api/ui/overview", LOCAL_UI), ["policy", "mode"]) == "order"
+            assert field(ui_call(s, "GET", "/admin/api/ui/overview", LOCAL_UI), ["policy", "mode"]) == "order"
         }?
     }
 }
@@ -106,9 +117,9 @@ test "local UI manages aliases through the same origin guard with master auth" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         with_site([]) { s =>
             let args = r#"{"alias":"My model","target_model":"test/m1"}"#
-            assert status(ui_call(s, "POST", "/api/ui/set_model_alias", LOCAL_UI, args)) == "403"
+            assert status(ui_call(s, "POST", "/admin/api/ui/set_model_alias", LOCAL_UI, args)) == "403"
             assert json_field(ui_action(s, "set_model_alias", args), ["alias"]) == "My model"
-            let overview_reply = ui_call(s, "GET", "/api/ui/overview", LOCAL_UI)
+            let overview_reply = ui_call(s, "GET", "/admin/api/ui/overview", LOCAL_UI)
             assert field(overview_reply, ["aliases", "0", "target_model"]) == "test/m1"
             assert json_field(ui_action(s, "explain_route", r#"{"model":"My model"}"#), ["primary"]) == "a"
             let _ = ui_action(s, "remove_model_alias", r#"{"alias":"My model"}"#)
@@ -122,8 +133,8 @@ test "selector ordering and model routes apply to inference and reset to automat
         with_site([vamp.proxy.reply(200, PONG) for _ in 0..3]) { s =>
             let pin = "{\"action\":\"pin\",\"model\":\"test/m1\"}"
             let path = "{\"model\":\"test/m1\",\"first\":\"b\",\"first_model\":\"test/m1\",\"second\":\"a\",\"second_model\":\"test/m1\"}"
-            assert status(ui_call(s, "POST", "/api/ui/save_path", LOCAL_UI, path)) == "403"
-            assert status(ui_call(s, "POST", "/api/ui/save_path", "$LOCAL_UI$JSON_UI", path.replace("test/m1", "bad/model"))) == "400"
+            assert status(ui_call(s, "POST", "/admin/api/ui/save_path", LOCAL_UI, path)) == "403"
+            assert status(ui_call(s, "POST", "/admin/api/ui/save_path", "$LOCAL_UI$JSON_UI", path.replace("test/m1", "bad/model"))) == "400"
             let _ = ui_action(s, "change_top", pin)
             let _ = ui_action(s, "change_top", pin.replace("test/m1", "openai/gpt-6.2-sol"))
             let _ = ui_action(s, "change_top", pin.replace("pin", "down"))
@@ -132,7 +143,7 @@ test "selector ordering and model routes apply to inference and reset to automat
             let _ = ui_action(s, "set_feature", "{\"alias\":\"default\",\"target_model\":\"test/m1\",\"effort\":\"high\"}")
             let _ = ui_action(s, "save_path", path)
             assert who_answers(s) == "b"
-            let data = ui_call(s, "GET", "/api/ui/overview", LOCAL_UI)
+            let data = ui_call(s, "GET", "/admin/api/ui/overview", LOCAL_UI)
             assert field(data, ["features", "0", "effort"]) == "high"
             assert field(data, ["pins", "0", "effort"]) == "low" && field(data, ["paths", "0", "first"]) == "b"
             let catalog = ui_call(s, "GET", "/v1/models", "host: 127.0.0.1\r\nauthorization: Bearer $CLIENT\r\n")
@@ -140,7 +151,7 @@ test "selector ordering and model routes apply to inference and reset to automat
             let why = ui_action(s, "explain_route", "{\"model\":\"default\"}")
             assert json_field(why, ["routes", "0", "connection_id"]) == "b"
             assert json_field(why, ["routes", "1", "connection_id"]) == "a"
-            assert status(ui_call(s, "POST", "/api/ui/remove_connection", "$LOCAL_UI$JSON_UI", "{\"id\":\"b\"}")) == "400"
+            assert status(ui_call(s, "POST", "/admin/api/ui/remove_connection", "$LOCAL_UI$JSON_UI", "{\"id\":\"b\"}")) == "400"
             let _ = ui_action(s, "clear_path", "{\"model\":\"test/m1\"}")
             let _ = ui_action(s, "change_top", pin.replace("pin", "unpin"))
             assert who_answers(s) == "a"
@@ -152,7 +163,7 @@ test "custom URL connects a loopback mock and publishes only its configured upst
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         with_site([vamp.proxy.reply(200, PONG)]) { s =>
             let args = "{\"id\":\"lab\",\"protocol\":\"openai-chat\",\"billing\":\"free\",\"base_url\":\"http://127.0.0.1:${s.upstream}/gateway/v1\",\"models\":\"org/fast\\r\\n small:8b\"}"
-            let action = "/api/ui/add_custom_url"
+            let action = "/admin/api/ui/add_custom_url"
             assert status(ui_call(s, "POST", action, LOCAL_UI, args)) == "403"
             for bad in ["169.254.169.254", "127.0.0.1.test", "10.1.2.3", "localhost", "api.example.test"] {
                 assert status(ui_call(s, "POST", action, "$LOCAL_UI$JSON_UI", args.replace("127.0.0.1", bad))) == "400"
@@ -189,13 +200,13 @@ test "custom URL binds the registered key and rejects other origins or unexpecte
                 args.replace("/v1", "/v1?k=1"), args.replace("/v1", "/v1#frag"), args.replace("https:", "http:"),
                 args.replace("\"credential_ref\"", "\"allow_private_host\":true,\"credential_ref\""), args.replace("credential_ref", "api_key")
             ] {
-                assert status(ui_call(s, "POST", "/api/ui/add_custom_url", "$LOCAL_UI$JSON_UI", bad)) == "400"
+                assert status(ui_call(s, "POST", "/admin/api/ui/add_custom_url", "$LOCAL_UI$JSON_UI", bad)) == "400"
             }
             let result = ui_action(s, "add_custom_url", args)
             assert json_field(result, ["connection", "provider"]) == "openai"
             assert json_field(result, ["connection", "allow_private_host"]) == "false"
             assert ui_action(s, "get_routing_graph", "{}").contains("openai/two")
-            assert status(ui_call(s, "POST", "/api/ui/edit_custom_url", "$LOCAL_UI$JSON_UI", args.replace("api.example.test", "other.test"))) == "400"
+            assert status(ui_call(s, "POST", "/admin/api/ui/edit_custom_url", "$LOCAL_UI$JSON_UI", args.replace("api.example.test", "other.test"))) == "400"
         }?
     }
 }
@@ -203,19 +214,19 @@ test "custom URL binds the registered key and rejects other origins or unexpecte
 test "browser sign-in cannot be replaced by a master key, inference key or registration alone" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         with_site([]) { s =>
-            for extra in ["", "authorization: Bearer $CLIENT\r\n", "cookie: vamp_session=invalid\r\n"] {
-                let req = "GET /api/ui/overview HTTP/1.1\r\n$LOCAL_UI$extra\r\n"
+            for extra in ["", "authorization: Bearer $CLIENT\r\n", "cookie: vamp_admin_session=invalid\r\n"] {
+                let req = "GET /admin/api/ui/overview HTTP/1.1\r\n$LOCAL_UI$extra\r\n"
                 assert status(vamp.proxy.call(s.port, req)) == "401"
             }
-            let page = ui_call(s, "GET", "/", LOCAL_UI)
+            let page = ui_call(s, "GET", "/admin/", LOCAL_UI)
             assert page.contains("Sign in with a passkey") && !page.contains("username") && !page.contains("Overview")
-            assert status(ui_call(s, "POST", "/passkeys", "$LOCAL_UI$JSON_UI", "{\"action\":\"register\"}")) == "403"
-            let start = ui_call(s, "POST", "/passkeys", "$LOCAL_UI$JSON_UI", "{\"action\":\"login\"}")
+            assert status(ui_call(s, "POST", "/admin/passkeys", "$LOCAL_UI$JSON_UI", "{\"action\":\"register\"}")) == "403"
+            let start = ui_call(s, "POST", "/admin/passkeys", "$LOCAL_UI$JSON_UI", "{\"action\":\"login\"}")
             let challenge = field(start, ["challenge"])
             assert challenge.len() == 43
             let finish = "{\"action\":\"finish\",\"challenge\":\"$challenge\"}"
-            let first = ui_call(s, "POST", "/passkeys", "$LOCAL_UI$JSON_UI", finish)
-            let again = ui_call(s, "POST", "/passkeys", "$LOCAL_UI$JSON_UI", finish)
+            let first = ui_call(s, "POST", "/admin/passkeys", "$LOCAL_UI$JSON_UI", finish)
+            let again = ui_call(s, "POST", "/admin/passkeys", "$LOCAL_UI$JSON_UI", finish)
             assert status(first) == "403" && status(again) == "403" && again.contains("Start again")
         }?
     }
@@ -230,4 +241,25 @@ test "WebAuthn binds the challenge, ceremony and exact origin" {
     assert !client_matches(data, "abc", "http://localhost:8788", false)?
     assert !client_matches(data.replace("false", "true"), "abc", origin, false)?
     assert !(client_matches(data.replace("false", "false,\"challenge\":\"abc\""), "abc", origin, false) ?? false)
+}
+
+test "custom URL with key masks the credential under its connection ID and rejects duplicates" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
+        with_site([]) { s =>
+            let args = "{\"connection\":{\"id\":\"cloud\",\"base_url\":\"https://api.example.test/v1\",\"billing\":\"paid\",\"protocol\":\"openai-responses\",\"models\":\"one,two\"},\"api_key\":\"$DUMMY_SECRET\"}"
+            let action = "/admin/api/ui/add_custom_url_with_key"
+            assert status(ui_call(s, "POST", action, LOCAL_UI, args)) == "403"
+            for bad in [args.replace("https:", "http:"), args.replace(DUMMY_SECRET, "bad key"), args.replace(DUMMY_SECRET, "x".repeat(513)), args.replace("\"models\":", "\"credential_ref\":\"key-1\",\"models\":")] {
+                assert status(ui_call(s, "POST", action, "$LOCAL_UI$JSON_UI", bad)) == "400"
+            }
+            let added = ui_action(s, "add_custom_url_with_key", args)
+            assert json_field(added, ["connection", "id"]) == "cloud"
+            assert json_field(added, ["connection", "credential", "ref_id"]) == "cloud"
+            assert json_field(added, ["connection", "credential", "kind"]) == "api_key"
+            assert json_field(added, ["connection", "credential", "preview"]) == "sk-****6789"
+            assert !added.contains(DUMMY_SECRET)
+            assert status(ui_call(s, "POST", action, "$LOCAL_UI$JSON_UI", args)) == "400"
+            assert !ui_action(s, "list_connections", "{}").contains(DUMMY_SECRET)
+        }?
+    }
 }

@@ -26,8 +26,8 @@
 
 ### 管理 Web UI（ユーザー承認済みの追加範囲）
 
-- `vamp serve` の `/` と `/api/ui/*` はループバック専用で、管理者認証を必須とする。`/v1/*` の推論用認証と `/mcp` の管理用認証は独立して維持する。
-- [blood-web の pkg/web](https://github.com/anomalyco/blood-web/tree/7455e0ebf55a8fe4691380ed100dc1eef2054687/pkg/web) の Tier 2 を使う。`ui/` の同じビューから `web.page_bytes` と `View.mount` で HTML を生成し、ブラウザーで WASM が引き継ぐ。`ui-wasm/` だけが `bw_call` のエクスポートを宣言する。JS は同じコミットの公式配布物だけを使う。
+- `vamp serve` の `/admin/` と `/admin/api/ui/*` はループバック専用で、管理者認証を必須とする。`/v1/*` の推論用認証と `/mcp` の管理用認証は独立して維持する。
+- [blood-web の pkg/web](https://github.com/anomalyco/blood-web/tree/0b4820770c07a131d49128dc3cd8c3894ae253cb/pkg/web) の Tier 2 を使う。`ui/` の同じビューから `web.page_bytes` と `View.mount` で HTML を生成し、ブラウザーで WASM が引き継ぐ。`ui-wasm/` だけが `bw_call` のエクスポートを宣言する。JS は同じコミットの公式配布物だけを使う。
 - UI の全経路で Host と、指定があれば Origin を検査する。操作は JSON の POST に限定し、`X-Vamp-UI: 1` がない場合や、別のサイトや同じサイト内の別オリジンからの fetch を拒否する。同じマシンのプロセスには管理権限があるため、共有環境や転送経由では使わない。
 - 認証情報は登録済みの ID で選ぶ。接続、経路、使用量、上限、疎通確認、CLI 取り込み、購読ログインは MCP と同じ処理を使う。監査ログの操作元は `ui`。会話本文は取得・保存しない。
 

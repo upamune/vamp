@@ -596,7 +596,10 @@ priv fn RoutingTable.additional_models(t: RoutingTable) -> Vec<str> {
             .Standard => {}
         }
     }
-    if nexus { for id in NEXUS_MODELS { ids.push(id.clone()) } }
+    if nexus {
+        for id in NEXUS_MODELS { ids.push(id.clone()) }
+        for id in NEXUS_FLEX_MODELS { ids.push(id.clone()) }
+    }
     if pass { ids.push(PASS_MODEL.clone()) }
     ids
 }

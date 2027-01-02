@@ -85,7 +85,7 @@ If that command fails, isolation is enforced.
 
 [View the dashboard with sample data](https://upamune.github.io/vamp/dashboard.png)
 
-Run `vamp passkey add` on the gateway host. Open [http://localhost:8787/](http://localhost:8787/) and choose **Register a passkey**. Enter the four groups of four characters within five minutes, then sign in with the new passkey. Lowercase letters work and separators are optional. Codes omit 0, O, 1 and I. For a private remote host use an SSH local forward to its loopback port and keep the same localhost URL. Use a browser and authenticator supporting discoverable ES256 credentials and user verification.
+Run `vamp passkey add` on the gateway host. Open [http://localhost:8787/admin/](http://localhost:8787/admin/) and choose **Register a passkey**. Enter the four groups of four characters within five minutes, then sign in with the new passkey. Lowercase letters work and separators are optional. Codes omit 0, O, 1 and I. For a private remote host use an SSH local forward to its loopback port and keep the same localhost URL. Use a browser and authenticator supporting discoverable ES256 credentials and user verification.
 
 - **Passkeys** lets a signed-in admin add another device. `vamp passkey list` shows the credential IDs. `vamp passkey revoke --id ID` invalidates the credential and its sessions. For recovery, run `vamp passkey add` again. A new code replaces the previous unused one.
 - Each credential is bound to its origin. Sessions expire after 12 hours or on restart. The browser has no password or master-key login. The proxy master key authorizes local management API requests and MCP. Keep the separate encryption file `master.key` private.
@@ -98,9 +98,9 @@ Overview refreshes every 15 seconds. Manage priority and budgets, test a route w
 - **Subscriptions** scans the gateway host for CLI accounts. Use **Import** to create a connection or **Refresh** to update the imported credentials. For a separate account, choose **Sign in** next to Codex or Gemini and give it a new credential ID.
 - **Model Routing** lists all models and their primary connections. Type to filter the list or switch to **By task**. Select a row to preview the primary and fallback using healthy accounts and default inputs. Use **Test route** to inspect exclusions or **Edit route** to change destinations. A saved route applies to the canonical model and all its aliases. It overrides global selection and stickiness with one primary and an optional fallback. Each destination still has to pass its own CEL rule, limits and billing checks. A disabled or unmatched primary closes the route. Use **Restore automatic routing** to return to the global policy before deleting a referenced connection.
 
-Disable MCP with `vamp serve --no-mcp` if unused. Keep `assets/` next to the executable when installing. The build compiles the shared Blood views to native HTML and a WebAssembly island and copies the official [blood-web runtime](https://github.com/anomalyco/blood-web/tree/7455e0ebf55a8fe4691380ed100dc1eef2054687/js). The small browser adapter in `ui/runtime/passkey.js` calls WebAuthn. Blood validates challenges, origins, authenticator data and signatures. The shared components in `ui/components.blood` use [Basecoat](https://basecoatui.com/) CSS and local SVGs. No Node.js or external asset server is needed.
+Disable MCP with `vamp serve --no-mcp` if unused. Keep `assets/` next to the executable when installing. The build compiles the shared Blood views to native HTML and a WebAssembly island and embeds the production [blood-web runtime](https://github.com/anomalyco/blood-web/tree/0b4820770c07a131d49128dc3cd8c3894ae253cb/pkg/web/runtime). The small browser adapter in `ui/runtime/passkey.js` calls WebAuthn. Blood validates challenges, origins, authenticator data and signatures. The shared components in `ui/components.blood` use [Basecoat](https://basecoatui.com/) CSS and local SVGs. No Node.js or external asset server is needed.
 
-Use a trusted, single-user machine. Keep the listener on loopback. See the [deployment checklist](../deploy/README.md) before considering remote access. The server validates Host and Origin and requires JSON, `X-Vamp-UI: 1` and a local fetch context for browser writes. Register keys with `vamp login` first. The browser selects a credential reference and sees only a masked preview.
+Use a trusted, single-user machine. Keep the listener on loopback. See the [deployment checklist](../deploy/README.md) before considering remote access. The server validates Host and Origin and requires JSON, `X-Vamp-UI: 1` and a local fetch context for browser writes. Use **Custom URL** to enter a new provider key, or register it with `vamp login`. The dashboard only returns masked previews of saved keys.
 
 ### Service API keys
 
@@ -143,7 +143,26 @@ Check the selected connection and upstream model locally, without sending a requ
 
 ```sh
 vamp graph --model fireworks/auto --explain
+vamp graph --model fireworks/deepseek-v4p1-flash-1214-flex --explain
 vamp graph --model routerplus/deepseek-v4.1-flash-1214 --explain
+```
+
+##### Flex on Fireworks Nexus
+
+Select a Flex ID explicitly in Model Selector or Model Routing. Regular models keep their original speed tier. The Nexus preset supports these [Fireworks Flex models](https://docs.fireworks.ai/serverless/serverless-modes#flex).
+
+- `fireworks/deepseek-v4p1-flash-1214-flex` and `fireworks/deepseek-v4p1-flash-1017-flex`
+- `fireworks/glm-5p3-flex` and `fireworks/glm-5p3-flash-flex`
+- `fireworks/kimi-k3p1-pro-flex` and `fireworks/kimi-k3p2-flash-flex`
+
+Check availability and billing for your Nexus account before use. For a restricted key, allow the public model ID and connection, then add the full router ID under **Extra upstream model IDs**. For example, use `accounts/fireworks/routers/deepseek-v4p1-flash-1214-flex` for the first model above.
+
+Existing connections retain their saved rules. To add the 1214 Flex model to an older stock Nexus allowlist, open **Connections**, choose **Edit**, and replace the rule with the expression below, substituting the original `model in [...]` expression for `OLD_ALLOWLIST`.
+
+```text
+model == 'fireworks/deepseek-v4p1-flash-1214-flex'
+  ? 'accounts/fireworks/routers/deepseek-v4p1-flash-1214-flex'
+  : (OLD_ALLOWLIST ? model_name : '')
 ```
 
 ### Custom URL
@@ -165,7 +184,7 @@ vamp login custom-url --id local --base-url http://127.0.0.1:11434/v1 \
   --no-auth --billing free --model llama3:8b
 ```
 
-In the dashboard, choose **Custom URL** from Connections, Model Selector or Model Routing. For HTTPS, first register a key with `vamp login api-key` below. Choose the key matching the exact origin and enter upstream model IDs, one per line. To change the list or URL path later, use **Connections → Edit**.
+In the dashboard, choose **Custom URL** from Connections, Model Selector or Model Routing. Paste the provider API key or choose **Use a saved key** for the same origin. A new key is encrypted and saved with the connection under its ID. Leave it blank only for a local server. Enter upstream model IDs, one per line. To change the list or URL path later, use **Connections → Edit**.
 
 Only the listed models can use this connection. They appear in both model views and `/v1/models` without a network probe. The prefix is the key's provider, or the connection ID for a keyless server. Sending `lab/org/fast` forwards `org/fast`. Each connection accepts up to 128 unique IDs within the 4,096-byte CEL rule limit. Replacing the generated allowlist with arbitrary CEL switches back to advanced configuration.
 

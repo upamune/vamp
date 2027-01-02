@@ -4,7 +4,7 @@ test "the hydrated app refreshes and sends typed edits with the UI header" {
     let t = web.TestApp.new(app(), "{\"connections\":[]}")?
     assert t.render_html().contains("Connect your first account")
     t.tick("refresh")
-    assert t.fetches()[0].1.url == "/api/ui/overview"
+    assert t.fetches()[0].1.url == "/admin/api/ui/overview"
     let reply0 = t.fetches()[0].0
     t.reply_text(reply0, 200, "{\"connections\":[{\"id\":\"alpha\",\"state\":\"active\"}]}")
     t.send(.Tab("Connections"))
@@ -16,7 +16,7 @@ test "the hydrated app refreshes and sends typed edits with the UI header" {
     assert t.render_html().contains("Minutes")
     t.send(.Submit("set_connection_state", web.Form.from_urlencoded("id=alpha&action=pause&minutes=5")))
     let (id, req) = t.fetches()[2].clone()
-    assert req.url == "/api/ui/set_connection_state" && req.headers.contains(("X-Vamp-UI", "1"))
+    assert req.url == "/admin/api/ui/set_connection_state" && req.headers.contains(("X-Vamp-UI", "1"))
     assert req.body is .Json(raw) && raw.contains("\"pause_seconds\":300")
     t.reply_text(id, 400, "{\"error\":\"Invalid duration\"}")
     assert t.render_html().contains("Invalid duration") && t.state().editor == "pause"
@@ -50,7 +50,7 @@ test "Routing shows escaped aliases and submits exact names and targets" {
     assert t.render_html().contains("Update alias")
     t.send(.Submit("set_model_alias", web.Form.from_urlencoded("alias=A+%3Ctag%3E&target_model=p%2Fnew")))
     let (_, req) = t.fetches()[2].clone()
-    assert req.url == "/api/ui/set_model_alias" && req.headers.contains(("X-Vamp-UI", "1"))
+    assert req.url == "/admin/api/ui/set_model_alias" && req.headers.contains(("X-Vamp-UI", "1"))
     assert req.body is .Json(raw) && text_of(json(raw), "alias") == "A <tag>" && text_of(json(raw), "target_model") == "p/new"
 }
 
@@ -66,7 +66,7 @@ test "the model map posts a primary and clears a stale fallback model" {
     assert t.render_html().contains("Primary connection")
     t.send(.Submit("save_path", web.Form.from_urlencoded("model=test%2Fm1&first=beta&first_model=test%2Fm1&second=&second_model=other%2Fm2")))
     let req = t.fetches()[2].1.clone()
-    assert req.url == "/api/ui/save_path" && req.body is .Json(raw) && raw.contains("\"second_model\":\"\"")
+    assert req.url == "/admin/api/ui/save_path" && req.body is .Json(raw) && raw.contains("\"second_model\":\"\"")
 }
 
 test "Custom URL submits registered key references and refreshes the selector" {
@@ -78,16 +78,19 @@ test "Custom URL submits registered key references and refreshes the selector" {
     let data_id = t.fetches()[1].0
     t.reply_text(data_id, 200, data)
     let selector = t.render_html()
-    assert selector.contains("Custom URL") && selector.contains("/assets/nav-plus.svg")
+    assert selector.contains("Custom URL") && selector.contains("/admin/assets/nav-plus.svg")
     t.send(.Edit("custom", ""))
     let html = t.render_html()
-    assert html.contains("lab-key") && !html.contains("unused") && html.contains("Upstream model IDs")
+    assert html.contains("type=\"password\"") && html.contains("Use a saved key") && html.contains("Upstream model IDs")
+    t.send(.SavedKey(true))
+    let saved = t.render_html()
+    assert saved.contains("lab-key") && !saved.contains("unused") && !saved.contains("type=\"password\"")
     t.send(.Submit("add_custom_url", web.Form.from_urlencoded("id=one&credential_ref=lab-key&base_url=https%3A%2F%2Fapi.example.test%2Fv1&protocol=openai-chat&billing=paid&models=org%2Fmodel%0Afast")))
     let (id, req) = t.fetches()[2].clone()
-    assert req.url == "/api/ui/add_custom_url" && req.headers.contains(("X-Vamp-UI", "1"))
+    assert req.url == "/admin/api/ui/add_custom_url" && req.headers.contains(("X-Vamp-UI", "1"))
     assert req.body is .Json(raw) && text_of(json(raw), "models") == "org/model\nfast" && text_of(json(raw), "credential_ref") == "lab-key"
     t.reply_text(id, 200, "{}")
-    assert t.fetches()[3].1.url == "/api/ui/get_routing_graph" && t.state().editor.is_empty()
+    assert t.fetches()[3].1.url == "/admin/api/ui/get_routing_graph" && t.state().editor.is_empty()
 }
 
 test "Basecoat controls share local brand assets and preserve accessible action names" {
@@ -105,7 +108,7 @@ test "Basecoat controls share local brand assets and preserve accessible action 
     assert html.contains("popovertarget=\"actions-test/abc\"") && html.contains("id=\"actions-test/abc\"")
     assert html.contains("popovertargetaction=\"hide\"") && html.contains("popover=\"auto\"")
     assert home.contains("popovertarget=\"mobile-menu\"")
-    assert html.contains("class=\"input\"") && html.contains("/assets/nav-cube.svg")
+    assert html.contains("class=\"input\"") && html.contains("/admin/assets/nav-cube.svg")
     t.send(.Edit("effort", "test/abc"))
     assert t.render_html().contains("class=\"select\"")
     assert model_brand("openai/Qwen3-8B") == "qwen"
@@ -130,7 +133,7 @@ test "route selection is local and editing a task changes the canonical model" {
     t.send(.Edit("", ""))
     t.send(.Inspect("two/b"))
     let html = t.render_html()
-    assert html.contains("/assets/fireworks.svg") && html.contains("backup selected")
+    assert html.contains("/admin/assets/fireworks.svg") && html.contains("backup selected")
     assert html.contains("one/a") && html.contains("Edit route")
     t.send(.Scope(true))
     let tasks = t.render_html()
@@ -242,4 +245,16 @@ test "routing exposes the entire catalog and filters locally beyond the first ei
     t.send(.Search("nothing"))
     assert t.render_html().contains("No matches")
     assert t.fetches().len() == 2
+}
+
+test "Custom URL can submit a fresh key without caching it in the rendered form" {
+    let t = web.TestApp.new(app(), "{}")?
+    t.send(.Edit("custom", ""))
+    assert t.render_html().contains("Paste API key") && !t.render_html().contains("Use a saved key")
+    t.send(.Submit("add_custom_url", web.Form.from_urlencoded("id=lab&api_key=dummy%2Btest%3D&base_url=https%3A%2F%2Fapi.example.test%2Fv1&protocol=openai-chat&billing=paid&models=fast")))
+    let (id, req) = t.fetches()[0].clone()
+    assert req.url == "/admin/api/ui/add_custom_url_with_key" && req.headers.contains(("X-Vamp-UI", "1"))
+    assert req.body is .Json(raw) && text_of(json(raw), "api_key") == "dummy+test=" && text_of(get(json(raw), "connection"), "id") == "lab"
+    t.reply_text(id, 400, "{\"error\":\"Invalid settings\"}")
+    assert !t.render_html().contains("dummy+test=") && t.state().editor == "custom"
 }

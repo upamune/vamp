@@ -50,6 +50,10 @@ pub fn run_tool(state: ToolState, hub: vamp.store.Hub, auth: vamp.auth.AuthManag
                 let _ = std.json.decode<NoArgs>(args)?
                 mcp.Tool.Result.structured(ConnectionsOut { connections: connections_view(hub, now)? })?
             }
+            "add_custom_url_with_key" if via_ui => {
+                let input = std.json.decode<NewKeyConnection>(args)?
+                mcp.Tool.Result.structured(custom_with_key(state, hub, auth, move input, by)?)?
+            }
             "add_custom_url" | "edit_custom_url" if via_ui => {
                 let a = std.json.decode<CustomUrlArgs>(args)?
                 mcp.Tool.Result.structured(custom_tool(state, hub, a, name == "edit_custom_url", by)?)?

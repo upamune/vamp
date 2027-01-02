@@ -208,7 +208,7 @@ priv enum Endpoint {
 }
 
 priv fn endpoint_of(method: http.Method, path: str) -> Endpoint {
-    if path == "/" || path == "/passkeys" || path == "/logout" || path.starts_with("/assets/") || path.starts_with("/api/ui/") { return .Ui }
+    if path == "/admin" || path.starts_with("/admin/") { return .Ui }
     let post = method is .Post
     let get = method is .Get
     let fixed: Option<vamp.core.WireProtocol> = match path {

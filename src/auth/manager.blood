@@ -175,7 +175,11 @@ pub fn plan_connection(plan: Plan, id: str, ref_id: str) -> vamp.store.Connectio
         .GeminiOAuth => ("google", .GoogleGenAi, .OAuth, .Subscription, CODE_ASSIST_URL)
     }
     let routing_rule = match plan {
-        .FireworksNexus => "model in ${std.json.encode([model.clone() for model in vamp.core.NEXUS_MODELS])}"
+        .FireworksNexus => {
+            let regular = std.json.encode([model.clone() for model in vamp.core.NEXUS_MODELS])
+            let flex = std.json.encode([model.clone() for model in vamp.core.NEXUS_FLEX_MODELS])
+            "model in $regular ? model_name : (model in $flex ? 'accounts/fireworks/routers/' + model_name : '')"
+        }
         .RouterPlusPass => "model == '${vamp.core.PASS_MODEL}' ? '${vamp.core.PASS_UPSTREAM}' : ''"
         _ => "provider == \"$provider\""
     }

@@ -1,3 +1,3 @@
-These three bundles and the MIT license are unmodified files from [anomalyco/blood-web at 7455e0ebf55a8fe4691380ed100dc1eef2054687](https://github.com/anomalyco/blood-web/tree/7455e0ebf55a8fe4691380ed100dc1eef2054687/js). The boot module loads net and motion relative to its own URL as needed.
+The gateway embeds the production boot and network bundles from [blood-web](https://github.com/anomalyco/blood-web/tree/0b4820770c07a131d49128dc3cd8c3894ae253cb/pkg/web/runtime). It serves only their content-hashed names under `/admin/assets/`. The dashboard uses `web.host.dispatch_prod` for one island with network effects. The WebAuthn adapter in `passkey.js` ships separately.
 
-When updating blood-web, update both Git dependencies, regenerate the workspace lock with `blood pkg lock`, and copy the same three minified bundles and license from the new revision. Keep the WASM ABI and browser runtime on the same commit.
+Update the root, `ui` and `ui-wasm` Git pins together. Regenerate `package.lock` with `blood pkg lock`, check the upstream MIT license and rebuild both targets. Verify sign-in, hydration, and a form submission in a browser.

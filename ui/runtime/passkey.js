@@ -4,7 +4,7 @@ const encode = bytes => btoa(String.fromCharCode(...new Uint8Array(bytes)))
 const decode = value => Uint8Array.from(atob(value.replaceAll("-", "+").replaceAll("_", "/")), c => c.charCodeAt(0))
 
 async function send(fields, signal) {
-  const response = await fetch("/passkeys", {
+  const response = await fetch("/admin/passkeys", {
     method: "POST", mode: "same-origin", cache: "no-store",
     signal: AbortSignal.any([signal, AbortSignal.timeout(15000)]),
     headers: { "Content-Type": "application/json", "X-Vamp-UI": "1" },
@@ -60,7 +60,7 @@ async function authenticate(register) {
       data: encode(register ? r.getAuthenticatorData() : r.authenticatorData),
       ...(register ? {} : { signature: encode(r.signature), handle: encode(r.userHandle) })
     }, signal)
-    if (!register) return location.replace("/")
+    if (!register) return location.replace("/admin/")
     if (input) {
       input.value = ""
       input.closest("details").open = false

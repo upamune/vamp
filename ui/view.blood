@@ -59,14 +59,14 @@ priv fn navigation(mut v: web.View<Msg>, s: State, busy: bool, mobile: bool = fa
             }
         }
         v.el("a", .{ class: "btn nav-item" }) { mut v =>
-            v.attr("href", "/passkeys")
+            v.attr("href", "/admin/passkeys")
             v.attr("data-variant", "ghost")
             symbol(mut v, "nav-passkey")
             v.text("Passkeys")
         }
         v.el("form", .{ class: "signout" }) { mut v =>
             v.attr("method", "post")
-            v.attr("action", "/logout")
+            v.attr("action", "/admin/logout")
             v.el("button", .{ class: "btn", disabled: busy }) { mut v =>
                 v.attr("type", "submit")
                 v.attr("data-variant", "outline")
@@ -84,7 +84,7 @@ priv fn draw(s: State, mut v: web.View<Msg>) {
             v.div(.{ class: "brand" }) { mut v =>
                 for theme in ["light", "dark"] {
                     v.el("img", .{ class: if theme == "light" { "logo-light" } else { "logo-dark" } }) { mut v =>
-                        v.attr("src", "/assets/vamp-$theme.svg")
+                        v.attr("src", "/admin/assets/vamp-$theme.svg")
                         v.attr("alt", "vamp")
                         v.attr("width", "124")
                         v.attr("height", "29")
@@ -95,7 +95,7 @@ priv fn draw(s: State, mut v: web.View<Msg>) {
             v.div(.{ class: "side-foot" }) { mut v =>
                 line(mut v, "span", "Local gateway", "state active")
                 v.el("img", .{ class: "mascot" }) { mut v =>
-                    v.attr("src", "/assets/idle.gif")
+                    v.attr("src", "/admin/assets/idle.gif")
                     v.attr("alt", "")
                     v.attr("width", "40")
                     v.attr("height", "36")
@@ -103,7 +103,7 @@ priv fn draw(s: State, mut v: web.View<Msg>) {
             }
         }
         v.el("header", .{ class: "mobile-bar" }) { mut v =>
-            v.el("img") { mut v => v.attr("src", "/assets/mark.svg"); v.attr("alt", "vamp"); v.attr("width", "48") }
+            v.el("img") { mut v => v.attr("src", "/admin/assets/mark.svg"); v.attr("alt", "vamp"); v.attr("width", "48") }
             v.el("button", .{ class: "btn", label: "Navigation" }) { mut v =>
                 v.attr("type", "button")
                 v.attr("popovertarget", "mobile-menu")
@@ -122,7 +122,6 @@ priv fn draw(s: State, mut v: web.View<Msg>) {
                 v.div(.{ class: "heading" }) { mut v =>
                     if s.editor == "custom" {
                         line(mut v, "h1", if s.id.is_empty() { "Custom URL" } else { "Edit ${s.id}" }, "endpoint")
-                        action(mut v, "back", tab_title(s.tab), .Edit("", ""), .{ icon: "nav-left" })
                     } else {
                         line(mut v, "h1", tab_title(s.tab))
                         if s.tab == "Overview" { line(mut v, "small", "${stamp(count(data, "at_ms"))} UTC", "clock") }

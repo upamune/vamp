@@ -54,7 +54,7 @@ priv fn ui_reply(mut socket: http.Socket, status: u16, mime: str, bytes: [u8], c
     let _ = w.header(mut tx, "content-security-policy", "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'self'")
     if !cookie.is_empty() {
         let _ = w.header(mut tx, "set-cookie", cookie)
-        if status == 303 { let _ = w.header(mut tx, "location", "/") }
+        if status == 303 { let _ = w.header(mut tx, "location", "/admin/") }
     }
     if status == 429 { let _ = w.header(mut tx, "retry-after", "300") }
     let b = w.begin_body_sized(mut tx, bytes.len())
@@ -69,11 +69,17 @@ priv fn ui_error(mut socket: http.Socket, status: u16, message: str) needs { std
     ui_reply(mut socket, status, "application/json", w.finish())
 }
 
-/// ビルドした実行ファイルの隣の assets だけを使う。任意の作業ディレクトリから起動できる。
+/// WASM と同じリビジョンの本番用ランタイムだけを埋め込む。他のファイルは実行ファイルの隣から読む。
 priv fn asset(path: str, mut socket: http.Socket) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let name = path["/assets/".len()..]
+    if name == web.runtime.BOOT_PROD_HASHED_NAME {
+        return ui_reply(mut socket, 200, "text/javascript", web.runtime.BOOT_PROD_HASHED_JS)
+    }
+    if name == web.runtime.NET_HASHED_NAME {
+        return ui_reply(mut socket, 200, "text/javascript", web.runtime.NET_JS)
+    }
     let mime = match path {
         "/assets/passkey.js" => "text/javascript"
-        "/assets/blood-boot.min.js" | "/assets/blood-net.min.js" | "/assets/blood-motion.min.js" => "text/javascript"
         "/assets/vamp_ui.wasm" => "application/wasm"
         "/assets/vamp-light.svg" | "/assets/vamp-dark.svg" | "/assets/route.svg" | "/assets/route-fallback.svg" => "image/svg+xml"
         "/assets/idle.gif" => "image/gif"
@@ -103,7 +109,7 @@ priv fn allowed_action(name: str, args: str) -> bool {
             let a = std.json.decode<AddConnectionArgs>(args) ?? return false
             a.credential_ref.is_some()
         }
-        "revoke_key" | "add_custom_url" | "edit_custom_url" | "set_feature" | "change_top" | "save_path" | "clear_path" | "update_connection" | "remove_connection" | "set_connection_state" | "set_priority"
+        "revoke_key" | "add_custom_url_with_key" | "add_custom_url" | "edit_custom_url" | "set_feature" | "change_top" | "save_path" | "clear_path" | "update_connection" | "remove_connection" | "set_connection_state" | "set_priority"
         | "list_model_aliases" | "set_model_alias" | "remove_model_alias"
         | "set_account_limits" | "set_routing_policy" | "get_routing_graph" | "explain_route"
         | "check_access" | "get_usage" | "get_limits_status" | "get_recent_requests" | "list_connections"
@@ -122,7 +128,9 @@ pub fn serve_ui(state: ToolState, hub: vamp.store.Hub, auth: vamp.auth.AuthManag
     if (!remote && !is_local_authority(host)) || !(h.origin is .Absent || h.origin == .One(origin.clone())) {
         return ui_error(mut socket, 403, "Invalid host or origin.")
     }
-    let path = std.text.from_utf8_slice(req.path()) ?? ""
+    let target = std.text.from_utf8_slice(req.path()) ?? ""
+    if target != "/admin" && !target.starts_with("/admin/") { return ui_error(mut socket, 404, "Unknown view.") }
+    let path = if target == "/admin" { "/" } else { target["/admin".len()..] }
     if req.method() is .Get && path.starts_with("/assets/") { return asset(path, mut socket) }
     let logged = signed_in(state, req, origin, vamp.store.now_ms())
     if path == "/passkeys" {
@@ -142,7 +150,7 @@ pub fn serve_ui(state: ToolState, hub: vamp.store.Hub, auth: vamp.auth.AuthManag
     if req.method() is .Get {
         if path != "/" && path != "/api/ui/overview" { return ui_error(mut socket, 404, "Unknown view.") }
         let data = overview(state, hub) ?? return ui_error(mut socket, 500, "Could not load gateway data.")
-        if path == "/" { return ui_reply(mut socket, 200, "text/html; charset=utf-8", dashboard.page(data)) }
+        if path == "/" { return ui_reply(mut socket, 200, "text/html; charset=utf-8", dashboard.page(data, web.runtime.boot_url("/admin/assets"))) }
         return ui_reply(mut socket, 200, "application/json", data)
     }
     let site = find_header(lines, "sec-fetch-site")

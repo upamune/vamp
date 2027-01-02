@@ -326,6 +326,8 @@ test "Nexus and Pass keys create model-scoped subscriptions without printing sec
             let graph = vamp_with(["graph"], "")?.out
             assert graph.contains("fireworks/auto") && graph.contains("fireworks/glm-latest") && graph.contains(vamp.core.PASS_MODEL) && !graph.contains("spare")
             assert vamp_with(["graph", "--model", "fireworks/auto", "--explain"], "")?.out.contains("1. fireworks-nexus -> auto  subscription")
+            assert graph.contains("fireworks/deepseek-v4p1-flash-1214-flex")
+            assert vamp_with(["graph", "--model", "fireworks/deepseek-v4p1-flash-1214-flex", "--explain"], "")?.out.contains("1. fireworks-nexus -> accounts/fireworks/routers/deepseek-v4p1-flash-1214-flex  subscription")
             assert vamp_with(["graph", "--model", vamp.core.PASS_MODEL.clone(), "--explain"], "")?.out.contains("1. routerplus-pass -> deepseek/deepseek-v4.1-flash-1214  subscription")
         }?
         }
@@ -379,8 +381,8 @@ test "service keys isolate the inference listener from local administration" {
                     let port = (std.num.parse_u64(url[(url.rfind(":") ?? 0) + 1..]) ?? 0).to_u16()
                     let host = "host: vamp-inference.invalid\r\n"
                     let auth = "authorization: Bearer $token\r\n"
-                    for path in ["/", "/mcp", "/healthz", "/api/ui/overview", "/assets/vamp.css"] {
-                        seen.push(vamp.proxy.status_of(vamp.proxy.call(port, "GET $path HTTP/1.1\r\n$host$auth\r\n")))
+                    for path in ["/", "/admin", "/admin/", "/admin/passkeys", "/mcp", "/healthz", "/admin/api/ui/overview", "/admin/assets/vamp.css"] {
+                        assert vamp.proxy.status_of(vamp.proxy.call(port, "GET $path HTTP/1.1\r\n$host$auth\r\n")) == "404"
                     }
                     for headers in ["host: 127.0.0.1:$port\r\n$auth", "$host$auth$auth", "$host${auth}origin: https://example.com\r\n",
                         "${host}x-api-key: $CLIENT\r\n", "${host}x-api-key: $ADMIN\r\n"] {
@@ -397,7 +399,7 @@ test "service keys isolate the inference listener from local administration" {
                         seen.push(if answer.contains("x-vamp-") || !answer.contains("no-store") { "headers" } else { vamp.proxy.status_of(answer) })
                     }
                     let revoke_body = "{\"id\":\"amp\"}"
-                    let revoke_attempt = vamp.proxy.call(port, "POST /api/ui/revoke_key HTTP/1.1\r\n$host${auth}content-type: application/json\r\nx-vamp-ui: 1\r\ncontent-length: ${revoke_body.len()}\r\n\r\n$revoke_body")
+                    let revoke_attempt = vamp.proxy.call(port, "POST /admin/api/ui/revoke_key HTTP/1.1\r\n$host${auth}content-type: application/json\r\nx-vamp-ui: 1\r\ncontent-length: ${revoke_body.len()}\r\n\r\n$revoke_body")
                     seen.push(vamp.proxy.status_of(revoke_attempt))
                     seen.push(vamp.proxy.status_of(vamp.proxy.call(port, "GET /v1/models HTTP/1.1\r\n$host$auth\r\n")))
                     seen.push(vamp.proxy.status_of(vamp.proxy.call(port, "GET /v1/models?key=dummy-query-credential HTTP/1.1\r\n$host$auth\r\n")))
@@ -416,7 +418,7 @@ test "service keys isolate the inference listener from local administration" {
                     seen.push(vamp.proxy.status_of(vamp.proxy.call(port, "GET /v1/models HTTP/1.1\r\n$host$rotated_auth\r\n")))
                 }?
             }
-            assert std.text.join(seen, ",") == "404,404,404,404,404,404,401,404,401,401,catalog,403,200,404,200,400,401,200,401"
+            assert std.text.join(seen, ",") == "404,401,404,401,401,catalog,403,200,404,200,400,401,200,401"
             let upstream = mock.requests()
             assert upstream.len() == 1 && upstream[0].contains("org/fast") && !upstream[0].contains(token)
             assert vamp_with("key rotate --id amp".split(" "), "")?.code == 0

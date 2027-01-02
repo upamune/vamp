@@ -44,7 +44,7 @@ priv fn choose(mut v: web.View<Msg>, name: str, label: str, options: [str], curr
 }
 
 priv fn form(mut v: web.View<Msg>, name: str, button: str, body: (mut web.View<Msg>) -> ()) {
-    v.form(name, "/api/ui/$name", { move fields => .Submit(name.clone(), move fields) }) { mut v =>
+    v.form(name, "/admin/api/ui/$name", { move fields => .Submit(name.clone(), move fields) }) { mut v =>
         body(mut v)
         v.submit(button, .{ class: if name == "remove_connection" { "btn destructive" } else { "btn" } })
     }
@@ -134,7 +134,7 @@ priv fn provider_brand(provider: str) -> str {
 priv fn symbol(mut v: web.View<Msg>, icon: str) {
     let image_class = if icon.starts_with("nav-") || icon == "ollama" || icon == "anthropic" || icon == "zai" || icon == "openai" || icon == "kimi" { "symbol mono-icon" } else { "symbol" }
     v.el("img", .{ class: image_class, decorative: true }) { mut v =>
-        v.attr("src", "/assets/$icon.svg")
+        v.attr("src", "/admin/assets/$icon.svg")
         v.attr("alt", "")
         v.attr("width", "20")
         v.attr("height", "20")

@@ -42,6 +42,30 @@ pub struct CustomUrlArgs {
     pub models: str
 }
 
+/// Only the authenticated dashboard may submit a new secret. Use the CLI's
+/// atomic insert so an existing connection or key can never be overwritten.
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct NewKeyConnection {
+    connection: CustomUrlArgs
+    api_key: str
+}
+
+priv fn custom_with_key(state: ToolState, hub: vamp.store.Hub, auth: vamp.auth.AuthManager, move input: NewKeyConnection, by: vamp.store.Stamp)
+    -> ChangeOut needs { sql.Db, std.sys.Random } fails { sql.Error, vamp.store.RepoError, vamp.store.VaultError, Refusal } {
+    let NewKeyConnection { connection, api_key } = move input
+    let key = std.crypto.Secret.new(std.text.into_bytes(move api_key))
+    defer std.crypto.Secret.wipe(move key)
+    if !vamp.store.is_token(key.expose_bytes()) { fail refuse("Enter one API key of up to 512 characters without spaces.") }
+    if connection.credential_ref.is_some() { fail refuse("Choose a saved key or enter a new one.") }
+    connection.credential_ref = .Some(connection.id.clone())
+    let spec = connection.connection(connection.id)?
+    state.gate.with { mut _ =>
+        auth.vault.with { mut v => vamp.store.add_key_connection(v, spec, key.expose_bytes(), by)? }
+    }
+    applied(hub, .Some(connection.id.clone()), by.now_ms)?
+}
+
 priv fn custom_tool(state: ToolState, hub: vamp.store.Hub, a: CustomUrlArgs, edit: bool, by: vamp.store.Stamp)
     -> ChangeOut needs { sql.Db } fails { sql.Error, vamp.store.RepoError, Refusal } {
     state.gate.with { mut _ =>
