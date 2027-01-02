@@ -133,7 +133,7 @@ If that command fails, isolation is enforced.
 
 Open [http://127.0.0.1:8787/](http://127.0.0.1:8787/) directly. The dashboard and `/api/ui/*` work without logging in or sending an admin token. Overview refreshes every 15 seconds. Manage priority and budgets, test a route without sending a request, review usage and metadata, or import a local CLI login. **Check access** sends a real request and can incur charges.
 
-- **Model Selector** pins up to 32 models at the front of `/v1/models`. Open **…** on a row and choose **Move up** or **Move down** to reorder it. Each pinned model has a reasoning default (Auto, Low, Medium, High). An explicit client setting wins, followed by the feature setting and then the pinned model setting. Auto inherits the next setting or the provider default. Support depends on the upstream model. Unpinning removes the default.
+- **Model Selector** pins up to 32 models at the front of `/v1/models`. Open **More actions** on a row and choose **Move up** or **Move down** to reorder it. Each pinned model has a reasoning default (Auto, Low, Medium, High). An explicit client setting wins, followed by the feature setting and then the pinned model setting. Auto inherits the next setting or the provider default. Support depends on the upstream model. Unpinning removes the default.
 - Assign `default`, `coding`, `review` or `quick` to a model and optionally set a different reasoning effort for each use. Send that name in the client’s `model` field. Clients control their own picker and new threads. Set the client's starting model to `default` to follow the dashboard. Custom aliases appear under Feature Models too.
 - **Model Routing** shows the first two destinations with healthy accounts and default inputs. Select a model or switch to **By task** to preview its primary and fallback. Use **Test route** to inspect exclusions or **Edit route** to change destinations. A saved route applies to the canonical model and all its aliases. It overrides global selection and stickiness with one primary and an optional fallback. Each destination still has to pass its own CEL rule, limits and billing checks. A disabled or unmatched primary closes the route. Use **Restore automatic routing** to return to the global policy before deleting a referenced connection.
 
@@ -209,7 +209,7 @@ vamp login custom-url --id local --base-url http://127.0.0.1:11434/v1 \
   --no-auth --billing free --model llama3:8b
 ```
 
-In the dashboard, choose **+ Custom URL** from Connections, Model Selector or Model Routing. For HTTPS, first register a key with `vamp login api-key` below. Choose the key matching the exact origin and enter upstream model IDs, one per line. To change the list or URL path later, use **Connections → Edit**.
+In the dashboard, choose **Custom URL** from Connections, Model Selector or Model Routing. For HTTPS, first register a key with `vamp login api-key` below. Choose the key matching the exact origin and enter upstream model IDs, one per line. To change the list or URL path later, use **Connections → Edit**.
 
 Only the listed models can use this connection. They appear in both model views and `/v1/models` without a network probe. The prefix is the key's provider, or the connection ID for a keyless server. Sending `lab/org/fast` forwards `org/fast`. Each connection accepts up to 128 unique IDs within the 4,096-byte CEL rule limit. Replacing the generated allowlist with arbitrary CEL switches back to advanced configuration.
 

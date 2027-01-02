@@ -3,7 +3,7 @@ namespace dashboard
 priv fn connections(mut v: web.View<Msg>, s: State, data: std.json.Value) {
     let all = rows(data, "connections")
     if !s.editor.is_empty() {
-        action(mut v, "back", "← All connections", .Edit("", ""))
+        action(mut v, "back", "All connections", .Edit("", ""), .{ icon: "nav-left" })
         if s.editor == "add" { editor(mut v, s, data, .Null) }
         for c in all { if text_of(c, "id") == s.id { editor(mut v, s, data, c) } }
         return
@@ -80,7 +80,7 @@ priv fn editor(mut v: web.View<Msg>, s: State, data: std.json.Value, c: std.json
             }
             let result = json(s.result)
             for t in rows(result, "attempts") {
-                line(mut v, "p", "${text_of(t, "connection_id")} → ${text_of(t, "upstream_model")} · ${text_of(t, "status")} ${text_of(t, "error")} · ${count(t, "latency_ms")} ms", "mono")
+                line(mut v, "p", "${text_of(t, "upstream_model")} via ${text_of(t, "connection_id")} · ${text_of(t, "status")} ${text_of(t, "error")} · ${count(t, "latency_ms")} ms", "mono")
             }
             excluded(mut v, result)
         }

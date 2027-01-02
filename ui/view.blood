@@ -106,24 +106,24 @@ priv fn draw(s: State, mut v: web.View<Msg>) {
                 v.div(.{ class: "heading" }) { mut v =>
                     if s.editor == "custom" {
                         line(mut v, "h1", if s.id.is_empty() { "Custom URL" } else { "Edit ${s.id}" }, "endpoint")
-                        action(mut v, "back", "← ${tab_title(s.tab)}", .Edit("", ""))
+                        action(mut v, "back", tab_title(s.tab), .Edit("", ""), .{ icon: "nav-left" })
                     } else {
                         line(mut v, "h1", tab_title(s.tab))
                         if s.tab == "Overview" { line(mut v, "small", "${stamp(count(data, "at_ms"))} UTC", "clock") }
-                        if s.tab == "Overview" { action(mut v, "refresh", "↻ Refresh", .Refresh, .{ disabled: busy }) }
-                        if s.tab == "API Keys" && !rows(data, "keys").is_empty() { action(mut v, "refresh-keys", "Refresh usage", .Refresh, .{ disabled: busy }) }
+                        if s.tab == "Overview" { action(mut v, "refresh", "Refresh", .Refresh, .{ icon: "nav-refresh", disabled: busy }) }
+                        if s.tab == "API Keys" && !rows(data, "keys").is_empty() { action(mut v, "refresh-keys", "Refresh usage", .Refresh, .{ icon: "nav-refresh", disabled: busy }) }
                         if (s.tab == "Connections" || s.tab == "Model Selector" || s.tab == "Routing") && s.editor.is_empty() {
-                            action(mut v, "custom", "+ Custom URL", .Edit("custom", ""), .{ disabled: busy })
+                            action(mut v, "custom", "Custom URL", .Edit("custom", ""), .{ icon: "nav-plus", disabled: busy })
                         }
                         if s.tab == "Routing" && s.editor.is_empty() { action(mut v, "test", "Test route", .Edit("dry", ""), .{ disabled: busy }) }
                         if s.tab == "Connections" && s.editor.is_empty() {
-                            action(mut v, "add", "+ Add connection", .Edit("add", ""), .{ variant: .Primary, disabled: busy })
+                            action(mut v, "add", "Add connection", .Edit("add", ""), .{ icon: "nav-plus", variant: .Primary, disabled: busy })
                         }
                     }
                 }
                 v.div(.{ role: "status", class: "notice" }) { mut v =>
                     if !s.error.is_empty() { line(mut v, "strong", s.error, "danger") }
-                    else if busy { v.text("Updating…") } else { v.text(s.notice) }
+                    else if busy { v.text("Updating") } else { v.text(s.notice) }
                 }
                 v.div(.{ key: s.tab }) { mut v =>
                     if s.editor == "custom" { custom_editor(mut v, s, data); return }

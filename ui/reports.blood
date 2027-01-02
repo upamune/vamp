@@ -83,7 +83,7 @@ priv fn graph(mut v: web.View<Msg>, model: std.json.Value) {
         v.div(.{ class: "row" }) { mut v =>
             line(mut v, "h3", text_of(model, "model"))
             for step in rows(model, "routes") {
-                line(mut v, "span", "→", "arrow")
+                v.el("span", .{ class: "arrow" }) { mut v => symbol(mut v, "nav-right") }
                 v.div(.{ class: "hop" }) { mut v =>
                     line(mut v, "strong", text_of(step, "connection_id"))
                     line(mut v, "small", text_of(step, "reason"))

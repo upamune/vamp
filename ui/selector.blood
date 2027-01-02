@@ -38,8 +38,8 @@ priv fn filter_bar(mut v: web.View<Msg>, s: State, n: u64, size: u64, aliases: b
             let prev = offset.saturating_sub(size)
             let prev_label = "Previous $noun"
             let next_label = "Next $noun"
-            action(mut v, "prev", "←", if aliases { .AliasPage(prev) } else { .Page(prev) }, .{ label: prev_label, disabled: offset == 0 })
-            action(mut v, "next", "→", if aliases { .AliasPage(offset + size) } else { .Page(offset + size) }, .{ label: next_label, disabled: offset + size >= n })
+            action(mut v, "prev", "", if aliases { .AliasPage(prev) } else { .Page(prev) }, .{ icon: "nav-left", label: prev_label, disabled: offset == 0 })
+            action(mut v, "next", "", if aliases { .AliasPage(offset + size) } else { .Page(offset + size) }, .{ icon: "nav-right", label: next_label, disabled: offset + size >= n })
         }
     }
 }
@@ -80,7 +80,7 @@ priv fn selector(mut v: web.View<Msg>, s: State, data: std.json.Value) {
     let names = model_names(models)
     v.div(.{ class: "top-title" }) { mut v =>
         line(mut v, "h2", "Top Models")
-        if s.editor.is_empty() && pins.len() < names.len() && pins.len() < 32 { action(mut v, "add-model", "+ Add model", .Edit("add-pin", ""), .{ variant: .Primary }) }
+        if s.editor.is_empty() && pins.len() < names.len() && pins.len() < 32 { action(mut v, "add-model", "Add model", .Edit("add-pin", ""), .{ icon: "nav-plus", variant: .Primary }) }
     }
     if s.editor == "add-pin" {
         let available: Vec<str> = []
@@ -150,7 +150,7 @@ priv fn selector(mut v: web.View<Msg>, s: State, data: std.json.Value) {
                     v.div(.{ class: "model-line", key: name }) { mut v =>
                         model_label(mut v, name, find_row(models, "model", name))
                         let pin_label = "Pin $name"
-                        action(mut v, "pin", "+ Pin", edit_top("pin", name), .{ label: pin_label })
+                        action(mut v, "pin", "Pin", edit_top("pin", name), .{ icon: "nav-plus", label: pin_label })
                     }
                 }
             }

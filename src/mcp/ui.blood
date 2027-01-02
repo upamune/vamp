@@ -78,6 +78,8 @@ priv fn asset(path: str, mut socket: http.Socket) needs { std.sys.Fs, std.sys.Ne
         "/assets/nav-base.svg" | "/assets/nav-bolt.svg" | "/assets/nav-code.svg" => "image/svg+xml"
         "/assets/nav-cube.svg" | "/assets/nav-grid.svg" | "/assets/nav-key.svg" => "image/svg+xml"
         "/assets/nav-layers.svg" | "/assets/nav-menu.svg" | "/assets/nav-power.svg" => "image/svg+xml"
+        "/assets/nav-left.svg" | "/assets/nav-more.svg" | "/assets/nav-plus.svg" => "image/svg+xml"
+        "/assets/nav-refresh.svg" | "/assets/nav-right.svg" => "image/svg+xml"
         "/assets/nav-review.svg" | "/assets/nav-route.svg" | "/assets/ollama.svg" => "image/svg+xml"
         "/assets/openai.svg" | "/assets/qwen.svg" | "/assets/routerplus.svg" => "image/svg+xml"
         "/assets/zai.svg" => "image/svg+xml"

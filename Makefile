@@ -25,7 +25,7 @@ fuzz:
 	$(BLOOD) test --fuzz $(FUZZ)
 
 UI_ICONS := anthropic claude codex deepseek fireworks gemini kimi ollama openai qwen routerplus zai \
-            nav-bar nav-base nav-bolt nav-code nav-cube nav-grid nav-key nav-layers nav-menu nav-power nav-review nav-route
+            nav-bar nav-base nav-bolt nav-code nav-cube nav-grid nav-key nav-layers nav-left nav-menu nav-more nav-plus nav-power nav-refresh nav-right nav-review nav-route
 
 ui: $(addprefix ui/icons/,$(addsuffix .svg,$(UI_ICONS)))
 	mkdir -p build/assets

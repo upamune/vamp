@@ -19,7 +19,8 @@ a, label { transition: background .2s, color .2s }
 .wrap { width: min(86%, 1200px); margin-inline: auto }
 .sr, .skip:not(:focus) { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden }
 .skip:focus { position: absolute; padding: 8px; background: var(--ink); z-index: 2 }
-.icon { width: 1.15em; height: 1.15em; fill: none; stroke: currentColor; stroke-width: 1.65; stroke-linecap: round; stroke-linejoin: round }
+nav a, footer a { gap: 7px }
+.icon { flex: none; width: 1.15em; height: 1.15em; fill: none; stroke: currentColor; stroke-width: 1.65; stroke-linecap: round; stroke-linejoin: round }
 header, nav, footer, .actions, .eyebrow, a { display: flex; align-items: center }
 header, footer { padding-block: 26px; gap: 32px; font-size: 15px; font-weight: 600 }
 nav { margin-left: 22px; gap: 32px; color: #e3dfe0 }
@@ -187,20 +188,21 @@ figure { margin: 0 }
 .dashboard img { width: 100%; height: auto; border: 1px solid #514951; border-radius: 12px; box-shadow: 0 16px 48px #0003 }
 .dashboard figure a { cursor: zoom-in }
 figcaption { font: 14px/1.6 var(--mono) }
+.dashboard figcaption .icon { vertical-align: -.2em }
 .dashboard figcaption { margin-top: 15px; text-align: center; text-wrap: balance }
 .lead .textlink { margin-top: 24px }
 .performance { background: var(--paper); color: var(--ink) }
 .performance .textlink { color: var(--brick) }
 .performance .textlink:hover { text-decoration: underline }
 .performance figure { width: min(100%, 540px); margin-inline: auto }
-.bar { display: flex; align-items: baseline; justify-content: space-between; margin-block: 25px 9px; font-size: 18px; font-weight: bold }
-.bar b { font: bold 20px var(--mono) }
-meter { --fill: var(--ink); appearance: none; border: 0; display: block; width: 100%; height: 20px; background: #e5ded1; border-radius: 3px; overflow: hidden }
-meter:last-of-type { --fill: #d93630 }
-meter::-webkit-meter-bar { height: 100%; background: none; border: none; border-radius: 0 }
-meter::-webkit-meter-optimum-value { background: var(--fill) }
-meter::-moz-meter-bar { background: var(--fill) }
-.performance small { display: block; margin-top: 26px }
+.performance .textlink .icon { color: inherit }
+.performance .overhead { font-weight: bold; font-size: clamp(68px, 7vw, 100px); letter-spacing: -.065em; line-height: 1.1; color: var(--brick); margin: 4px 0 22px }
+.overhead span { font-size: .45em; letter-spacing: -.035em; margin-left: -.18em }
+.performance dl { display: grid; grid-template-columns: 1fr 1fr; margin: 0; padding-block: 18px; border-block: 1px solid #d5cdbf }
+.performance dl div + div { padding-left: 12%; border-left: 1px solid #d5cdbf }
+.performance dt { font-size: 15px }
+.performance dd { margin: 6px 0 0; font: bold clamp(17px, 2vw, 22px)/1.2 var(--mono); letter-spacing: -.04em }
+.performance small { display: block; margin-top: 18px; color: #645b55; text-wrap: pretty }
 @media (max-width: 930px) {
   nav { display: none }
   .dashboard, .performance .wrap { grid-template-columns: 100% }

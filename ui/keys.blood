@@ -34,7 +34,7 @@ priv fn key_view(mut v: web.View<Msg>, s: State, data: std.json.Value) {
             v.div(.{ class: "key-body" }) { mut v =>
                 line(mut v, "span", "Models and mappings", "key-label")
                 v.div(.{ class: "key-value" }) { mut v =>
-                    line(mut v, "span", "$models → $connections", "mono")
+                    line(mut v, "span", "$models via $connections", "mono")
                     if !rows(p, "upstream").is_empty() {
                         line(mut v, "span", "Additional upstream IDs · ${scope_list(p, "upstream")}", "mono key-extra")
                     }

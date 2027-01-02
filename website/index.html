@@ -30,16 +30,16 @@
       <a href="#routing">How it works</a>
       <a href="#dashboard">Dashboard</a>
       <a href="#install">Install</a>
-      <a href="https://github.com/upamune/vamp#readme">Docs <svg class="icon" aria-hidden="true" viewBox="0 0 20 20"><path d="M5 15 15 5M6 5h9v9"/></svg></a>
+      <a href="https://github.com/upamune/vamp#readme">Docs <svg class="icon" aria-hidden="true" viewBox="0 0 20 20"><path d="M10 5Q6 2 1.5 3.5V16Q6 14.5 10 17Q14 14.5 18.5 16V3.5Q14 2 10 5V17"/></svg></a>
     </nav>
     <a class="lang" lang="ja" hreflang="ja" href="ja/"><svg class="icon" aria-hidden="true" viewBox="0 0 20 20"><path d="M19 10a9 9 0 1 1-18 0 9 9 0 1 1 18 0M1 10h18M10 1c-5 4-5 14 0 18 5-4 5-14 0-18Z"/></svg> 日本語</a>
-    <a class="git" href="https://github.com/upamune/vamp">GitHub <svg class="icon" aria-hidden="true" viewBox="0 0 20 20"><path d="M5 15 15 5M6 5h9v9"/></svg></a>
+    <a class="git" href="https://github.com/upamune/vamp">GitHub <svg class="icon" aria-hidden="true" viewBox="0 0 20 20"><path d="M5 2h11v16H5a2 2 0 0 1 0-4h11M3 16V4a2 2 0 0 1 2-2M7 2v7l2-1.5L11 9V2"/></svg></a>
   </header>
   <main id="main">
     <section class="hero" aria-labelledby="headline">
       <div class="wrap">
         <div class="intro">
-          <div class="eyebrow"><span>Linux x86_64</span><a href="https://github.com/anomalyco/blood">Written in Blood <svg class="icon" aria-hidden="true" viewBox="0 0 20 20"><path d="M5 15 15 5M6 5h9v9"/></svg></a></div>
+          <div class="eyebrow"><span>Linux x86_64</span><a href="https://github.com/anomalyco/blood">Written in Blood <svg class="icon" aria-hidden="true" viewBox="0 0 20 20"><path d="M6 5l-5 5 5 5M14 5l5 5-5 5M12 2 8 18"/></svg></a></div>
           <h1 id="headline">Many models.<br>One endpoint<span>.</span></h1>
           <p>Connect OpenAI, Claude, and Gemini to the tools you already use. vamp routes requests between your subscriptions and API keys on your own machine.</p>
           <div class="actions">
@@ -100,11 +100,11 @@
         <div class="eyebrow">Local dashboard</div>
         <h2 id="inspect">Choose a route.</h2>
         <p>Pick a model to see its primary connection and fallback. Test the route locally before sending a request.</p>
-        <a class="textlink" href="https://github.com/upamune/vamp#web-ui">Explore the controls <span aria-hidden="true">↗</span></a>
+        <a class="textlink" href="https://github.com/upamune/vamp#web-ui">Explore the controls <svg class="icon" aria-hidden="true" viewBox="0 0 20 20"><path d="M10 5Q6 2 1.5 3.5V16Q6 14.5 10 17Q14 14.5 18.5 16V3.5Q14 2 10 5V17"/></svg></a>
       </div>
       <figure>
         <a href="./dashboard.png"><img src="./dashboard.png" alt="Model Routing shows RouterPlus Pass as the primary connection and Fireworks Nexus as the fallback for DeepSeek. Open full size." width="1280" height="930" loading="lazy"></a>
-        <figcaption>Model Routing · sample data · open full size</figcaption>
+        <figcaption><svg class="icon" aria-hidden="true" viewBox="0 0 20 20"><path d="M14 8a6 6 0 1 1-12 0 6 6 0 0 1 12 0Zm-2 4 6 6M5 8h6M8 5v6"/></svg> Enlarge the sample routing diagram</figcaption>
       </figure>
     </section>
     <section id="benchmarks" class="performance" aria-labelledby="speed">
@@ -112,16 +112,17 @@
         <div class="lead">
           <div class="eyebrow">Loopback benchmark</div>
           <h2 id="speed">Time to first token</h2>
-          <p>We connected to the same mock server directly and through vamp. The timer includes TCP setup and stops at the first complete SSE event with text.</p>
-          <a class="textlink" href="https://github.com/upamune/vamp#benchmarks">See the methodology <span aria-hidden="true">↗</span></a>
+          <p>We timed the first text from the same local mock server with and without vamp. The extra wait was 0.056% of a second.</p>
+          <a class="textlink" href="https://github.com/upamune/vamp#benchmarks">See the methodology <svg class="icon" aria-hidden="true" viewBox="0 0 20 20"><path d="M2 2v16h16M6 14v-4M11 14V4M16 14V7"/></svg></a>
         </div>
         <figure>
-          <figcaption>Median latency · shorter is better</figcaption>
-          <div class="bar">Direct <b>0.276 ms</b></div>
-          <meter aria-label="Direct, ms" min="0" max="0.9" value="0.276"></meter>
-          <div class="bar">vamp <b>0.834 ms</b></div>
-          <meter aria-label="Via vamp, ms" min="0" max="0.9" value="0.834"></meter>
-          <small>Linux AMD64 · Blood 0.0.28 · 5 runs × 1,000 pairs. Excludes TLS and model generation.</small>
+          <figcaption>Median time added by vamp</figcaption>
+          <p class="overhead">0.560 <span>ms</span></p>
+          <dl>
+            <div><dt>Direct</dt><dd>0.276 ms</dd></div>
+            <div><dt>Through vamp</dt><dd>0.834 ms</dd></div>
+          </dl>
+          <small>Five runs of 1,000 pairs. Overhead is the median of the differences between each run’s medians. Excludes TLS, external traffic and model generation.</small>
         </figure>
       </div>
     </section>
@@ -131,7 +132,7 @@
         <h2 id="setup">Run vamp locally.</h2>
         <p>Start with a ChatGPT subscription. For Claude, Gemini, or API keys, see the <a href="https://github.com/upamune/vamp#accounts--cli">account guide</a>.</p>
         <a href="https://github.com/upamune/vamp/releases/latest" class="textlink"><svg class="icon" aria-hidden="true" viewBox="0 0 20 20"><path d="M10 1v11m-4-4 4 4 4-4M2 12v5h16v-5"/></svg> Download for Linux</a>
-        <small id="select-tip">Click Select all in a command block, then press Ctrl+C or ⌘C to copy.</small>
+        <small id="select-tip">Click Select all in a command block, then press Ctrl+C or Command+C to copy.</small>
       </div>
       <ol>
         <li>
@@ -173,7 +174,7 @@ vamp serve</code></pre>
     <a href="https://github.com/upamune/vamp#readme">Docs</a>
     <a href="https://github.com/upamune/vamp/security/policy">Security</a>
     <a href="https://github.com/upamune/vamp/releases">Releases</a>
-    <a href="https://github.com/upamune/vamp">GitHub <svg class="icon" aria-hidden="true" viewBox="0 0 20 20"><path d="M5 15 15 5M6 5h9v9"/></svg></a>
+    <a href="https://github.com/upamune/vamp">GitHub <svg class="icon" aria-hidden="true" viewBox="0 0 20 20"><path d="M5 2h11v16H5a2 2 0 0 1 0-4h11M3 16V4a2 2 0 0 1 2-2M7 2v7l2-1.5L11 9V2"/></svg></a>
   </footer>
 </body>
 </html>

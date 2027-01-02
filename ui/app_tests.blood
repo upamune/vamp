@@ -77,7 +77,8 @@ test "Custom URL submits registered key references and refreshes the selector" {
     t.reply_text(graph_id, 200, "{\"models\":[]}")
     let data_id = t.fetches()[1].0
     t.reply_text(data_id, 200, data)
-    assert t.render_html().contains("+ Custom URL")
+    let selector = t.render_html()
+    assert selector.contains("Custom URL") && selector.contains("/assets/nav-plus.svg")
     t.send(.Edit("custom", ""))
     let html = t.render_html()
     assert html.contains("lab-key") && !html.contains("unused") && html.contains("Upstream model IDs")

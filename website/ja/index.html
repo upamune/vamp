@@ -30,16 +30,16 @@
       <a href="#routing">仕組み</a>
       <a href="#dashboard">管理画面</a>
       <a href="#install">インストール</a>
-      <a href="https://github.com/upamune/vamp#readme">ドキュメント <svg class="icon" aria-hidden="true" viewBox="0 0 20 20"><path d="M5 15 15 5M6 5h9v9"/></svg></a>
+      <a href="https://github.com/upamune/vamp#readme">ドキュメント <svg class="icon" aria-hidden="true" viewBox="0 0 20 20"><path d="M10 5Q6 2 1.5 3.5V16Q6 14.5 10 17Q14 14.5 18.5 16V3.5Q14 2 10 5V17"/></svg></a>
     </nav>
     <a class="lang" lang="en" hreflang="en" href="../"><svg class="icon" aria-hidden="true" viewBox="0 0 20 20"><path d="M19 10a9 9 0 1 1-18 0 9 9 0 1 1 18 0M1 10h18M10 1c-5 4-5 14 0 18 5-4 5-14 0-18Z"/></svg> English</a>
-    <a class="git" href="https://github.com/upamune/vamp">GitHub <svg class="icon" aria-hidden="true" viewBox="0 0 20 20"><path d="M5 15 15 5M6 5h9v9"/></svg></a>
+    <a class="git" href="https://github.com/upamune/vamp">GitHub <svg class="icon" aria-hidden="true" viewBox="0 0 20 20"><path d="M5 2h11v16H5a2 2 0 0 1 0-4h11M3 16V4a2 2 0 0 1 2-2M7 2v7l2-1.5L11 9V2"/></svg></a>
   </header>
   <main id="main">
     <section class="hero" aria-labelledby="headline">
       <div class="wrap">
         <div class="intro">
-          <div class="eyebrow"><span>Linux x86_64</span><a href="https://github.com/anomalyco/blood">Blood 言語で開発 <svg class="icon" aria-hidden="true" viewBox="0 0 20 20"><path d="M5 15 15 5M6 5h9v9"/></svg></a></div>
+          <div class="eyebrow"><span>Linux x86_64</span><a href="https://github.com/anomalyco/blood">Blood 言語で開発 <svg class="icon" aria-hidden="true" viewBox="0 0 20 20"><path d="M6 5l-5 5 5 5M14 5l5 5-5 5M12 2 8 18"/></svg></a></div>
           <h1 id="headline">いくつものモデルを、<br>ひとつの接続先で<span>。</span></h1>
           <p>vamp は個人用の LLM ゲートウェイです。いつものツールから OpenAI、Claude、Gemini に接続し、定額プランと API キーを使い分けられます。</p>
           <div class="actions">
@@ -100,11 +100,11 @@
         <div class="eyebrow">管理画面</div>
         <h2 id="inspect">モデルの接続先を選ぶ</h2>
         <p>モデルを選ぶと、最初に使う接続先と予備の接続先がわかります。プロバイダーに送信する前に、手元で経路をテストできます。</p>
-        <a class="textlink" href="https://github.com/upamune/vamp#web-ui">管理画面の使い方 <span aria-hidden="true">↗</span></a>
+        <a class="textlink" href="https://github.com/upamune/vamp#web-ui">管理画面の使い方 <svg class="icon" aria-hidden="true" viewBox="0 0 20 20"><path d="M10 5Q6 2 1.5 3.5V16Q6 14.5 10 17Q14 14.5 18.5 16V3.5Q14 2 10 5V17"/></svg></a>
       </div>
       <figure>
         <a href="../dashboard.png"><img src="../dashboard.png" alt="DeepSeek の接続先は RouterPlus Pass、予備は Fireworks Nexus。経路図を拡大する。" width="1280" height="930" loading="lazy"></a>
-        <figcaption>経路図 · サンプルデータ · クリックで拡大</figcaption>
+        <figcaption><svg class="icon" aria-hidden="true" viewBox="0 0 20 20"><path d="M14 8a6 6 0 1 1-12 0 6 6 0 0 1 12 0Zm-2 4 6 6M5 8h6M8 5v6"/></svg> サンプルの経路図を拡大</figcaption>
       </figure>
     </section>
     <section id="benchmarks" class="performance" aria-labelledby="speed">
@@ -112,16 +112,17 @@
         <div class="lead">
           <div class="eyebrow">ローカルでの実測</div>
           <h2 id="speed">最初のトークンまで</h2>
-          <p>同じモックサーバーに直接接続した場合と、vamp を通した場合を比較しました。TCP 接続開始から、テキストを含む最初の SSE イベントを受信するまでを計測しています。</p>
-          <a class="textlink" href="https://github.com/upamune/vamp#benchmarks">測定条件と結果を見る <span aria-hidden="true">↗</span></a>
+          <p>同じモックサーバーに直接つないだ場合と比べて、vamp が加えた待ち時間は 1 秒の 0.056% でした。</p>
+          <a class="textlink" href="https://github.com/upamune/vamp#benchmarks">測定条件と結果を見る <svg class="icon" aria-hidden="true" viewBox="0 0 20 20"><path d="M2 2v16h16M6 14v-4M11 14V4M16 14V7"/></svg></a>
         </div>
         <figure>
-          <figcaption>遅延の中央値 · 短いほど高速</figcaption>
-          <div class="bar">直接接続 <b>0.276 ms</b></div>
-          <meter aria-label="直接接続、ミリ秒" min="0" max="0.9" value="0.276"></meter>
-          <div class="bar">vamp <b>0.834 ms</b></div>
-          <meter aria-label="vamp 経由、ミリ秒" min="0" max="0.9" value="0.834"></meter>
-          <small>Linux AMD64 · Blood 0.0.28 · 1,000組 × 5回。TLS とモデルの生成時間は含みません。</small>
+          <figcaption>vamp 経由の追加時間（中央値）</figcaption>
+          <p class="overhead">0.560 <span>ms</span></p>
+          <dl>
+            <div><dt>直接接続</dt><dd>0.276 ms</dd></div>
+            <div><dt>vamp 経由</dt><dd>0.834 ms</dd></div>
+          </dl>
+          <small>ローカルで 1,000 組ずつ 5 回測定。追加時間は各回の中央値の差から算出。TLS、外部通信、モデルの生成時間は含みません。</small>
         </figure>
       </div>
     </section>
@@ -131,7 +132,7 @@
         <h2 id="setup">手元で動かす</h2>
         <p>ここでは ChatGPT の定額プランを使います。その他の登録方法は<a href="https://github.com/upamune/vamp#accounts--cli">接続ガイド</a>をご覧ください。</p>
         <a href="https://github.com/upamune/vamp/releases/latest" class="textlink"><svg class="icon" aria-hidden="true" viewBox="0 0 20 20"><path d="M10 1v11m-4-4 4 4 4-4M2 12v5h16v-5"/></svg> Linux 版をダウンロード</a>
-        <small id="select-tip">「全文を選択」を押すと、その手順のコマンドをまとめて選択できます。Ctrl+C または ⌘C でコピーしてください。</small>
+        <small id="select-tip">「全文を選択」を押すと、その手順のコマンドをまとめて選択できます。Ctrl+C または Command+C でコピーしてください。</small>
       </div>
       <ol>
         <li>
@@ -173,7 +174,7 @@ vamp serve</code></pre>
     <a href="https://github.com/upamune/vamp#readme">ドキュメント</a>
     <a href="https://github.com/upamune/vamp/security/policy">安全な使い方</a>
     <a href="https://github.com/upamune/vamp/releases">リリース</a>
-    <a href="https://github.com/upamune/vamp">GitHub <svg class="icon" aria-hidden="true" viewBox="0 0 20 20"><path d="M5 15 15 5M6 5h9v9"/></svg></a>
+    <a href="https://github.com/upamune/vamp">GitHub <svg class="icon" aria-hidden="true" viewBox="0 0 20 20"><path d="M5 2h11v16H5a2 2 0 0 1 0-4h11M3 16V4a2 2 0 0 1 2-2M7 2v7l2-1.5L11 9V2"/></svg></a>
   </footer>
 </body>
 </html>

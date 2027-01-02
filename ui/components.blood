@@ -55,6 +55,7 @@ priv enum ActionStyle { Primary, Outline, Danger, Assignment }
 
 @derive(Copy)
 priv struct ActionOptions {
+    icon: view str = ""
     menu: view str = ""
     variant: ActionStyle = .Outline
     disabled: bool = false
@@ -69,7 +70,8 @@ priv fn action(mut v: web.View<Msg>, key: str, title: str, msg: Msg, o: ActionOp
         v.attr("data-variant", variant)
         if !o.menu.is_empty() { dismiss(mut v, o.menu) }
         if !o.disabled { v.on_click(msg.clone()) }
-        v.text(title)
+        if !o.icon.is_empty() { symbol(mut v, o.icon.to_owned()) }
+        if !title.is_empty() { v.text(title) }
     }
 }
 
@@ -86,7 +88,7 @@ priv fn more_actions(mut v: web.View<Msg>, id: str, body: (mut web.View<Msg>, st
             v.attr("type", "button")
             v.attr("popovertarget", menu)
             v.attr("data-variant", "outline")
-            v.text("…")
+            symbol(mut v, "nav-more")
         }
         v.div(.{ class: "action-list" }) { mut v =>
             v.attr("id", menu)
@@ -133,7 +135,7 @@ priv fn symbol(mut v: web.View<Msg>, icon: str) {
     let image_class = if icon.starts_with("nav-") || icon == "ollama" || icon == "anthropic" || icon == "zai" || icon == "openai" || icon == "kimi" { "symbol mono-icon" } else { "symbol" }
     v.el("img", .{ class: image_class, decorative: true }) { mut v =>
         v.attr("src", "/assets/$icon.svg")
-        v.attr("alt", "◇")
+        v.attr("alt", "")
         v.attr("width", "20")
         v.attr("height", "20")
     }
