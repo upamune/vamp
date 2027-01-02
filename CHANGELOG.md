@@ -1,5 +1,17 @@
 # Changelog
 
+## [v0.1.3](https://github.com/upamune/vamp/compare/v0.1.2...v0.1.3) - 2027-01-02
+
+### Breaking authentication changes
+
+- Back up the database and `master.key`. Replace the two legacy tokens in the service environment with `VAMP_PROXY_MASTER_KEY` (use `sk-` followed by 32 random bytes encoded as hex). Restart vamp and issue a separate inference key to each client. Keep the vault encryption key unchanged.
+- Run `vamp passkey add` on the host. Open [the dashboard](http://localhost:8787/) and register a passkey with the single-use code within five minutes. Sign in with a passkey to add more from **Passkeys**. Use a discoverable ES256 credential with user verification.
+- Create, rotate and revoke inference keys from **API Keys** or the CLI. Both listeners accept issued keys. The master key is for local administration and MCP. Keep remote dashboard access behind Cloudflare Access.
+
+### Dashboard and website
+
+- Dashboard actions use SVG icons. The English-only website shows measured first-token overhead alongside direct and routed timings with an issued API key.
+
 ## [v0.1.2](https://github.com/upamune/vamp/compare/v0.1.1...v0.1.2) - 2027-01-02
 
 ### Gateway and dashboard

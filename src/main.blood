@@ -2,7 +2,7 @@
 namespace vamp
 
 /// `package.blood` の `version` と揃える（`main_tests.blood` で検査する）。
-pub const VERSION: str = "0.1.2"
+pub const VERSION: str = "0.1.3"
 
 pub fn main() -> u8
     needs {
