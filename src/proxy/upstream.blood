@@ -262,18 +262,42 @@ pub fn post_secret(url: str, content_type: str, move body: std.crypto.Secret<std
     std.crypto.Secret.wipe(move body)
     let built = try secret_request(url, content_type, move copy, bearer, timeouts)
     let .Ok(request) = move built else { fail SendError.BadCredential }
+    read_private_reply(url, move request, allow_private, timeouts.connect_ms, MAX_SECRET_REPLY)?
+}
+
+priv fn model_request(url: str, wire: vamp.core.WireProtocol, key: [u8]) -> http.ClientRequest fails { http.InvalidHeader } {
+    let r = http.ClientRequest.get(url).with_timeout(http.ClientTimeout {
+        connect_ms: 5000, headers_ms: 10000, total_ms: 15000, idle_ms: 5000
+    }).with_header("accept", "application/json")?.with_header("accept-encoding", "identity")?.with_header("user-agent", "vamp")?
+    if wire is .AnthropicMessages { r = r.with_header("anthropic-version", ANTHROPIC_VERSION)? }
+    if key.is_empty() { return r }
+    match wire {
+        .AnthropicMessages => with_secret_header(move r, "x-api-key", "", key)?
+        .GoogleGenAi => with_secret_header(move r, "x-goog-api-key", "", key)?
+        _ => with_secret_header(move r, "authorization", "Bearer ", key)?
+    }
+}
+
+pub fn get_models(url: str, wire: vamp.core.WireProtocol, key: [u8], local: bool) -> SecretReply
+    needs { http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SendError } {
+    let r = model_request(url, wire, key) ?? fail SendError.BadCredential
+    read_private_reply(url, move r, local, 5000, 2_097_152)?
+}
+
+priv fn read_private_reply(url: str, move request: http.ClientRequest, allow_private: bool, connect_ms: u64, limit: u64) -> SecretReply
+    needs { http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { SendError } {
     defer http.internal.zeroize_client_request(mut request)
-    let config = http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: .Some(MAX_SECRET_REPLY) }
-    let stream = send_checked(url, request, allow_private, config, timeouts.connect_ms)?
+    let config = http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: .Some(limit) }
+    let stream = send_checked(url, request, allow_private, config, connect_ms)?
     let status = stream.status()
     // 伸長で写しが残らないように、先に容量を確保する。
-    let out = std.bytes.Bytes.with_capacity(MAX_SECRET_REPLY)
+    let out = std.bytes.Bytes.with_capacity(limit)
     let whole = false
     loop {
         let step = try stream.next_chunk()
         match move step {
             .Ok(.Some(chunk)) => {
-                if out.len() + chunk.len() > MAX_SECRET_REPLY { break }
+                if out.len() + chunk.len() > limit { break }
                 out.push_bytes(chunk.view_of())
                 chunk.zeroize()
             }

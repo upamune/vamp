@@ -81,16 +81,27 @@ test "Custom URL submits registered key references and refreshes the selector" {
     assert selector.contains("Custom URL") && selector.contains("/admin/assets/nav-plus.svg")
     t.send(.Edit("custom", ""))
     let html = t.render_html()
-    assert html.contains("type=\"password\"") && html.contains("Use a saved key") && html.contains("Upstream model IDs")
+    assert html.contains("type=\"password\"") && html.contains("Use a saved key") && html.contains("Fetch models") && !html.contains("<textarea")
     t.send(.SavedKey(true))
     let saved = t.render_html()
     assert saved.contains("lab-key") && !saved.contains("unused") && !saved.contains("type=\"password\"")
-    t.send(.Submit("add_custom_url", web.Form.from_urlencoded("id=one&credential_ref=lab-key&base_url=https%3A%2F%2Fapi.example.test%2Fv1&protocol=openai-chat&billing=paid&models=org%2Fmodel%0Afast")))
-    let (id, req) = t.fetches()[2].clone()
+    let args = "id=one&credential_ref=lab-key&base_url=https%3A%2F%2Fapi.example.test%2Fv1&protocol=openai-chat&billing=paid"
+    t.send(.Submit("add_custom_url", web.Form.from_urlencoded("$args&intent=fetch")))
+    let (fetch, get_models) = t.fetches()[2].clone()
+    assert get_models.url == "/admin/api/ui/discover_models"
+    assert get_models.body is .Json(q) && text_of(json(q), "credential_ref") == "lab-key" && !q.contains("billing")
+    t.reply_text(fetch, 200, r#"["org/model","fast"]"#)
+    t.send(.PickModel("org/model", true))
+    t.send(.FilterModels("FAST"))
+    assert !t.render_html().contains("org/model") && t.render_html().contains("fast")
+    t.send(.PickModel("fast", true))
+    t.send(.PickModel("unknown", true))
+    t.send(.Submit("add_custom_url", web.Form.from_urlencoded("$args&models=ignored")))
+    let (id, req) = t.fetches()[3].clone()
     assert req.url == "/admin/api/ui/add_custom_url" && req.headers.contains(("X-Vamp-UI", "1"))
     assert req.body is .Json(raw) && text_of(json(raw), "models") == "org/model\nfast" && text_of(json(raw), "credential_ref") == "lab-key"
     t.reply_text(id, 200, "{}")
-    assert t.fetches()[3].1.url == "/admin/api/ui/get_routing_graph" && t.state().editor.is_empty()
+    assert t.fetches()[4].1.url == "/admin/api/ui/get_routing_graph" && t.state().editor.is_empty()
 }
 
 test "Basecoat controls share local brand assets and preserve accessible action names" {
@@ -251,10 +262,40 @@ test "Custom URL can submit a fresh key without caching it in the rendered form"
     let t = web.TestApp.new(app(), "{}")?
     t.send(.Edit("custom", ""))
     assert t.render_html().contains("Paste API key") && !t.render_html().contains("Use a saved key")
-    t.send(.Submit("add_custom_url", web.Form.from_urlencoded("id=lab&api_key=dummy%2Btest%3D&base_url=https%3A%2F%2Fapi.example.test%2Fv1&protocol=openai-chat&billing=paid&models=fast")))
-    let (id, req) = t.fetches()[0].clone()
+    let args = "id=lab&api_key=dummy%2Btest%3D&base_url=https%3A%2F%2Fapi.example.test%2Fv1&protocol=openai-chat&billing=paid"
+    t.send(.Submit("add_custom_url", web.Form.from_urlencoded("$args&intent=fetch")))
+    assert t.fetches()[0].1.body is .Json(q) && text_of(json(q), "api_key") == "dummy+test="
+    let call0 = t.fetches()[0].0
+    t.reply_text(call0, 200, r#"["fast"]"#)
+    t.send(.PickModel("fast", true))
+    t.send(.Submit("add_custom_url", web.Form.from_urlencoded(args)))
+    let (id, req) = t.fetches()[1].clone()
     assert req.url == "/admin/api/ui/add_custom_url_with_key" && req.headers.contains(("X-Vamp-UI", "1"))
     assert req.body is .Json(raw) && text_of(json(raw), "api_key") == "dummy+test=" && text_of(get(json(raw), "connection"), "id") == "lab"
     t.reply_text(id, 400, "{\"error\":\"Invalid settings\"}")
     assert !t.render_html().contains("dummy+test=") && t.state().editor == "custom"
+}
+
+test "editing preserves saved models when discovery fails or a model disappears" {
+    let t = web.TestApp.new(app(), r#"{"connections":[{"id":"lab","custom_models":["old"]}]}"#)?
+    t.send(.Edit("custom", "lab"))
+    let args = "base_url=http%3A%2F%2F127.0.0.1&protocol=openai-chat&intent=fetch"
+    t.send(.Submit("edit_custom_url", web.Form.from_urlencoded(args)))
+    let call0 = t.fetches()[0].0
+    t.reply_text(call0, 400, r#"{"error":"Try again"}"#)
+    assert t.render_html().contains("old") && t.state().picker.selected == ["old"]
+    t.send(.Submit("edit_custom_url", web.Form.from_urlencoded(args)))
+    let call1 = t.fetches()[1].0
+    t.reply_text(call1, 200, r#"["new"]"#)
+    assert t.render_html().contains("Not listed") && t.state().picker.selected == ["old"]
+    t.send(.PickModel("old", false))
+    t.send(.PickModel("new", true))
+    assert t.state().picker.selected == ["new"]
+    t.send(.ModelSourceChanged)
+    assert !can_save_models(t.state().picker) && t.state().picker.models.is_empty()
+}
+
+test "browser timestamps preserve local date rollover and seconds" {
+    assert display_stamp("2027-01-02 20:43:46") == "01/02 20:43:46"
+    assert display_stamp("2027-01-03 00:00:01") == "01/03 00:00:01"
 }

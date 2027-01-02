@@ -185,7 +185,27 @@ select.select { appearance: auto; text-overflow: ellipsis; cursor: pointer }
 .account summary h3 { flex: 1; min-width: 0 }
 .account .billing { color: var(--muted-ink); font-size: 14px; min-width: 8rem; text-align: end }
 .custom-url { max-width: 640px }
-.custom-url form > label:has(input[type=url]) { grid-column: auto }
+.connection-modes { max-width: 640px; border-bottom: 1px solid var(--rule) }
+.custom-url form { grid-template-columns: minmax(0,1fr); gap: var(--s5) }
+.connection-fields { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); align-items: end; gap: var(--s4); min-width: 0; margin: 0; padding: 0; border: 0 }
+.connection-fields > small { grid-column: 1 / -1 }
+.connection-fields .prefix { overflow-wrap: anywhere; font-size: 14px; padding-block: var(--s2); color: var(--muted-ink) }
+.model-picker { min-width: 0; display: grid; gap: var(--s3); padding-top: var(--s4); border-top: 1px solid var(--rule) }
+.picker-heading, .picker-filter { display: flex; gap: var(--s3); align-items: center; justify-content: space-between; flex-wrap: wrap }
+.picker-heading h2 { margin: 0; font-size: 16px; line-height: 24px; letter-spacing: -.02em }
+.picker-filter .input { flex: 1 1 160px }
+.picker-filter small { font-variant-numeric: tabular-nums }
+.picker-list { background: var(--panel); border: 1px solid var(--soft); border-radius: var(--corner); max-height: min(320px,40vh); overflow: auto; overscroll-behavior: contain }
+.picker-list label { flex-direction: row; align-items: center; gap: var(--s3); padding: var(--s3) var(--s4); min-height: 44px; font-weight: 400; cursor: pointer }
+.picker-list label + label { border-top: 1px solid var(--rule) }
+.picker-list input { width: 16px; height: 16px; flex-shrink: 0; accent-color: var(--ink); cursor: pointer }
+.picker-list span { overflow-wrap: anywhere }
+.picker-list small { margin-left: auto; flex: none }
+.picker-list label:has(:checked) { background: var(--rail); font-weight: 550 }
+.picker-list label:has(:focus-visible) { outline: 2px solid var(--focus); outline-offset: -2px }
+.picker-list p { margin: var(--s4) }
+@media (hover: hover) and (pointer: fine) { .picker-list label:hover { background: var(--hover) } }
+@container (width < 560px) { .connection-fields { grid-template-columns: minmax(0,1fr) } }
 .custom-url form > .action-bar { grid-column: 1 / -1; padding-top: var(--s4); border-top: 1px solid var(--rule) }
 .key-field small { display: block; margin-top: var(--s2) }
 .key-field { grid-column: 1 / -1; min-width: 0; position: relative }
@@ -395,3 +415,10 @@ progress.progress { display: block; width: 100%; height: 6px; accent-color: var(
 .signout { display: flex; margin: var(--s2) 0 0 }
 .signout button { width: 100% }
 .issued-key { display: block; user-select: all; overflow-wrap: anywhere; border: 1px solid var(--soft); border-radius: var(--corner); padding: var(--s4); margin-block: var(--s4) }
+
+.terminal-pair { display: grid; gap: var(--s2); max-width: 32rem; margin-bottom: var(--s6) }
+.terminal-row h2, .terminal-pair h2, .terminal-pair p { margin: 0 }
+.terminal-pair form, .terminal-pair .action-bar { display: flex; align-items: end; flex-wrap: wrap; gap: var(--s3); justify-content: start; margin-block: var(--s3) 0 }
+.terminal-pair input { font-family: monospace; text-transform: uppercase; letter-spacing: .08em }
+.terminal-row { display: flex; align-items: center; flex-wrap: wrap; justify-content: space-between; gap: var(--s3); padding-block: var(--s4); border-top: 1px solid var(--rule) }
+.terminal-row p { margin-top: var(--s1) }

@@ -1,0 +1,221 @@
+namespace vamp.mcp
+
+// An unapproved request never writes to disk. Only its polling client has the
+// 256-bit ticket. A short code lets a signed-in owner find the matching request.
+priv struct Pairing {
+    origin: str, name: str, id: str, code: str, ticket: str, expires: u64
+    credential: str = ""
+    denied: bool = false
+    next: u64 = 0
+}
+
+@derive(Copy, Eq)
+priv enum GrantState { Closed, Waiting, Approved }
+
+priv fn grant_state(g: Pairing, now: u64) -> GrantState {
+    if g.expires <= now || g.denied { return .Closed }
+    if g.credential.is_empty() { .Waiting } else { .Approved }
+}
+
+@derive(sql.Row, std.Json)
+priv struct Terminal { id: str, name: str, created_ms: u64, expires_ms: u64 }
+
+priv fn terminals(origin: str, now: u64) -> Vec<Terminal> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT t.id,t.name,t.created_ms,t.expires_ms FROM terminals t JOIN passkeys p ON p.id=t.passkey
+        WHERE p.origin=$origin AND t.expires_ms>$now ORDER BY t.created_ms DESC".query_as<Terminal>()?
+}
+
+priv fn digest_token(token: str) -> str { std.enc.base64_str(std.crypto.sha256(token), .UrlNoPad) }
+
+priv fn new_token(n: u64) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    std.enc.base64_str(std.sys.Random.bytes(n)?, .UrlNoPad)
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct DeviceAction { code: str = "", id: str = "" }
+
+priv fn device_action(t: ToolState, req: http.Request, origin: str, action: str, args: str, mut socket: http.Socket)
+    needs { sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let now = vamp.store.now_ms()
+    let sid = admin_id(header_lines(req))
+    let session = t.admin.with { mut a => a.active.get_cloned_str(sid) }
+    let .Some(s) = session else { return ui_error(mut socket, 401, "Sign in with your passkey.") }
+    if s.origin != origin || s.expires <= now { return ui_error(mut socket, 401, "Sign in again.") }
+    let a = std.json.decode<DeviceAction>(args) ?? return ui_error(mut socket, 400, "Invalid device request.")
+    if action == "revoke_device" {
+        if (sql"DELETE FROM terminals WHERE id=${a.id} AND passkey IN (SELECT id FROM passkeys WHERE origin=$origin)".exec() ?? 0) != 1 {
+            return ui_error(mut socket, 404, "Device not found.")
+        }
+        return ui_reply(mut socket, 200, "application/json", b"{}")
+    }
+    let code = enrollment_digest(a.code)
+    let result = t.admin.with { mut admin =>
+        for i in 0..admin.grants.len() {
+            let g = admin.grants[i].clone()
+            if g.origin != origin || grant_state(g, now) != .Waiting { continue }
+            if action == "review_device" && g.code == code {
+                let w = std.json.Writer.new()
+                w.object { mut w => w.field_str("id", g.id); w.field_str("name", g.name) }
+                return w.finish()
+            }
+            if g.id != a.id { continue }
+            if action == "approve_device" { admin.grants[i].credential = s.credential.clone() }
+            else if action == "deny_device" { admin.grants[i].denied = true }
+            else { continue }
+            return "{}"
+        }
+        ""
+    }
+    if result.is_empty() { return ui_error(mut socket, 400, "Invalid or expired code. Run vamp connect again.") }
+    ui_reply(mut socket, 200, "application/json", result)
+}
+
+priv fn begin_pairing(t: ToolState, origin: str, name: str, now: u64, mut socket: http.Socket)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    if !vamp.store.is_ref_id(name) || name.len() > 48 { return ui_error(mut socket, 400, "Invalid terminal name.") }
+    let ticket = new_token(32) ?? return ui_error(mut socket, 503, "Unavailable.")
+    let id = new_token(12) ?? return ui_error(mut socket, 503, "Unavailable.")
+    let code = vamp.core.enrollment_code(std.sys.Random.bytes(8) ?? return ui_error(mut socket, 503, "Unavailable."))
+    let digest = enrollment_digest(code)
+    let started = t.admin.with { mut admin =>
+        admin.grants.retain { g => g.expires > now }
+        if admin.grants.len() >= MAX_SESSIONS { return false }
+        for g in admin.grants { if g.code == digest { return false } }
+        admin.grants.push(Pairing { origin: origin.clone(), name: name.clone(), id: id.clone(),
+            ticket: digest_token(ticket), code: digest.clone(), expires: now + 300_000 })
+        true
+    }
+    if !started { return ui_error(mut socket, 429, "Too many pending requests.") }
+    let w = std.json.Writer.new()
+    w.object { mut w => w.field_str("code", code); w.field_str("ticket", ticket) }
+    ui_reply(mut socket, 200, "application/json", w.finish())
+}
+
+priv fn poll_pairing(t: ToolState, origin: str, ticket: str, now: u64, mut socket: http.Socket)
+    needs { sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    let digest = digest_token(ticket)
+    let found: Option<Pairing> = t.admin.with { mut admin =>
+        let i = admin.grants.find_index({ g => g.origin == origin && g.ticket == digest }) ?? return .None
+        let g = admin.grants[i].clone()
+        if grant_state(g, now) != .Waiting {
+            let _ = (try admin.grants.swap_remove(i)).ok()
+        } else if g.next <= now { admin.grants[i].next = now + 2_000 }
+        .Some(g)
+    }
+    let .Some(g) = found else { return ui_error(mut socket, 401, "Unknown request.") }
+    if grant_state(g, now) == .Closed { return ui_error(mut socket, 403, "Request denied or expired.") }
+    if grant_state(g, now) == .Waiting {
+        if g.next > now { return ui_error(mut socket, 429, "Slow down.") }
+        return ui_reply(mut socket, 202, "application/json", b"{}")
+    }
+    let random = new_token(32) ?? return ui_error(mut socket, 503, "Unavailable.")
+    let token = "vamp_cli_$random"
+    let hash = digest_token(token)
+    let expiry = now + 2_592_000_000
+    let _ = (try sql"DELETE FROM terminals WHERE expires_ms<=$now".exec()).ok()
+    let inserted = sql"INSERT INTO terminals(id,name,digest,passkey,created_ms,expires_ms)
+         SELECT ${g.id},${g.name},$hash,id,$now,$expiry FROM passkeys WHERE id=${g.credential} AND origin=$origin".exec() ?? 0
+    if inserted != 1 { return ui_error(mut socket, 403, "Approval no longer valid.") }
+    let w = std.json.Writer.new()
+    w.object { mut w => w.field_str("token", token) }
+    ui_reply(mut socket, 200, "application/json", w.finish())
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct TerminalRequest {
+    action: str
+    name: str = ""
+    secret: str = ""
+    callback: str = ""
+}
+
+@derive(sql.Row, std.Json)
+pub struct RemoteAccount { pub id: str, pub provider: str, pub state: str }
+
+// A separate tunnel Host exposes only this protocol. Never accept a browser
+// session, a master key or an inference key here, even on the local listener.
+priv fn serve_terminal(t: ToolState, hub: vamp.store.Hub, auth: vamp.auth.AuthManager, req: http.Request, host: str, mut socket: http.Socket)
+    needs { sql.Db, http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    let lines = header_lines(req)
+    let h = read_headers(lines)
+    let origin = if !t.options.ui_origin.is_empty() && host == "vamp-cli.invalid" {
+        t.options.ui_origin.clone()
+    } else if is_local_authority(host) { "http://$host" } else { return ui_error(mut socket, 403, "Invalid host.") }
+    if !(req.method() is .Post) || !req.query().is_empty() || !is_json(h) || req.body_bytes().len() > 24_576 ||
+        !(h.origin is .Absent) || !(find_header(lines, "cookie") is .Absent) || !(find_header(lines, "sec-fetch-site") is .Absent) ||
+        !(find_header(lines, "x-api-key") is .Absent) || !(find_header(lines, "x-goog-api-key") is .Absent) {
+        return ui_error(mut socket, 403, "Use the vamp CLI.")
+    }
+    let a = std.json.decode<TerminalRequest>(std.text.from_utf8_slice(req.body_bytes()) ?? "") ?? return ui_error(mut socket, 400, "Invalid request.")
+    let now = vamp.store.now_ms()
+    let authorization = find_header(lines, "authorization")
+    if a.action == "begin" && authorization is .Absent { return begin_pairing(t, origin, a.name, now, mut socket) }
+    let .One(header) = authorization else { return ui_error(mut socket, 401, "Connect first.") }
+    if !header.starts_with("Bearer ") { return ui_error(mut socket, 401, "Connect first.") }
+    let token = header[7..]
+    if a.action == "poll" && token.len() == 43 { return poll_pairing(t, origin, token, now, mut socket) }
+    if !token.starts_with("vamp_cli_") || token.len() != 52 { return ui_error(mut socket, 401, "Connect first.") }
+    let hash = digest_token(token)
+    let found = sql"SELECT t.id,t.name,t.created_ms,t.expires_ms FROM terminals t JOIN passkeys p ON p.id=t.passkey
+        WHERE t.digest=$hash AND t.expires_ms>$now AND p.origin=$origin".query_opt<Terminal>() ?? return ui_error(mut socket, 503, "Unavailable.")
+    let .Some(device) = found else { return ui_error(mut socket, 401, "Connect again.") }
+    if a.action == "status" { return ui_reply(mut socket, 200, "application/json", std.json.encode(device)) }
+    if a.action == "disconnect" {
+        if (sql"DELETE FROM terminals WHERE digest=$hash".exec() ?? 0) != 1 { return ui_error(mut socket, 503, "Unavailable.") }
+        return ui_reply(mut socket, 200, "application/json", b"{}")
+    }
+    if a.action == "list" {
+        let rows = sql"SELECT id,provider,state FROM connections ORDER BY priority".query_as<RemoteAccount>() ?? return ui_error(mut socket, 503, "Unavailable.")
+        return ui_reply(mut socket, 200, "application/json", std.json.encode(rows))
+    }
+    let reply = terminal_login(t, hub, auth, device.id, move a, now) ?? return ui_error(mut socket, 400, "Could not add this account.")
+    ui_reply(mut socket, 200, "application/json", reply)
+}
+
+priv fn terminal_login(t: ToolState, hub: vamp.store.Hub, auth: vamp.auth.AuthManager, device: str, move a: TerminalRequest, now: u64) -> str
+    needs { sql.Db, http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Refusal, sql.Error, vamp.store.RepoError, vamp.store.VaultError, std.os.Errno, vamp.auth.OAuthError } {
+    let by = vamp.store.Stamp { actor: .Cli, now_ms: now }
+    // The client never supplies a credential ID, origin, routing rule or OAuth session ID.
+    if a.action == "finish" {
+        let login = sql"SELECT login_id FROM terminals WHERE id=$device".scalar<str>()?
+        if login.is_empty() { fail refuse("Start login first.") }
+        let args = CompleteLoginArgs { session_id: login.clone(), callback_url: if a.callback.is_empty() { .None } else { .Some(a.callback.clone()) } }
+        let done = complete_login_tool(t, hub, auth, args, by)?
+        if done.status == "done" {
+            let _ = sql"UPDATE terminals SET login_id='' WHERE id=$device AND login_id=$login".exec()?
+        }
+        return std.json.encode(done)
+    }
+    if a.action != "claude" && a.action != "codex" && a.action != "gemini" && a.action != "fireworks-nexus" && a.action != "routerplus-pass" { fail refuse("Unsupported provider.") }
+    let id = "${a.action}-${new_token(9)?}"
+    if a.action == "codex" || a.action == "gemini" {
+        let codex = a.action == "codex"
+        let prompt = start_login_tool(auth, StartLoginArgs {
+            vendor: if codex { .Codex } else { .Gemini }, method: if codex { .Device } else { .Browser }, credential_ref: id.clone()
+        })?
+        let _ = sql"UPDATE terminals SET login_id=${prompt.session_id} WHERE id=$device".exec()?
+        prompt.session_id = ""
+        return std.json.encode(prompt)
+    }
+    let key = std.crypto.Secret.new(std.text.into_bytes(move a.secret))
+    if a.action == "claude" {
+        let _ = auth.register_setup_token(id, move key, by)?
+        let _ = t.gate.with { mut _ => ensure_connection(auth, .ClaudeOAuth, id, by)? }
+    } else {
+        defer std.crypto.Secret.wipe(move key)
+        let nexus = a.action == "fireworks-nexus"
+        let prefix = if nexus { "fw_" } else { "tm_vk_" }
+        let raw = key.expose_bytes()
+        if !vamp.store.is_token(raw) || raw.len() <= prefix.len() || !std.bytes.eq(raw[..prefix.len()], prefix) {
+            fail refuse("Invalid subscription.")
+        }
+        let plan: vamp.auth.Plan = if nexus { .FireworksNexus } else { .RouterPlusPass }
+        let spec = vamp.auth.plan_connection(plan, id, id)
+        t.gate.with { mut _ => auth.vault.with { mut v => vamp.store.add_key_connection(v, spec, raw, by)? } }
+    }
+    let _ = hub.reload(now)?
+    std.json.encode(CompleteLoginOut { status: "done", connection_id: .Some(id) })
+}

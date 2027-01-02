@@ -1,0 +1,76 @@
+namespace vamp.mcp
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct ModelDiscovery {
+    base_url: str
+    protocol: str
+    credential_ref: Option<str> = .None
+    api_key: str = ""
+}
+
+priv fn parse_model_list(body: str, gemini: bool) -> Vec<str> {
+    let ids: Vec<str> = []
+    let root = std.json.Value.parse(body) ?? return ids
+    let .Some(list) = root.get_view(if gemini { "models" } else { "data" }) else { return ids }
+    let seen: Map<str, bool> = Map.new()
+    for i in 0..list.len() {
+        let .Some(row) = list.at_view(i) else { continue }
+        let .Some(field) = row.get_view(if gemini { "name" } else { "id" }) else { continue }
+        let name = field.to_owned().as_str() ?? continue
+        let id = if gemini && name.starts_with("models/") { name[7..].clone() } else { move name }
+        if !vamp.core.is_model_id(id) || seen.lookup(id).is_some() { continue }
+        seen.insert(id.clone(), true)
+        ids.push(move id)
+        if ids.len() > 4096 { break }
+    }
+    ids
+}
+
+priv fn discovery_key(auth: vamp.auth.AuthManager, ref_id: Option<str>, base: str, move raw: str)
+    -> std.crypto.Secret<std.bytes.Bytes> needs { sql.Db } fails { Refusal } {
+    let key = std.crypto.Secret.new(std.text.into_bytes(move raw))
+    if ref_id is .Some(id) {
+        let empty = key.expose_bytes().is_empty()
+        std.crypto.Secret.wipe(move key)
+        if !empty { fail refuse("Choose a saved key or enter a new one.") }
+        let info = vamp.store.credential_info(id) ?? fail refuse("Could not read the saved key.")
+        let .Some(k) = info else { fail refuse("Saved key not found.") }
+        if k.kind != "api_key" || k.provider == "fireworks" || k.provider == "routerplus" || k.origin != (vamp.store.url_origin(base) ?? "") {
+            fail refuse("Choose a key for this server.")
+        }
+        return auth.vault.with { mut v => vamp.store.open_credential(v, id, base) ?? fail refuse("Could not unlock the saved key.") }
+    }
+    if !key.expose_bytes().is_empty() && !vamp.store.is_token(key.expose_bytes()) {
+        std.crypto.Secret.wipe(move key)
+        fail refuse("Enter an API key without spaces.")
+    }
+    move key
+}
+
+priv fn discover_models(auth: vamp.auth.AuthManager, move input: ModelDiscovery) -> Vec<str>
+    needs { sql.Db, http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Refusal } {
+    let ModelDiscovery { base_url, protocol, credential_ref, api_key } = move input
+    let (wire, local) = custom_endpoint(protocol, base_url, credential_ref.is_some() || !api_key.is_empty())?
+    let key = discovery_key(auth, credential_ref, base_url, move api_key)?
+    defer std.crypto.Secret.wipe(move key)
+    let base = vamp.core.without_slashes(base_url)
+    let gemini = wire is .GoogleGenAi
+    let version = if gemini { "/v1beta" } else { "/v1" }
+    let root = vamp.store.url_origin(base) == .Some(base)
+    let url = if root && !(wire is .OpenAiChat || wire is .OpenAiResponses) { "$base$version/models" } else { "$base/models" }
+    let first = vamp.proxy.get_models(url, wire, key.expose_bytes(), local) ?? fail refuse("Could not reach the model list. Check the base URL and retry.")
+    let reply = if root && first.status == 404 && (wire is .OpenAiChat || wire is .OpenAiResponses) {
+        std.crypto.Secret.wipe(first.into_body())
+        vamp.proxy.get_models("$base/v1/models", wire, key.expose_bytes(), local) ?? fail refuse("Could not reach the model list.")
+    } else { move first }
+    let status = reply.status
+    let body = reply.into_body()
+    defer std.crypto.Secret.wipe(move body)
+    if status == 401 || status == 403 { fail refuse("The provider rejected the API key. Check its permissions.") }
+    if status != 200 { fail refuse("The model list returned HTTP $status. Check the base URL.") }
+    let models = parse_model_list(std.text.from_utf8_slice(body.expose_bytes()) ?? "", gemini)
+    if models.is_empty() { fail refuse("No compatible models found. Check the API protocol and base URL.") }
+    if models.len() > 4096 { fail refuse("The provider returned more than 4096 models.") }
+    models
+}

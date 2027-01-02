@@ -1,0 +1,63 @@
+namespace dashboard
+
+// Format each instant in the browser so historical and future dates use the
+// correct daylight-saving rules. No visitor time zone is sent to the gateway.
+priv fn add_stamp(mut times: Vec<u64>, record: std.json.Value, key: str) {
+    let ms = count(record, key)
+    if ms > 0 && times.len() < 1024 && !times.contains(ms) { times.push(ms) }
+}
+
+priv fn collect_exclusions(mut times: Vec<u64>, route: std.json.Value) {
+    for row in rows(route, "excluded") { add_stamp(mut times, row, "until_ms") }
+}
+
+priv fn localize(mut s: State, mut c: web.Cmds<Msg>) {
+    let data = json(s.data)
+    let times: Vec<u64> = []
+    add_stamp(mut times, data, "at_ms")
+    for row in rows(data, "requests") { add_stamp(mut times, row, "ts_ms") }
+    for row in rows(data, "connections") {
+        add_stamp(mut times, row, "pause_until_ms")
+        for cd in rows(row, "cooldowns") { add_stamp(mut times, cd, "until_ms") }
+    }
+    for row in rows(data, "devices") {
+        add_stamp(mut times, row, "created_ms")
+        add_stamp(mut times, row, "expires_ms")
+    }
+    for row in rows(data, "keys") {
+        add_stamp(mut times, row, "expires_ms")
+        add_stamp(mut times, row, "last_ms")
+    }
+    for row in rows(data, "limits") {
+        for quota in ["short_quota", "weekly_quota"] { add_stamp(mut times, get(row, quota), "resets_at_ms") }
+    }
+    if s.tab == "Routing" || s.tab == "Connections" {
+        for model in rows(json(s.graph), "models") { collect_exclusions(mut times, model) }
+        collect_exclusions(mut times, json(s.result))
+    }
+    if times.is_empty() { return }
+    let batch: Vec<web.IntlItem> = []
+    for ms in times {
+        batch.push(.DateTime { epoch_ms: ms.to_i64(), options: web.DateTimeOptions {
+            locale: "sv-SE", date_style: .Short, time_style: .Medium, hour12: .Some(false)
+        } })
+    }
+    s.time_batch += 1
+    s.times = move times
+    c.format_intl("times-${s.time_batch}", batch)
+}
+
+priv fn mounted(mut s: State, _env: web.Env, mut c: web.Cmds<Msg>) { localize(mut s, mut c) }
+
+priv fn display_stamp(raw: str) -> str {
+    if raw.len() == 19 && raw.byte(4) == '-' && raw.byte(7) == '-' && raw.byte(10) == ' ' {
+        return raw[5..].clone().replace("-", "/")
+    }
+    raw.clone()
+}
+
+priv fn stamp(s: State, ms: u64) -> str {
+    if s.local_times.lookup(ms) is .Some(text) && !text.is_empty() { return text.clone() }
+    if s.time_batch == 0 { return "" }
+    "${utc_stamp(ms)} UTC"
+}

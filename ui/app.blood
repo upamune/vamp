@@ -2,6 +2,9 @@
 namespace dashboard
 
 pub struct State {
+    pub times: Vec<u64> = []
+    pub local_times: Map<u64, str> = Map.new()
+    pub time_batch: u64 = 0
     pub data: str
     pub tab: str = "Overview"
     pub editor: str = ""
@@ -16,6 +19,7 @@ pub struct State {
     pub result: str = ""
     pub period: str = "today"
     pub group: str = "connection"
+    pub picker: ModelPicker = ModelPicker {}
     pub saved_key: bool = false
     pub discovery: str = ""
     pub next_tab: str = ""
@@ -32,11 +36,15 @@ pub enum Msg {
     Inspect(str)
     Search(str)
     SavedKey(bool)
+    ModelSourceChanged
+    FilterModels(str)
+    PickModel(str, bool)
     Page(u64)
     AliasPage(u64)
     Run(str, str)
     Submit(str, web.Form)
     Refresh
+    Formatted(web.IntlResult)
     Reply(web.RequestId, Result<web.Response, web.NetError>)
 }
 
@@ -48,12 +56,16 @@ pub fn page(data: str, boot_url: str) -> Vec<u8> {
 }
 
 pub fn app() -> web.App<State, Msg, str> {
-    web.App.from<State, Msg, str>("vamp_ui", init, draw, on).listen(listen)
+    web.App.from<State, Msg, str>("vamp_ui", init, draw, on).listen(listen).on_mount(mounted)
 }
 
-priv fn init(move data: str) -> State { State { data } }
+priv fn init(move data: str) -> State {
+    let tab = if text_of(json(data), "device_page") == "true" { "Devices" } else { "Overview" }
+    State { data, tab }
+}
 
 priv fn listen(s: State, mut sub: web.Subs<Msg>) {
+    sub.intl("times-${s.time_batch}") { move result => .Formatted(move result) }
     sub.responses { id, move reply => .Reply(id, move reply) }
     if s.tab == "Overview" { sub.every("refresh", std.time.millis(15_000), .Refresh) }
 }
@@ -75,6 +87,7 @@ priv fn usage(mut s: State, mut c: web.Cmds<Msg>) {
 
 priv fn enter_tab(mut s: State, tab: str) {
     s.tab = tab.clone()
+    s.picker = ModelPicker {}
     s.saved_key = false
     s.alias_query = ""
     s.alias_offset = 0
@@ -90,11 +103,11 @@ priv fn enter_tab(mut s: State, tab: str) {
 }
 
 priv fn reading(name: str) -> bool {
-    name == "overview" || name == "get_routing_graph" || name == "get_usage" || name == "discover"
+    name == "overview" || name == "get_routing_graph" || name == "get_usage" || name == "discover" || name == "discover_models"
 }
 
 priv fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
-    if s.inflight is .Some(id) && !(msg is .Reply(_, _)) {
+    if s.inflight is .Some(id) && !(msg is .Reply(_, _)) && !(msg is .Formatted(_)) {
         // Navigation may supersede a read, never a mutation. A late reply must not
         // overwrite the new tab, even when the host has already received it.
         if !(msg is .Tab(_) && reading(s.pending)) && !(s.pending == "overview" && !(msg is .Refresh)) {
@@ -129,9 +142,24 @@ priv fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
             s.notice = ""
         }
         .Page(offset) => { s.selected = ""; s.offset = offset; s.editor = ""; s.id = ""; s.notice = ""; s.error = "" }
-        .SavedKey(saved) => { s.saved_key = saved; s.error = "" }
+        .SavedKey(saved) => { s.saved_key = saved; s.picker = ModelPicker {}; s.error = "" }
+        .ModelSourceChanged => { s.picker = ModelPicker {}; s.error = "" }
+        .FilterModels(query) => s.picker.filter = move query
+        .PickModel(model, checked) => {
+            s.error = ""
+            if !checked { s.picker.selected = [x.clone() for x in s.picker.selected if x != model] }
+            else if s.picker.models.contains(model) && !s.picker.selected.contains(model) {
+                s.picker.selected.push(move model)
+            }
+        }
         .Edit(editor, id) => {
             s.saved_key = false
+            s.picker = ModelPicker {}
+            if editor == "custom" && !id.is_empty() {
+                let row = find_row(rows(json(s.data), "connections"), "id", id)
+                s.picker.selected = [x.as_str() ?? "" for x in rows(row, "custom_models")]
+                s.picker.models = s.picker.selected.clone()
+            }
             s.editor = move editor
             s.id = move id
             if s.editor == "dry" {
@@ -185,6 +213,20 @@ priv fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
                 request(mut s, mut c, name, w.finish())
                 return
             }
+            if name == "add_custom_url" || name == "edit_custom_url" {
+                if form.get("intent") == .Some("fetch") {
+                    let w = std.json.Writer.new()
+                    w.object { mut w =>
+                        for k in ["protocol", "base_url", "credential_ref", "api_key"] {
+                            if form.get(k) is .Some(value) && !value.is_empty() { w.field_str(k, value) }
+                        }
+                    }
+                    request(mut s, mut c, "discover_models", w.finish())
+                    return
+                }
+                if !can_save_models(s.picker) { s.error = "Select 1 to 128 models."; return }
+                form.set("models", std.text.join(s.picker.selected, "\n"))
+            }
             let body = encode_form(form) ?? { s.error = "Check the numeric fields."; return }
             // Never retain a pasted secret in State or include it in the generic serializer.
             if name == "add_custom_url" && form.get("api_key") is .Some(key) && !key.is_empty() {
@@ -197,6 +239,11 @@ priv fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
                 return
             }
             request(mut s, mut c, name, body)
+        }
+        .Formatted(result) => {
+            if result.values.len() != s.times.len() { return }
+            s.local_times = Map.new()
+            for i in 0..s.times.len() { s.local_times.insert(s.times[i], display_stamp(result.values[i])) }
         }
         .Refresh => request(mut s, mut c, "overview", "")
         .Reply(id, reply) => {
@@ -220,9 +267,27 @@ priv fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
                     s.result = move body
                     request(mut s, mut c, "overview", "")
                 }
+                "review_device" => { s.result = move body; s.editor = "review" }
+                "approve_device" | "deny_device" | "revoke_device" => {
+                    s.editor = ""
+                    s.result = ""
+                    s.notice = match action {
+                        "approve_device" => "Approved. Return to your terminal."
+                        "deny_device" => "Request denied."
+                        _ => "Device disconnected."
+                    }
+                    request(mut s, mut c, "overview", "")
+                }
                 "overview" => s.data = move body
                 "get_routing_graph" => { s.graph = move body; request(mut s, mut c, "overview", "") }
                 "get_usage" => { s.result = move body; request(mut s, mut c, "overview", "") }
+                "discover_models" => {
+                    let models = std.json.decode<Vec<str>>(body) ?? []
+                    if models.is_empty() { s.error = "No models found."; return }
+                    s.picker.models = move models
+                    s.picker.filter = ""
+                    s.picker.loaded = true
+                }
                 "discover" => { s.discovery = move body; s.result = "" }
                 "explain_route" | "check_access" | "start_subscription_login" => s.result = move body
                 "complete_subscription_login" => {
@@ -234,7 +299,7 @@ priv fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
                 }
                 "import_cli_subscriptions" => { s.result = move body; request(mut s, mut c, "overview", "") }
                 _ => {
-                    if action == "add_custom_url" || action == "add_custom_url_with_key" || action == "edit_custom_url" { s.query = ""; s.offset = 0; s.by_task = false; s.selected = "" }
+                    if action == "add_custom_url" || action == "add_custom_url_with_key" || action == "edit_custom_url" { s.picker = ModelPicker {}; s.query = ""; s.offset = 0; s.by_task = false; s.selected = "" }
                     if action == "remove_model_alias" || action == "change_top" { s.offset = 0 }
                     if action == "remove_model_alias" || action == "set_model_alias" || action == "set_feature" { s.alias_offset = 0 }
                     s.notice = "Changes saved."
@@ -244,6 +309,7 @@ priv fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
                     else { request(mut s, mut c, "overview", "") }
                 }
             }
+            if action == "overview" || action == "explain_route" || action == "check_access" { localize(mut s, mut c) }
         }
     }
 }
@@ -253,7 +319,7 @@ priv fn encode_form(form: web.Form) -> Option<str> {
     let w = std.json.Writer.new()
     let valid = true
     w.object { mut w =>
-        for name in ["scope", "connections", "upstream", "models", "effort", "id", "connection_id", "provider", "protocol", "billing", "auth", "base_url", "credential_ref", "routing_rule", "alias", "target_model", "model", "thread_id", "action", "mode", "vendor", "method", "session_id", "callback_url"] {
+        for name in ["code", "scope", "connections", "upstream", "models", "effort", "id", "connection_id", "provider", "protocol", "billing", "auth", "base_url", "credential_ref", "routing_rule", "alias", "target_model", "model", "thread_id", "action", "mode", "vendor", "method", "session_id", "callback_url"] {
             if form.get(name) is .Some(value) && !value.is_empty() { w.field_str(name, value) }
         }
         for name in ["allow_paid_fallback", "sticky_enabled", "stream"] {

@@ -48,7 +48,7 @@ priv fn route_map(mut v: web.View<Msg>, s: State, data: std.json.Value) {
     let models = rows(json(s.graph), "models")
     let paths = rows(data, "paths")
     if s.editor == "path" {
-        path_editor(mut v, s.id, models, rows(data, "connections"), paths)
+        path_editor(mut v, s, s.id, models, rows(data, "connections"), paths)
         return
     }
     let accounts = rows(data, "connections")
@@ -149,7 +149,7 @@ priv fn connection_choice(mut v: web.View<Msg>, accounts: [std.json.Value], fiel
     }
 }
 
-priv fn path_editor(mut v: web.View<Msg>, id: str, models: [std.json.Value], accounts: [std.json.Value], paths: [std.json.Value]) {
+priv fn path_editor(mut v: web.View<Msg>, s: State, id: str, models: [std.json.Value], accounts: [std.json.Value], paths: [std.json.Value]) {
     let path = find_row(paths, "model", id)
     let route = find_row(models, "model", id)
     let steps = rows(route, "routes")
@@ -174,6 +174,6 @@ priv fn path_editor(mut v: web.View<Msg>, id: str, models: [std.json.Value], acc
             hidden(mut v, "model", id)
         }
         if !path.is_null() { action(mut v, "reset", "Restore automatic routing", .Run("clear_path", one_arg("model", id))) }
-        if !route.is_null() { graph(mut v, route) }
+        if !route.is_null() { graph(mut v, s, route) }
     }
 }

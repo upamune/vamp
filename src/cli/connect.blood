@@ -1,0 +1,123 @@
+namespace vamp.cli
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct TerminalConfig { origin: str, token: str }
+
+@derive(std.Json)
+priv struct PairPrompt { ticket: str, code: str }
+
+@derive(std.Json)
+priv struct IssuedTerminal { token: str }
+
+priv fn terminal_path() -> str needs { std.sys.Env } fails { Problem } {
+    let dir = vamp.store.default_directory() ?? fail problem("Set HOME to an absolute path.")
+    std.path.join(dir, "terminal.json")
+}
+
+priv fn valid_gateway(origin: str) -> bool {
+    vamp.store.is_origin(origin) && (origin.starts_with("https://") ||
+        origin.starts_with("http://") && vamp.mcp.is_local_authority(origin[7..]))
+}
+
+priv fn check_terminal(c: TerminalConfig) fails { Problem } {
+    if !valid_gateway(c.origin) || !c.token.starts_with("vamp_cli_") || c.token.len() != 52 || !vamp.store.is_token(c.token) {
+        fail problem("Invalid terminal credential.")
+    }
+}
+
+priv fn read_terminal() -> TerminalConfig needs { std.sys.Fs, std.sys.Env } fails { Problem } {
+    let bytes = vamp.store.read_key_file(terminal_path()?, 4096) ?? fail problem("Run vamp connect first. The terminal file must be private (0600).")
+    let c = std.json.decode<TerminalConfig>(bytes.into_str_lossy()) ?? fail problem("Invalid terminal file.")
+    check_terminal(c)?
+    c
+}
+
+priv fn save_terminal(path: str, c: TerminalConfig) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+    defer std.sys.Fs.close_quiet(move fd)
+    errdefer { let _ = try std.sys.Fs.remove(path) }
+    std.sys.Fs.write_all(fd, std.json.encode(c))?
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+// post_secret verifies TLS and never follows redirects. Nothing from a remote
+// response is printed as an error, passed to a shell, or used as a gateway URL.
+priv fn terminal_call(c: TerminalConfig, action: str, field: str = "", value: [u8] = b"") -> (u16, str)
+    needs { http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
+    let origin = c.origin.clone()
+    let token = c.token.clone()
+    if !valid_gateway(origin) { fail problem("Expected an HTTPS gateway origin or HTTP on loopback.") }
+    let op: [u8] = action
+    let body = if field.is_empty() { vamp.auth.json_body([("action", op)]) } else {
+        vamp.auth.json_body([("action", op), (field.clone(), value)])
+    }
+    let bearer: Option<[u8]> = if token.is_empty() { .None } else { .Some(token) }
+    let response = vamp.proxy.post_secret("$origin/cli", "application/json", move body, bearer, origin.starts_with("http://"),
+        vamp.proxy.Timeouts { stream_head_ms: 15_000, idle_ms: 15_000 }) catch { _ => fail problem("Could not reach the gateway. Check the origin and TLS certificate.") }
+    let status = response.status
+    let reply = response.into_body()
+    defer std.crypto.Secret.wipe(move reply)
+    if status == 401 && action != "disconnect" { fail problem("Terminal access expired or was revoked. Run vamp disconnect, then vamp connect.") }
+    if status == 403 { fail problem("Request denied or expired.") }
+    if status == 429 { fail problem("Too many requests. Wait before reconnecting.") }
+    if status == 404 || status / 100 == 3 { fail problem("The gateway must expose POST /cli without browser redirects.") }
+    if status == 401 && action == "disconnect" { return (status, "") }
+    if status != 200 && !(status == 202 && action == "poll") { fail problem("Gateway refused $action (HTTP $status).") }
+    (status, std.text.from_utf8_slice(reply.expose_bytes()) ?? fail problem("Invalid gateway response."))
+}
+
+priv fn open_browser(url: str) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var("SSH_CONNECTION").is_some() || std.sys.Env.var("SSH_TTY").is_some() { return }
+    let program = if std.sys.Fs.exists("/System/Library/CoreServices") ?? false { "/usr/bin/open" } else { "/usr/bin/xdg-open" }
+    let cmd = std.sys.argv_command([program, url.clone()])
+    cmd.timeout_ns = 5_000_000_000
+    let _ = (try std.sys.Process.run_status(cmd)).ok()
+}
+
+priv fn connect_terminal(a: ConnectArgs)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
+    let origin = vamp.core.without_slashes(a.origin)
+    if !valid_gateway(origin) { fail problem("Use an HTTPS gateway origin without a path, or http://localhost:8787.") }
+    if origin.starts_with("http://") && !origin.starts_with("http://localhost") {
+        fail problem("Use http://localhost with your port. Passkeys need a hostname.")
+    }
+    if !vamp.store.is_ref_id(a.name) || a.name.len() > 48 { fail problem("Use a short terminal name with letters, digits, dots, dashes or underscores.") }
+    let path = terminal_path()?
+    if std.sys.Fs.exists(path) ?? true { fail problem("Run vamp disconnect before connecting again.") }
+    vamp.store.make_private_parent(path) catch { _ => fail problem("Cannot prepare a private configuration directory.") }
+    let (_, body) = terminal_call(TerminalConfig { origin: origin.clone(), token: "" }, "begin", "name", a.name)?
+    let prompt = read_result<PairPrompt>(body)?
+    if prompt.ticket.len() != 43 || !vamp.store.is_token(prompt.ticket) || prompt.code.len() != 9 || !vamp.store.is_ref_id(prompt.code) {
+        fail problem("Invalid pairing response.")
+    }
+    let pending = TerminalConfig { origin: origin.clone(), token: prompt.ticket.clone() }
+    let link = "$origin/admin/device"
+    say("Open $link and enter this code within five minutes:\n\n    ${prompt.code}\n")
+    let deadline = std.sys.Clock.now() + 300_000_000_000
+    if !a.device { open_browser(link) }
+    while std.sys.Clock.now() < deadline {
+        std.sys.Clock.sleep(std.time.millis(2500))
+        let (status, result) = terminal_call(pending, "poll")?
+        if status == 202 { continue }
+        let c = TerminalConfig { origin: origin.clone(), token: read_result<IssuedTerminal>(result)?.token.clone() }
+        check_terminal(c)?
+        if (try save_terminal(path, c)) is .Err(_) {
+            let _ = (try terminal_call(c, "disconnect")).ok()
+            fail problem("Could not save the credential. Check Devices for any unused connection.")
+        }
+        say("Connected to $origin. Run vamp auth list to see connections.")
+        return
+    }
+    fail problem("Pairing expired. Run vamp connect again.")
+}
+
+priv fn disconnect_terminal(forget: bool)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, http.HostLookup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
+    if !forget {
+        let c = read_terminal()?
+        let _ = terminal_call(c, "disconnect")?
+    }
+    std.sys.Fs.remove(terminal_path()?) catch { _ => fail problem("Could not remove the terminal file.") }
+    say(if forget { "Local credential removed. Revoke the terminal in Devices." } else { "Disconnected." })
+}

@@ -1,0 +1,77 @@
+namespace vamp.cli
+
+priv fn remote_auth(action: str)
+    needs { std.sys.Stdio, std.sys.Tty, std.sys.Env, std.sys.Fs, std.sys.Process, http.HostLookup, http.Tls, tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
+    let c = read_terminal()?
+    let result = match action {
+        "status" => {
+            let _ = terminal_call(c, "status")?
+            say("Connected to ${c.origin}.")
+            return
+        }
+        "list" => {
+            let (_, reply) = terminal_call(c, "list")?
+            let accounts = read_result<Vec<vamp.mcp.RemoteAccount>>(reply)?
+            if accounts.is_empty() { say("No connections.") }
+            for account in accounts {
+                if vamp.store.is_ref_id(account.id) && vamp.store.is_ref_id(account.provider) && vamp.store.is_ref_id(account.state) {
+                    say("${account.id}  ${account.provider}  ${account.state}")
+                }
+            }
+            return
+        }
+        "claude" | "fireworks-nexus" | "routerplus-pass" => {
+            let label = if action == "claude" { "Token from claude setup-token" } else { "API key" }
+            let secret = read_secret("$label for $action on ${c.origin}: ")?
+            defer std.crypto.Secret.wipe(move secret)
+            let (_, reply) = terminal_call(c, action, "secret", secret.expose_bytes())?
+            read_result<vamp.mcp.CompleteLoginOut>(reply)?
+        }
+        "codex" | "gemini" => provider_oauth(c, action)?
+        _ => fail problem("Expected status, list, codex, gemini, claude, fireworks-nexus or routerplus-pass.")
+    }
+    let id = result.connection_id ?? ""
+    if result.status != "done" || !vamp.store.is_ref_id(id) { fail problem("The gateway did not confirm this connection.") }
+    say("Added $id on ${c.origin}.")
+}
+
+priv fn provider_oauth(c: TerminalConfig, action: str) -> vamp.mcp.CompleteLoginOut
+    needs { std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Env, http.HostLookup, http.Tls, tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
+    let (_, reply) = terminal_call(c, action)?
+    let prompt = read_result<vamp.mcp.StartLoginOut>(reply)?
+    if action == "codex" {
+        if prompt.url != "https://auth.openai.com/codex/device" || !vamp.store.is_ref_id(prompt.user_code) {
+            fail problem("Unexpected Codex device prompt.")
+        }
+        say("Open ${prompt.url} and enter ${prompt.user_code} to add Codex on ${c.origin}.")
+        open_browser(prompt.url)
+        let deadline = std.sys.Clock.now() + 900_000_000_000
+        while std.sys.Clock.now() < deadline {
+            std.sys.Clock.sleep(std.time.millis(std.num.min(std.num.max(prompt.poll_interval_ms, 1000), 30_000).to_i64()))
+            let (_, body) = terminal_call(c, "finish")?
+            let done = read_result<vamp.mcp.CompleteLoginOut>(body)?
+            if done.status != "pending" { return done }
+        }
+        fail problem("Codex login expired.")
+    }
+    if !prompt.url.starts_with("https://accounts.google.com/o/oauth2/v2/auth?") || prompt.url.len() > 8192 {
+        fail problem("Unexpected Google sign-in URL.")
+    }
+    let url: [u8] = prompt.url
+    for b in url { if b <= 32 || b > 126 { fail problem("Invalid Google sign-in URL.") } }
+    let opened = try std.sys.Net.listen(std.sys.SocketAddr.localhost(1456), std.sys.ListenOptions {})
+    let .Ok(listener) = move opened else { fail problem("Port 1456 is in use.") }
+    defer std.sys.Net.close_quiet(move listener)
+    say("Open this link on this machine to add Gemini on ${c.origin}:\n${prompt.url}")
+    open_browser(prompt.url)
+    let received = wait_for_callback(listener, "/oauth2callback", vamp.store.now_ms() + 900_000)
+    let .Some(callback) = move received else { fail problem("Google login cancelled or expired.") }
+    defer callback.wipe()
+    let query = std.bytes.Bytes.new()
+    query.push_str("code=")
+    vamp.auth.push_encoded(mut query, callback.code.expose_bytes())
+    query.push_str("&state=")
+    vamp.auth.push_encoded(mut query, callback.state.expose_bytes())
+    let (_, body) = terminal_call(c, "finish", "callback", query.view_of())?
+    read_result<vamp.mcp.CompleteLoginOut>(body)?
+}

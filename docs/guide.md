@@ -91,7 +91,7 @@ Run `vamp passkey add` on the gateway host. Open [http://localhost:8787/admin/](
 - Each credential is bound to its origin. Sessions expire after 12 hours or on restart. The browser has no password or master-key login. The proxy master key authorizes local management API requests and MCP. Keep the separate encryption file `master.key` private.
 - **Upgrading from 0.1.2** requires replacing the old token pair in the service environment with `VAMP_PROXY_MASTER_KEY`, issuing keys to clients, and registering a passkey. Back up the database and encryption key before starting the new version.
 
-Overview refreshes every 15 seconds. Manage priority and budgets, test a route without sending a request, review usage and metadata, or import a local CLI login. **Check access** sends a real request and can incur charges.
+Overview refreshes every 15 seconds. The dashboard shows timestamps in your browser’s time zone. Billing periods still use UTC. Manage priority and budgets, test a route without sending a request, review usage and metadata, or import a local CLI login. **Check access** sends a real request and can incur charges.
 
 - **Model Selector** pins up to 32 models at the front of `/v1/models`. Open **More actions** on a row and choose **Move up** or **Move down** to reorder it. Each pinned model has a reasoning default (Auto, Low, Medium, High). An explicit client setting wins, followed by the feature setting and then the pinned model setting. Auto inherits the next setting or the provider default. Support depends on the upstream model. Unpinning removes the default.
 - Assign `default`, `coding`, `review` or `quick` to a model and optionally set a different reasoning effort for each use. Send that name in the client’s `model` field. Clients control their own picker and new threads. Set the client's starting model to `default` to follow the dashboard. Custom aliases appear under Feature Models too.
@@ -100,7 +100,7 @@ Overview refreshes every 15 seconds. Manage priority and budgets, test a route w
 
 Disable MCP with `vamp serve --no-mcp` if unused. Keep `assets/` next to the executable when installing. The build compiles the shared Blood views to native HTML and a WebAssembly island and embeds the production [blood-web runtime](https://github.com/anomalyco/blood-web/tree/0b4820770c07a131d49128dc3cd8c3894ae253cb/pkg/web/runtime). The small browser adapter in `ui/runtime/passkey.js` calls WebAuthn. Blood validates challenges, origins, authenticator data and signatures. The shared components in `ui/components.blood` use [Basecoat](https://basecoatui.com/) CSS and local SVGs. No Node.js or external asset server is needed.
 
-Use a trusted, single-user machine. Keep the listener on loopback. See the [deployment checklist](../deploy/README.md) before considering remote access. The server validates Host and Origin and requires JSON, `X-Vamp-UI: 1` and a local fetch context for browser writes. Use **Custom URL** to enter a new provider key, or register it with `vamp login`. The dashboard only returns masked previews of saved keys.
+Use a trusted, single-user machine. Keep the listener on loopback. See the [deployment checklist](../deploy/README.md) before considering remote access. The server validates Host and Origin and requires JSON, `X-Vamp-UI: 1` and a local fetch context for browser writes. Use **Add connection** to enter a new provider key, or register it with `vamp login`. The dashboard only returns masked previews of saved keys.
 
 ### Service API keys
 
@@ -114,6 +114,22 @@ vamp serve --inference-only --port 8788
 ```
 
 Save the secret when it appears. Both listeners accept issued keys. The dedicated listener requires `Host: vamp-inference.invalid`. Use `vamp key list`, `vamp key rotate --id amp` or `vamp key revoke --id amp`. To run the local dashboard alongside this listener in a single process, use `vamp serve --with-inference`. See the [local smoke test and Cloudflare Tunnel template](../deploy/README.md) for client setup, billing limits and required edge protections.
+
+### Connect a terminal with a passkey
+
+Run the CLI on the machine you want to pair. Use the gateway origin without `/admin`.
+
+```sh
+vamp connect https://admin.example.com --name laptop
+vamp auth status
+vamp auth list
+```
+
+Enter the terminal's code at `/admin/device` within five minutes. Sign in with your passkey, review the terminal name and approve only a request you started. Add `--device` on a headless machine to open the link yourself on another device. For a local gateway use `http://localhost:8787`.
+
+A paired terminal can list connections and add provider accounts for 30 days. Run `vamp auth codex`, `vamp auth gemini`, `vamp auth claude`, `vamp auth fireworks-nexus` or `vamp auth routerplus-pass` and follow the prompt. These accounts become available for routing. A terminal token cannot run inference, issue keys or sign in to the dashboard.
+
+The CLI keeps its credential in `~/.config/vamp/terminal.json` with mode `0600`. Use `vamp disconnect` to revoke it, or **Devices** in the dashboard for a lost terminal. `vamp disconnect --forget` removes only the local file. See [terminal ingress](../deploy/README.md#optional-terminal-pairing) for remote deployments.
 
 ## Accounts & CLI
 
@@ -184,7 +200,13 @@ vamp login custom-url --id local --base-url http://127.0.0.1:11434/v1 \
   --no-auth --billing free --model llama3:8b
 ```
 
-In the dashboard, choose **Custom URL** from Connections, Model Selector or Model Routing. Paste the provider API key or choose **Use a saved key** for the same origin. A new key is encrypted and saved with the connection under its ID. Leave it blank only for a local server. Enter upstream model IDs, one per line. To change the list or URL path later, use **Connections → Edit**.
+In **Connections**, choose **Add connection** and **Custom API**. Model Selector and Model Routing open the same form through **Custom URL**.
+
+1. Set a connection ID, billing type, API protocol and base URL such as `https://api.example.com/v1`. Paste a provider API key or select a saved key for the same origin. Only loopback servers can omit the key.
+2. Choose **Fetch models**. The gateway sends a GET to the provider's model list, such as `/v1/models`. This contacts the provider without creating a connection or running inference.
+3. Filter the list and check the models to expose. **Create connection** stores the connection and encrypts a new key under its ID. **Edit** keeps saved models selected, including any no longer returned by the provider. Uncheck those to remove them.
+
+If a provider does not publish a compatible list, use the CLI example above.
 
 Only the listed models can use this connection. They appear in both model views and `/v1/models` without a network probe. The prefix is the key's provider, or the connection ID for a keyless server. Sending `lab/org/fast` forwards `org/fast`. Each connection accepts up to 128 unique IDs within the 4,096-byte CEL rule limit. Replacing the generated allowlist with arbitrary CEL switches back to advanced configuration.
 

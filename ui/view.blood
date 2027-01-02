@@ -28,7 +28,7 @@ priv fn money(usd: f64) -> str {
 }
 priv fn percent(n: f64) -> str { "${(n * 100.0 + 0.5).to_u64()}%" }
 priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
-priv fn stamp(ms: u64) -> str {
+priv fn utc_stamp(ms: u64) -> str {
     let date = std.time.civil_from_days(std.num.min(2_000_000u64, ms / 86_400_000).to_i64())
     let m: u8 = date.month
     let d: u8 = date.day
@@ -41,7 +41,7 @@ priv fn line(mut v: web.View<Msg>, tag: str, label: str, class: str = "") {
 
 priv fn navigation(mut v: web.View<Msg>, s: State, busy: bool, mobile: bool = false) {
     v.el("nav", .{ key: if mobile { "mobile-nav" } else { "desktop-nav" }, class: "navigation", label: "Gateway" }) { mut v =>
-        for (tab, icon) in [("Overview", "grid"), ("Model Selector", "cube"), ("Routing", "route"), ("Connections", "power"), ("API Keys", "key"), ("Usage", "bar"), ("Subscriptions", "layers")] {
+        for (tab, icon) in [("Overview", "grid"), ("Model Selector", "cube"), ("Routing", "route"), ("Connections", "power"), ("API Keys", "key"), ("Usage", "bar"), ("Subscriptions", "layers"), ("Devices", "code")] {
             let current = if s.next_tab.is_empty() { s.tab == tab } else { s.next_tab == tab }
             v.el("button", .{ key: tab, class: "btn nav-item", disabled: busy && !mobile }) { mut v =>
                 v.attr("type", "button")
@@ -120,11 +120,11 @@ priv fn draw(s: State, mut v: web.View<Msg>) {
             v.div(.{ class: "page" }) { mut v =>
                 if !s.pending.is_empty() { v.attr("aria-busy", "true") }
                 v.div(.{ class: "heading" }) { mut v =>
-                    if s.editor == "custom" {
-                        line(mut v, "h1", if s.id.is_empty() { "Custom URL" } else { "Edit ${s.id}" }, "endpoint")
+                    if s.editor == "custom" || s.editor == "add" {
+                        line(mut v, "h1", if s.id.is_empty() { "Add connection" } else { "Edit ${s.id}" }, "endpoint")
                     } else {
                         line(mut v, "h1", tab_title(s.tab))
-                        if s.tab == "Overview" { line(mut v, "small", "${stamp(count(data, "at_ms"))} UTC", "clock") }
+                        if s.tab == "Overview" { line(mut v, "small", "${stamp(s, count(data, "at_ms"))}", "clock") }
                         if s.tab == "Overview" { action(mut v, "refresh", "Refresh", .Refresh, .{ icon: "nav-refresh", disabled: busy }) }
                         if s.tab == "Subscriptions" && s.editor.is_empty() {
                             action(mut v, "discover", "Scan again", .Run("discover", "{}"), .{ icon: "nav-refresh", disabled: busy })
@@ -132,12 +132,12 @@ priv fn draw(s: State, mut v: web.View<Msg>) {
                         if s.tab == "API Keys" && s.editor.is_empty() {
                             action(mut v, "new-key", "Create key", .Edit("new-key", ""), .{ icon: "nav-plus", variant: .Primary, disabled: busy })
                         }
-                        if (s.tab == "Connections" || s.tab == "Model Selector" || s.tab == "Routing") && s.editor.is_empty() {
+                        if (s.tab == "Model Selector" || s.tab == "Routing") && s.editor.is_empty() {
                             action(mut v, "custom", "Custom URL", .Edit("custom", ""), .{ icon: "nav-plus", disabled: busy })
                         }
                         if s.tab == "Routing" && s.editor.is_empty() { action(mut v, "test", "Test route", .Edit("dry", ""), .{ disabled: busy }) }
                         if s.tab == "Connections" && s.editor.is_empty() {
-                            action(mut v, "add", "Add connection", .Edit("add", ""), .{ icon: "nav-plus", variant: .Primary, disabled: busy })
+                            action(mut v, "add", "Add connection", .Edit("custom", ""), .{ icon: "nav-plus", variant: .Primary, disabled: busy })
                         }
                     }
                 }
@@ -146,6 +146,9 @@ priv fn draw(s: State, mut v: web.View<Msg>) {
                     else if !s.notice.is_empty() { v.text(s.notice) }
                 }
                 v.div(.{ key: s.tab }) { mut v =>
+                    if s.tab == "Connections" && (s.editor == "add" || s.editor == "custom" && s.id.is_empty()) {
+                        connection_modes(mut v, s)
+                    }
                     if s.editor == "custom" { custom_editor(mut v, s, data); return }
                     match s.tab {
                         "Connections" => connections(mut v, s, data)
@@ -153,8 +156,9 @@ priv fn draw(s: State, mut v: web.View<Msg>) {
                         "Routing" => routing(mut v, s, data)
                         "API Keys" => key_view(mut v, s, data)
                         "Usage" => usage_view(mut v, s, data)
+                        "Devices" => devices(mut v, s, data)
                         "Subscriptions" => subscriptions(mut v, s, data)
-                        _ => overview(mut v, data)
+                        _ => overview(mut v, s, data)
                     }
                 }
             }
@@ -162,7 +166,7 @@ priv fn draw(s: State, mut v: web.View<Msg>) {
     }
 }
 
-priv fn overview(mut v: web.View<Msg>, data: std.json.Value) {
+priv fn overview(mut v: web.View<Msg>, s: State, data: std.json.Value) {
     let all = rows(data, "connections")
     let active: u64 = 0
     let paused: u64 = 0
@@ -195,7 +199,7 @@ priv fn overview(mut v: web.View<Msg>, data: std.json.Value) {
             usage_row(mut v, "This month", get(data, "month"))
         }
     }
-    recent(mut v, data)
+    recent(mut v, s, data)
 }
 
 priv fn table_head(mut v: web.View<Msg>, labels: [str]) {
@@ -216,16 +220,16 @@ priv fn usage_row(mut v: web.View<Msg>, name: str, u: std.json.Value) {
     }
 }
 
-priv fn recent(mut v: web.View<Msg>, data: std.json.Value) {
+priv fn recent(mut v: web.View<Msg>, s: State, data: std.json.Value) {
     line(mut v, "h2", "Recent requests")
     let events = rows(data, "requests")
     if events.is_empty() { line(mut v, "p", "No requests yet. Only metadata will appear here.", "quiet"); return }
     data_table(mut v, "Recent requests") { mut v =>
-        table_head(mut v, ["Time · UTC", "Connection", "Model", "Status", "Fallbacks", "TTFT · ms", "Latency · ms", "In / Out", "USD"])
+        table_head(mut v, ["Time", "Connection", "Model", "Status", "Fallbacks", "TTFT · ms", "Latency · ms", "In / Out", "USD"])
         v.el("tbody") { mut v =>
             for e in events {
                 v.el("tr") { mut v =>
-                    line(mut v, "td", stamp(count(e, "ts_ms")))
+                    line(mut v, "td", stamp(s, count(e, "ts_ms")))
                     for k in ["connection_id", "model", "status", "fallback_count", "ttft_ms", "latency_ms"] {
                         line(mut v, "td", if get(e, k).is_null() { "—" } else { text_of(e, k) })
                     }

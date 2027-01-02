@@ -84,10 +84,10 @@ priv fn key_view(mut v: web.View<Msg>, s: State, data: std.json.Value) {
                     line(mut v, "span", "Usage", "key-label")
                     line(mut v, "span", if budget == 0 { "Free and subscription routes only" } else { "$spent of $limit this month" }, "key-value")
                 }
-                line(mut v, "span", "Last used · UTC", "key-label")
-                line(mut v, "span", if when == 0 { "Never" } else { stamp(when) }, "mono key-value")
-                line(mut v, "span", "Expires · UTC", "key-label")
-                line(mut v, "span", stamp(expires), "mono key-value")
+                line(mut v, "span", "Last used", "key-label")
+                line(mut v, "span", if when == 0 { "Never" } else { stamp(s, when) }, "mono key-value")
+                line(mut v, "span", "Expires", "key-label")
+                line(mut v, "span", stamp(s, expires), "mono key-value")
             }
             if state == "active" && !((s.editor == "revoke" || s.editor == "rotate") && s.id == id) {
                 action_bar(mut v) { mut v =>

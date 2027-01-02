@@ -71,7 +71,7 @@ pub fn configure_session() needs { sql.sqlite.Sqlite } fails { sql.Error, PathEr
 }
 
 /// `path` の親ディレクトリを `0700` で作る。すでにあれば、他のユーザーが書き込めないことを確かめる。
-priv fn make_private_parent(path: str) needs { std.sys.Fs } fails { std.sys.IoError, PathError } {
+pub fn make_private_parent(path: str) needs { std.sys.Fs } fails { std.sys.IoError, PathError } {
     let dir = std.path.parent(path) ?? "."
     if dir.is_empty() { dir = "." }
     if !std.sys.Fs.exists(dir)? {

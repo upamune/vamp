@@ -1,0 +1,38 @@
+namespace vamp.mcp
+
+test "parse_model_list reads openai and anthropic ids" {
+    let body = r#"{"data":[{"id":"gpt-a"},{"id":"claude/b"},{"id":"gpt-a"}]}"#
+    assert parse_model_list(body, false) == ["gpt-a", "claude/b"]
+    let mixed = r#"{"data":[{"id":"ok"},{"id":"../evil"},{"id":".."},{"id":"bad id"},{"id":"a/../b"},{"id":"good"}]}"#
+    assert parse_model_list(mixed, false) == ["ok", "good"]
+    assert parse_model_list(r#"{"data":"nope"}"#, false).is_empty()
+    assert parse_model_list("not json", false).is_empty()
+}
+
+test "parse_model_list strips gemini models prefix" {
+    let body = r#"{"models":[{"name":"models/gemini-2.0-flash"},{"name":"models/gemini-1.5-pro"},{"name":"models/gemini-2.0-flash"}]}"#
+    assert parse_model_list(body, true) == ["gemini-2.0-flash", "gemini-1.5-pro"]
+    let mixed = r#"{"models":[{"name":"models/ok"},{"name":"models/../x"},{"name":"models/.."},{"name":"models/a b"},{"name":"models/a/../b"},{"name":"models/fine"}]}"#
+    assert parse_model_list(mixed, true) == ["ok", "fine"]
+    assert parse_model_list(r#"{"models":{}}"#, true).is_empty()
+    assert parse_model_list("", true).is_empty()
+}
+
+test "model discovery requires a passkey and only returns sanitized IDs" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
+        let models = vamp.proxy.reply(200, r#"{"data":[{"id":"org/fast","owner":"hidden"},{"id":"org/fast"},{"id":"../bad"}]}"#)
+        with_site([vamp.proxy.bearer_only(DUMMY_SECRET, models), vamp.proxy.reply(401, "private-error")], true) { s =>
+            let op = "discover_models"
+            let base = "http://127.0.0.1:${s.upstream}/v1"
+            let args = "{\"protocol\":\"openai-responses\",\"base_url\":\"$base\",\"api_key\":\"$DUMMY_SECRET\"}"
+            assert status(device_post(s, op, "origin: http://localhost\r\nx-vamp-ui: 1\r\n", args)) == "401"
+            assert status(device_post(s, op, "cookie: vamp_admin_session=$TEST_SID\r\nx-vamp-ui: 1\r\n", args)) == "403"
+            let mismatch = "{\"protocol\":\"openai-chat\",\"base_url\":\"$base\",\"credential_ref\":\"key-1\"}"
+            assert status(device_post(s, op, OWNER, mismatch)) == "400"
+            let result = device_post(s, op, OWNER, args)
+            assert status(result) == "200" && vamp.proxy.body_of(result) == r#"["org/fast"]"#
+            let bad = device_post(s, op, OWNER, args)
+            assert status(bad) == "400" && !bad.contains("private-error") && !bad.contains(DUMMY_SECRET)
+        }?
+    }
+}

@@ -60,7 +60,7 @@ async function authenticate(register) {
       data: encode(register ? r.getAuthenticatorData() : r.authenticatorData),
       ...(register ? {} : { signature: encode(r.signature), handle: encode(r.userHandle) })
     }, signal)
-    if (!register) return location.replace("/admin/")
+    if (!register) return location.replace(location.pathname === "/admin/device" ? "/admin/device" : "/admin/")
     if (input) {
       input.value = ""
       input.closest("details").open = false

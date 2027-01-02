@@ -86,7 +86,7 @@ pub fn Vault.from_file(path: str) -> Vault needs { std.sys.Fs } fails { VaultErr
     Vault.from_text(without_newline(raw.expose_bytes()))?
 }
 
-priv fn read_key_file(path: str, limit: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { VaultError } {
+pub fn read_key_file(path: str, limit: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { VaultError } {
     let fd = try { std.sys.Fs.open(path, .ReadNonBlockNoFollow)? } catch {
         std.sys.IoError { kind: .NotFound, .. } => fail .KeyMissing
         std.sys.IoError { kind, .. } => fail .KeyFileIo(kind)

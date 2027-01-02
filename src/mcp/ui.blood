@@ -3,6 +3,8 @@ namespace vamp.mcp
 
 @derive(std.Json)
 priv struct Overview {
+    pub devices: Vec<Terminal>
+    pub device_page: bool
     pub at_ms: u64
     pub policy: PolicyOut
     pub connections: Vec<ConnectionOut>
@@ -18,7 +20,7 @@ priv struct Overview {
     pub keys: Vec<vamp.store.KeyView>
 }
 
-priv fn overview(state: ToolState, hub: vamp.store.Hub) -> str
+priv fn overview(state: ToolState, hub: vamp.store.Hub, origin: str = "", device_page: bool = false) -> str
     needs { sql.Db, std.sys.Clock } fails { sql.Error, vamp.store.RepoError, Refusal } {
     let now = vamp.store.now_ms()
     settle_usage(state, hub, now)
@@ -37,7 +39,7 @@ priv fn overview(state: ToolState, hub: vamp.store.Hub) -> str
     } else { usage_view(vamp.store.sum_usage(usage)?) }
     let today = usage_report(UsageArgs { period: .Today }, now)?
     std.json.encode(Overview {
-        at_ms: now, keys: vamp.store.list_keys(now)?, policy, features: vamp.store.feature_efforts()?, pins: vamp.store.top_models()?, paths: vamp.store.model_paths()?, aliases: vamp.store.list_model_aliases()?, credentials, connections, limits, month
+        devices: terminals(origin, now)?, device_page, at_ms: now, keys: vamp.store.list_keys(now)?, policy, features: vamp.store.feature_efforts()?, pins: vamp.store.top_models()?, paths: vamp.store.model_paths()?, aliases: vamp.store.list_model_aliases()?, credentials, connections, limits, month
         today: move today.total, requests: move recent.requests
     })
 }
@@ -70,10 +72,13 @@ priv fn ui_error(mut socket: http.Socket, status: u16, message: str) needs { std
 }
 
 /// WASM と同じリビジョンの本番用ランタイムだけを埋め込む。他のファイルは実行ファイルの隣から読む。
-priv fn asset(path: str, mut socket: http.Socket) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+priv fn asset(path: str, mut socket: http.Socket) needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let name = path["/assets/".len()..]
     if name == web.runtime.BOOT_PROD_HASHED_NAME {
         return ui_reply(mut socket, 200, "text/javascript", web.runtime.BOOT_PROD_HASHED_JS)
+    }
+    if name == web.runtime.HOST_HASHED_NAME {
+        return ui_reply(mut socket, 200, "text/javascript", web.runtime.HOST_JS)
     }
     if name == web.runtime.NET_HASHED_NAME {
         return ui_reply(mut socket, 200, "text/javascript", web.runtime.NET_JS)
@@ -97,7 +102,7 @@ priv fn asset(path: str, mut socket: http.Socket) needs { std.sys.Fs, std.sys.Ne
         "/assets/zai.svg" => "image/svg+xml"
         _ => return ui_error(mut socket, 404, "Unknown asset.")
     }
-    let exe = std.sys.Fs.read_link("/proc/self/exe") ?? ""
+    let exe = std.sys.Process.self_path() ?? ""
     let root = std.path.parent(exe) ?? return ui_error(mut socket, 500, "Cannot locate assets.")
     let raw = std.sys.Fs.read_regular_bounded_nofollow("$root$path", 4_194_304) ?? return ui_error(mut socket, 404, "Run make build to install assets.")
     ui_reply(mut socket, 200, mime, raw.view_of())
@@ -119,10 +124,11 @@ priv fn allowed_action(name: str, args: str) -> bool {
 }
 
 pub fn serve_ui(state: ToolState, hub: vamp.store.Hub, auth: vamp.auth.AuthManager, req: http.Request, mut socket: http.Socket)
-    needs { sql.Db, vamp.proxy.AuthProvider, http.HostLookup, http.Tls, tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    needs { std.sys.Process, sql.Db, vamp.proxy.AuthProvider, http.HostLookup, http.Tls, tls.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
     let lines = header_lines(req)
     let h = read_headers(lines)
     let .One(host) = h.host else { return ui_error(mut socket, 403, "Invalid host.") }
+    if req.path() == b"/cli" { return serve_terminal(state, hub, auth, req, host, mut socket) }
     let remote = !state.options.ui_origin.is_empty() && host == "vamp-admin.invalid"
     let origin = if remote { state.options.ui_origin.clone() } else { "http://$host" }
     if (!remote && !is_local_authority(host)) || !(h.origin is .Absent || h.origin == .One(origin.clone())) {
@@ -144,13 +150,13 @@ pub fn serve_ui(state: ToolState, hub: vamp.store.Hub, auth: vamp.auth.AuthManag
         return session_reply(mut socket, "", remote)
     }
     if !logged && !(path.starts_with("/api/ui/") && !remote && state.has_master(req)) {
-        if path == "/" && req.method() is .Get { return login_page(mut socket, false) }
+        if (path == "/" || path == "/device") && req.method() is .Get { return login_page(mut socket, false) }
         return ui_error(mut socket, 401, "Sign in again by reloading the dashboard.")
     }
     if req.method() is .Get {
-        if path != "/" && path != "/api/ui/overview" { return ui_error(mut socket, 404, "Unknown view.") }
-        let data = overview(state, hub) ?? return ui_error(mut socket, 500, "Could not load gateway data.")
-        if path == "/" { return ui_reply(mut socket, 200, "text/html; charset=utf-8", dashboard.page(data, web.runtime.boot_url("/admin/assets"))) }
+        if path != "/" && path != "/device" && path != "/api/ui/overview" { return ui_error(mut socket, 404, "Unknown view.") }
+        let data = overview(state, hub, origin, path == "/device") ?? return ui_error(mut socket, 500, "Could not load gateway data.")
+        if path == "/" || path == "/device" { return ui_reply(mut socket, 200, "text/html; charset=utf-8", dashboard.page(data, web.runtime.boot_url("/admin/assets"))) }
         return ui_reply(mut socket, 200, "application/json", data)
     }
     let site = find_header(lines, "sec-fetch-site")
@@ -162,6 +168,16 @@ pub fn serve_ui(state: ToolState, hub: vamp.store.Hub, auth: vamp.auth.AuthManag
     if req.body_bytes().len() > MAX_MESSAGE { return ui_error(mut socket, 413, "Request too large.") }
     let args = std.text.from_utf8_lossy(req.body_bytes())
     let name = path["/api/ui/".len()..]
+    if name == "discover_models" {
+        if !logged || h.origin != .One(origin.clone()) { return ui_error(mut socket, 403, "Passkey sign-in required.") }
+        let input = std.json.decode<ModelDiscovery>(args) ?? return ui_error(mut socket, 400, "Check the protocol and base URL.")
+        let models = discover_models(auth, move input) catch { e => return ui_error(mut socket, 400, e.message) }
+        return ui_reply(mut socket, 200, "application/json", std.json.encode(models))
+    }
+    if name == "review_device" || name == "approve_device" || name == "deny_device" || name == "revoke_device" {
+        if !logged || h.origin != .One(origin.clone()) { return ui_error(mut socket, 403, "Passkey sign-in required.") }
+        return device_action(state, req, origin, name, args, mut socket)
+    }
     if name == "create_key" || name == "rotate_key" {
         let stamp = vamp.store.Stamp { actor: .Ui, now_ms: vamp.store.now_ms() }
         let key: Option<str> = try {

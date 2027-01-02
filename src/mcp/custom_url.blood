@@ -4,16 +4,8 @@ namespace vamp.mcp
 pub fn CustomUrlArgs.connection(a: CustomUrlArgs, provider: str)
     -> vamp.store.ConnectionSpec fails { Refusal } {
     if !vamp.store.is_ref_id(a.id) { fail refuse("Use letters, digits, dashes, underscores or dots for the ID. Start with a letter or digit.") }
-    let wire = vamp.store.protocol_from(a.protocol) ?? fail refuse("Choose a supported wire protocol.")
     let rate = vamp.store.billing_from(a.billing) ?? fail refuse("Choose a billing type.")
-    let .Some(origin) = vamp.store.url_origin(a.base_url) else { fail refuse("Use a base URL without credentials, query parameters or a fragment.") }
-    let local = is_local_origin(origin) && !origin.starts_with("http://localhost")
-    if !local && (!a.base_url.starts_with("https://") || a.credential_ref.is_none()) {
-        fail refuse("Use HTTPS with a registered API key, or HTTP on 127.0.0.1 or [::1].")
-    }
-    if origin == vamp.core.CLAUDE_CLI_ORIGIN || !(vamp.core.backend_of(wire, a.base_url) is .Standard) {
-        fail refuse("This address is reserved for subscription login. Use a standard API endpoint.")
-    }
+    let (wire, local) = custom_endpoint(a.protocol, a.base_url, a.credential_ref.is_some())?
     if provider == "fireworks" || provider == "routerplus" { fail refuse("Use the plan login or register a key with a different provider ID.") }
     if a.models.len() > 4096 { fail refuse("The model list exceeds 4096 bytes.") }
     let models: Vec<str> = []
@@ -23,7 +15,7 @@ pub fn CustomUrlArgs.connection(a: CustomUrlArgs, provider: str)
     }
     let rule = vamp.store.custom_rule(provider, models) catch {
         vamp.store.RepoError.OutOfRange("models_size") => fail refuse("The model list exceeds the 4096-byte rule limit. Use fewer IDs.")
-        _ => fail refuse("Enter 1–128 distinct upstream model IDs. Use canonical IDs without spaces or path traversal.")
+        _ => fail refuse("Select 1–128 distinct models. Check the connection prefix and model IDs.")
     }
     vamp.store.ConnectionSpec {
         id: a.id.clone(), provider: provider.clone(), protocol: wire, billing: rate, base_url: a.base_url.clone()
@@ -90,4 +82,17 @@ priv fn custom_tool(state: ToolState, hub: vamp.store.Hub, a: CustomUrlArgs, edi
         }
     }
     applied(hub, .Some(a.id.clone()), by.now_ms)?
+}
+
+priv fn custom_endpoint(protocol: str, base_url: str, has_key: bool) -> (vamp.core.WireProtocol, bool) fails { Refusal } {
+    let wire = vamp.store.protocol_from(protocol) ?? fail refuse("Choose a supported wire protocol.")
+    let .Some(origin) = vamp.store.url_origin(base_url) else { fail refuse("Use a base URL without credentials, query parameters or a fragment.") }
+    let local = is_local_origin(origin) && !origin.starts_with("http://localhost")
+    if !local && (!base_url.starts_with("https://") || !has_key) {
+        fail refuse("Use HTTPS with a registered API key, or HTTP on 127.0.0.1 or [::1].")
+    }
+    if origin == vamp.core.CLAUDE_CLI_ORIGIN || !(vamp.core.backend_of(wire, base_url) is .Standard) {
+        fail refuse("This address is reserved for subscription login. Use a standard API endpoint.")
+    }
+    (wire, local)
 }

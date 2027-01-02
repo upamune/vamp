@@ -1,0 +1,105 @@
+namespace vamp.mcp
+
+priv const TEST_SID: str = "TTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTT"
+priv const TERMINAL_HOST: str = "host: localhost\r\n"
+priv const OWNER: str = "origin: http://localhost\r\ncookie: vamp_admin_session=$TEST_SID\r\nx-vamp-ui: 1\r\n"
+
+priv fn device_post(s: Site, action: str, extra: str, body: str, host: str = TERMINAL_HOST) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let path = if action.is_empty() { "/cli" } else { "/admin/api/ui/$action" }
+    vamp.proxy.call(s.port, "POST $path HTTP/1.1\r\n$host${extra}content-type: application/json\r\ncontent-length: ${body.len()}\r\n\r\n$body")
+}
+
+test "terminal pairing requires an owner, binds origin and issues a distinct single-use grant" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
+        with_site([], true) { s =>
+            let begin = r#"{"action":"begin","name":"Mac"}"#
+            let poll = r#"{"action":"poll"}"#
+            let list = r#"{"action":"list"}"#
+            for extra in [OWNER, "origin: http://localhost\r\n", "sec-fetch-site: cross-site\r\n", "x-api-key: bad\r\n"] {
+                assert status(device_post(s, "", extra, begin)) == "403"
+            }
+            for wrong in [CLIENT, ADMIN] {
+                assert status(device_post(s, "", "authorization: Bearer $wrong\r\n", list)) == "401"
+            }
+            for decision in ["deny_device", "approve_device"] {
+                let start = device_post(s, "", "", begin)
+                assert status(start) == "200"
+                let code = field(start, ["code"])
+                let ticket = field(start, ["ticket"])
+                let polling = "authorization: Bearer $ticket\r\n"
+                let entry = "{\"code\":\"$code\"}"
+                assert status(device_post(s, "", polling, poll)) == "202"
+                assert status(device_post(s, "", polling, list)) == "401"
+                assert status(device_post(s, "review_device", "authorization: Bearer $ADMIN\r\norigin: http://localhost\r\nx-vamp-ui: 1\r\n", entry)) == "403"
+                let review = device_post(s, "review_device", OWNER, entry)
+                assert field(review, ["name"]) == "Mac" && !review.contains(ticket)
+                let id = field(review, ["id"])
+                let args = "{\"id\":\"$id\"}"
+                assert status(device_post(s, decision, OWNER, args)) == "200"
+                assert status(device_post(s, decision, OWNER, args)) == "400"
+                assert status(device_post(s, "", polling, poll, "host: localhost:8888\r\n")) == "401"
+                let result = device_post(s, "", polling, poll)
+                assert status(device_post(s, "", polling, poll)) == "401"
+                if decision == "deny_device" { assert status(result) == "403"; continue }
+                let token = field(result, ["token"])
+                assert token.starts_with("vamp_cli_")
+                let bearer = "authorization: Bearer $token\r\n"
+                assert status(device_post(s, "", bearer, list)) == "200"
+                assert status(device_post(s, "", bearer, list, "host: localhost:8888\r\n")) == "401"
+                assert status(device_post(s, "", "$bearer$bearer", list)) == "401"
+                assert status(device_post(s, "revoke_device", bearer, args)) == "401"
+                assert status(device_post(s, "revoke_device", OWNER, args)) == "200"
+                assert status(device_post(s, "", bearer, list)) == "401"
+            }
+        }?
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct PairWorld { mask: u16, broken: bool }
+@derive(Copy, Eq, Hash, Show)
+priv struct PairStep { mask: u16 }
+@derive(Copy)
+priv struct PairModel { skip_expiry: bool }
+
+impl verify.Named<PairStep> for PairModel { fn action_name(_m: Self, a: PairStep) -> str { "grant ${a.mask}" } }
+
+impl verify.Model<PairWorld, PairStep> for PairModel {
+    fn init(_m: Self, mut out: Vec<PairWorld>) { out.push(PairWorld { mask: 8, broken: false }) }
+    fn actions(_m: Self, w: PairWorld, mut out: Vec<PairStep>) {
+        if w.mask == 8 { for i in 0u16..8 { out.push(PairStep { mask: i }) } }
+    }
+    fn step(m: Self, _w: PairWorld, a: PairStep) -> Option<PairWorld> {
+        let x = a.mask
+        let g = Pairing { origin: "", name: "", id: "", code: "", ticket: "", expires: 1,
+            credential: if x & 1 != 0 { "passkey" } else { "" }, denied: x & 2 != 0 }
+        let actual = grant_state(g, if x & 4 != 0 && !m.skip_expiry { 1 } else { 0 })
+        let expected: GrantState = if x >= 2 { .Closed } else if x == 1 { .Approved } else { .Waiting }
+        .Some(PairWorld { mask: x, broken: actual != expected })
+    }
+    fn check(_m: Self, w: PairWorld, mut broken: Vec<verify.FailureId>) {
+        if w.broken { broken.push(verify.FailureId.invariant("pair", .Custom("expiry"))) }
+    }
+}
+
+priv fn pair_proof(skip: bool) -> verify.Proof<PairStep> {
+    verify.spec<PairModel, PairWorld, PairStep>(PairModel { skip_expiry: skip }).try_explore(.{ name: "pair" }).verdict
+}
+
+test "terminal grant checks approval, denial and expiry" {
+    let result = pair_proof(false)
+    result.assert_proved()
+    assert result is .Proved { stats: .Graph { states, edges, .. } } && states == 9 && edges == 8
+    verify.breaks("ignore_expiry", pair_proof(true), op: .Some("pair"), kind: .Some(.Custom("expiry"))).assert_caught()
+}
+
+test "terminal expiry never grants access at or after the deadline (fuzz)" (seed: u64, mut t: std.Tape) {
+    let expires = t.pick(300001)
+    let now = t.pick(300001)
+    let denied = t.pick(2) == 0
+    let approved = t.pick(2) == 0
+    let g = Pairing { origin: "", name: "", id: "", code: "", ticket: "", expires,
+        credential: if approved { "owner" } else { "" }, denied }
+    assert (grant_state(g, now) == .Approved) == (approved && !denied && now < expires)
+}

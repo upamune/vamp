@@ -9,6 +9,9 @@ pub fn execute(command: Command) -> u8
     } {
     try {
         match command {
+            .Connect(args) => { provide { http.DnsLookup, http.tls.Live } { connect_terminal(args)? }; 0 }
+            .Auth(args) => { provide { http.DnsLookup, http.tls.Live } { remote_auth(args.action)? }; 0 }
+            .Disconnect(args) => { provide { http.DnsLookup, http.tls.Live } { disconnect_terminal(args.forget)? }; 0 }
             .Init { args } => {
                 init(args)?
                 0

@@ -15,7 +15,7 @@ priv fn routing(mut v: web.View<Msg>, s: State, data: std.json.Value) {
             input(mut v, "max_output_tokens", "Maximum output tokens · optional", "", "number", false)
             input(mut v, "thread_id", "Thread ID · optional", "", "text", false)
         }
-        if !s.result.is_empty() { graph(mut v, json(s.result)) }
+        if !s.result.is_empty() { graph(mut v, s, json(s.result)) }
         return
     }
     route_map(mut v, s, data)
@@ -77,7 +77,7 @@ priv fn model_aliases(mut v: web.View<Msg>, s: State, data: std.json.Value) {
     }
 }
 
-priv fn graph(mut v: web.View<Msg>, model: std.json.Value) {
+priv fn graph(mut v: web.View<Msg>, s: State, model: std.json.Value) {
     v.section(.{ class: "graph" }) { mut v =>
         v.div(.{ class: "row" }) { mut v =>
             line(mut v, "h3", text_of(model, "model"))
@@ -94,14 +94,14 @@ priv fn graph(mut v: web.View<Msg>, model: std.json.Value) {
         let primary = text_of(model, "primary")
         let paid = if text_of(model, "paid_allowed") == "true" { "allowed" } else { "blocked" }
         line(mut v, "p", "Primary · ${if primary.is_empty() { "none" } else { primary.clone() }}   /   Paid fallback · $paid")
-        excluded(mut v, model)
+        excluded(mut v, s, model)
     }
 }
 
-priv fn excluded(mut v: web.View<Msg>, model: std.json.Value) {
+priv fn excluded(mut v: web.View<Msg>, s: State, model: std.json.Value) {
     for e in rows(model, "excluded") {
         let detail = "Skipped ${text_of(e, "connection_id")} · ${text_of(e, "reason")}"
-        if count(e, "until_ms") > 0 { detail.push(" until ${stamp(count(e, "until_ms"))} UTC") }
+        if count(e, "until_ms") > 0 { detail.push(" until ${stamp(s, count(e, "until_ms"))}") }
         line(mut v, "p", detail, "quiet")
     }
 }
@@ -155,11 +155,11 @@ priv fn usage_view(mut v: web.View<Msg>, s: State, data: std.json.Value) {
             for (key, label) in [("short_quota", "5 hours"), ("weekly_quota", "Weekly")] {
                 let q = get(a, key)
                 if q.is_null() { continue }
-                meter(mut v, "$label · ${percent(amount(q, "used"))} · resets ${stamp(count(q, "resets_at_ms"))} UTC", amount(q, "used"))
+                meter(mut v, "$label · ${percent(amount(q, "used"))} · resets ${stamp(s, count(q, "resets_at_ms"))}", amount(q, "used"))
             }
         }
     }
-    recent(mut v, data)
+    recent(mut v, s, data)
 }
 
 priv fn meter(mut v: web.View<Msg>, label: str, used: f64) {

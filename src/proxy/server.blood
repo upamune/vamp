@@ -129,7 +129,7 @@ priv fn Server.accept_until_stopped(s: Server, accepted: std.sync.Channel<std.os
 }
 
 priv fn run_worker(accepted: std.sync.Channel<std.os.Fd>, config: ServerConfig, hub: vamp.store.Hub, auth: vamp.auth.AuthManager, jobs: std.sync.Channel<vamp.auth.BridgeJob>, tools: vamp.mcp.ToolState)
-    needs { sql.Db, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Unix, std.sys.Fs, std.tasks.Tasks, tls.Tls } {
+    needs { std.sys.Process, sql.Db, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Unix, std.sys.Fs, std.tasks.Tasks, tls.Tls } {
     provide { http.tls.Live, vamp.auth.Live(auth, jobs) } {
         loop {
             let next = try accepted.recv()
@@ -166,6 +166,11 @@ pub fn receive(mut socket: http.Socket, config: ServerConfig) -> Received needs 
     let rx = std.bytes.Bytes.new()
     let scanned: u64 = 0
     loop {
+        // Apply the smaller CLI budget before buffering a body on the shared listener.
+        if rx.len() >= 10 && std.bytes.eq(rx.view_of()[..10], b"POST /cli ") {
+            limits.max_body = std.num.min(limits.max_body, 24_576)
+            deadline = std.num.min(deadline, std.sys.Clock.now() + 10_000_000_000)
+        }
         match http.next_request_with_limits(rx.view_of(), mut scanned, limits) {
             .Whole(wire) => return .Ready(http.Request.from_wire(wire, move rx))
             .Refused { status, .. } => return .Refused(status)
@@ -208,7 +213,7 @@ priv enum Endpoint {
 }
 
 priv fn endpoint_of(method: http.Method, path: str) -> Endpoint {
-    if path == "/admin" || path.starts_with("/admin/") { return .Ui }
+    if path == "/cli" || path == "/admin" || path.starts_with("/admin/") { return .Ui }
     let post = method is .Post
     let get = method is .Get
     let fixed: Option<vamp.core.WireProtocol> = match path {

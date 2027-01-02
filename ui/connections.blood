@@ -32,11 +32,11 @@ priv fn connections(mut v: web.View<Msg>, s: State, data: std.json.Value) {
                     fact(mut v, "Custom URL", text_of(c, "base_url"))
                     fact(mut v, "Models", "$n")
                 }
-                if count(c, "pause_until_ms") > 0 { fact(mut v, "Resumes", "${stamp(count(c, "pause_until_ms"))} UTC") }
+                if count(c, "pause_until_ms") > 0 { fact(mut v, "Resumes", "${stamp(s, count(c, "pause_until_ms"))}") }
             }
             if text_of(c, "auth_error") == "true" { line(mut v, "p", "Authentication failed", "danger") }
             for cd in rows(c, "cooldowns") {
-                line(mut v, "p", "${text_of(cd, "model")} · ${text_of(cd, "status")} ${if count(cd, "until_ms") > 0 { stamp(count(cd, "until_ms")) } else { "" }}", "danger")
+                line(mut v, "p", "${text_of(cd, "model")} · ${text_of(cd, "status")} ${if count(cd, "until_ms") > 0 { stamp(s, count(cd, "until_ms")) } else { "" }}", "danger")
             }
             v.div(.{ class: "record-footer" }) { mut v =>
                 v.div { mut v =>
@@ -88,7 +88,7 @@ priv fn editor(mut v: web.View<Msg>, s: State, data: std.json.Value, c: std.json
             for t in rows(result, "attempts") {
                 line(mut v, "p", "${text_of(t, "upstream_model")} via ${text_of(t, "connection_id")} · ${text_of(t, "status")} ${text_of(t, "error")} · ${count(t, "latency_ms")} ms", "mono")
             }
-            excluded(mut v, result)
+            excluded(mut v, s, result)
         }
         "limits" => {
             let l = get(c, "limits")

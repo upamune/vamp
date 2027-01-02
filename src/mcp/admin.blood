@@ -4,6 +4,7 @@ namespace vamp.mcp
 priv struct PassSession { expires: u64, credential: str, origin: str }
 priv struct PassChallenge { expires: u64, origin: str, handle: str, register: bool }
 priv struct AdminSessions {
+    grants: Vec<Pairing> = []
     active: std.SecureMap<str, PassSession>
     pending: std.SecureMap<str, PassChallenge>
 }

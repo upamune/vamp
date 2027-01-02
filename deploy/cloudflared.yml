@@ -11,7 +11,7 @@ ingress:
   # Optional dashboard. Delete this rule if you only need inference.
   # Configure Access first, then replace the team name and application audience.
   - hostname: admin.example.com
-    path: '^/admin(/(assets/[^/]+|api/ui/[^/]+|passkeys|logout)?)?$'
+    path: '^/admin(/(assets/[^/]+|api/ui/[^/]+|passkeys|logout|device)?)?$'
     service: http://127.0.0.1:8787
     originRequest:
       httpHostHeader: vamp-admin.invalid
@@ -21,4 +21,12 @@ ingress:
         teamName: replace-with-team-slug
         audTag:
           - 0000000000000000000000000000000000000000000000000000000000000000
+  # Optional terminal pairing. Remove this rule if remote CLI access is unused.
+  # Only /admin/device serves the browser approval flow.
+  - hostname: admin.example.com
+    path: '^/cli$'
+    service: http://127.0.0.1:8787
+    originRequest:
+      httpHostHeader: vamp-cli.invalid
+      connectTimeout: 5s
   - service: http_status:404

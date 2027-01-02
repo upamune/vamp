@@ -10,6 +10,12 @@ pub struct Args { pub command: Command }
 
 @derive(cli.Command)
 pub enum Command {
+    /// Pair this terminal with a gateway using a passkey
+    Connect { args: ConnectArgs }
+    /// List remote connections or add a subscription
+    Auth { args: RemoteArgs }
+    /// Revoke this terminal and remove its local credential
+    Disconnect { args: DisconnectArgs }
     /// Initialize the database, vault key and proxy master key
     Init { args: InitArgs }
     /// Run the gateway on a loopback address
@@ -439,4 +445,29 @@ pub enum PasskeyCommand {
     List { args: KeyListArgs }
     /// Revoke a passkey and its sessions
     Revoke { args: NamedKeyArgs }
+}
+
+@derive(cli.Command)
+pub struct ConnectArgs {
+    /// HTTPS gateway origin, e.g. https://gateway.example
+    @cli.Command(positional: true)
+    pub origin: str
+    /// Show a code without opening a browser (for SSH)
+    pub device: bool
+    /// Terminal name
+    @cli.Command(default: "terminal")
+    pub name: str
+}
+
+@derive(cli.Command)
+pub struct RemoteArgs {
+    /// status, list, codex, gemini, claude, fireworks-nexus or routerplus-pass
+    @cli.Command(positional: true)
+    pub action: str
+}
+
+@derive(Copy, cli.Command)
+pub struct DisconnectArgs {
+    /// Only remove the local credential if the gateway is unreachable
+    pub forget: bool
 }

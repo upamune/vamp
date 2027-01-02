@@ -378,7 +378,7 @@ test "v1 databases upgrade in place and alias changes are atomic and audited" {
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.Random.Live } {
         assert sql.migrate([migrations()[0].clone()])? == 1
         add_locals(["old"])?
-        assert migrate()? == 5 && migrate()? == 0
+        assert migrate()? == migrations().len() - 1 && migrate()? == 0
         assert check_order()? == "old"
         let before = config_revision()?
         for (name, target) in [(" a", "p/m"), ("a", "m"), ("a", "a/../m"), ("a", "x/bad name")] {
@@ -418,7 +418,7 @@ test "v2 upgrades keep aliases and feature effort overrides the pinned default" 
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.Random.Live } {
         assert sql.migrate([migrations()[0].clone(), migrations()[1].clone()])? == 2
         let _ = sql"INSERT INTO model_aliases VALUES('coding','local/a',1)".exec()?
-        assert migrate()? == 4 && migrate()? == 0
+        assert migrate()? == migrations().len() - 2 && migrate()? == 0
         add_locals(["alpha", "beta"])?
         change_top("local/a", "pin", "low", stamp(1))?
         set_model_alias("review", "local/a", stamp(2), "high")?

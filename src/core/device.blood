@@ -1,0 +1,13 @@
+namespace vamp.core
+
+// 32 symbols, five independent bits per character. Omit 0/O and 1/I.
+pub fn enrollment_code(random: [u8]) -> str {
+    let alphabet = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+    let code = ""
+    for i in 0..random.len() {
+        if i > 0 && i % 4 == 0 { code.push("-") }
+        let index = (random[i] & 31).to_u64()
+        code.push(alphabet[index..index + 1])
+    }
+    code
+}
