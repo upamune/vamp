@@ -1,5 +1,17 @@
 # Changelog
 
+## [v0.1.4](https://github.com/upamune/vamp/compare/v0.1.3...v0.1.4) - 2027-01-02
+
+### Simpler startup
+
+- Run `vamp init` once to create the database and separate vault and proxy keys. Existing keys are preserved.
+- Start with `vamp serve`. The gateway and `--live` commands read the proxy key from the private configuration file. An explicit `VAMP_PROXY_MASTER_KEY` still takes precedence.
+
+### DeepSeek model pool
+
+- Try the [interactive demo](https://upamune.github.io/vamp/#routing) to see how RouterPlus Pass and Fireworks Nexus handle rate limits.
+- Follow the [pool setup guide](https://github.com/upamune/vamp/blob/v0.1.4/README.md#deepseek-model-pool) to configure both subscriptions for one model.
+
 ## [v0.1.3](https://github.com/upamune/vamp/compare/v0.1.2...v0.1.3) - 2027-01-02
 
 ### Breaking authentication changes
