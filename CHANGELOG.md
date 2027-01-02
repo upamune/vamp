@@ -1,5 +1,11 @@
 # Changelog
 
+## [v0.1.2](https://github.com/upamune/vamp/compare/v0.1.1...v0.1.2) - 2027-01-02
+
+### Other Changes
+- chore: upgrade Blood toolchain from 0.0.28 to 0.0.29 by @upamune in https://github.com/upamune/vamp/pull/4
+- chore: upgrade Blood toolchain from 0.0.29 to 0.0.30 by @upamune in https://github.com/upamune/vamp/pull/6
+
 ## [v0.1.1](https://github.com/upamune/vamp/compare/v0.1.0...v0.1.1) - 2026-12-31
 
 ### Other Changes
