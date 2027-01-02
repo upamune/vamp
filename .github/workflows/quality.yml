@@ -37,5 +37,5 @@ jobs:
           make build
           test -s build/assets/vamp_ui.wasm
           test "$(build/vamp --version)" = "$(awk -F'"' '/^    version:/ {print $2}' package.blood)"
-      - name: Assemble English and Japanese sites
+      - name: Build the public website
         run: make website

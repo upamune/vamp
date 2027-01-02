@@ -5,7 +5,7 @@
   --red: #ff5048;
   --brick: #b62620;
   --mono: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
-  font-family: Arial, "Hiragino Sans", "Yu Gothic", sans-serif;
+  font-family: Arial, sans-serif;
   color: var(--paper);
   background: var(--ink);
   scroll-behavior: smooth;
@@ -24,8 +24,7 @@ nav a, footer a { gap: 7px }
 header, nav, footer, .actions, .eyebrow, a { display: flex; align-items: center }
 header, footer { padding-block: 26px; gap: 32px; font-size: 15px; font-weight: 600 }
 nav { margin-left: 22px; gap: 32px; color: #e3dfe0 }
-.lang { margin-left: auto; gap: 8px }
-.git { gap: 8px; padding: 10px 17px; border: 1px solid #746c75; border-radius: 24px }
+.git { margin-left: auto; gap: 8px; padding: 10px 17px; border: 1px solid #746c75; border-radius: 24px }
 .git:hover, .primary:hover { background: var(--red); color: var(--ink); border-color: var(--red) }
 
 /* The flight path and moon sit behind the transparent Blender render. */
@@ -41,9 +40,6 @@ h1 { font-size: min(6.05vw, 85px); margin: .33em 0 .3em }
 h1 span { color: var(--red) }
 p { line-height: 1.58 }
 .intro p { font-size: clamp(17px, 1.45vw, 20px); max-width: 26em; color: var(--muted) }
-:lang(ja) h1, :lang(ja) h2 { line-height: 1.32; letter-spacing: -.05em; font-feature-settings: "palt" }
-:lang(ja) h1 { font-size: min(4.42vw, 62px); margin-block: .4em }
-:lang(ja) p { line-height: 1.85 }
 .actions { gap: 32px; margin-top: 34px }
 .primary, .textlink { gap: 10px; font-weight: bold; width: fit-content; font-size: 17px }
 .primary { padding: 17px 26px; border-radius: 32px; color: var(--ink); background: var(--paper) }
@@ -66,7 +62,6 @@ p { line-height: 1.58 }
 .routing { background: var(--paper); color: var(--ink) }
 .routing .wrap, .install { display: grid; grid-template-columns: 41% 51%; justify-content: space-between; padding-block: clamp(68px, 7.5vw, 110px) }
 h2 { font-size: clamp(36px, 3.95vw, 55px); margin-block: .44em .38em }
-:lang(ja) h2 { font-size: min(3.55vw, 50px) }
 .lead p { font-size: 18px; max-width: 25em; color: #514b4d }
 .routing .eyebrow { color: var(--brick) }
 .routing .eyebrow::before { background: repeating-linear-gradient(90deg, currentColor 0 4px, transparent 4px 7px) }
@@ -146,13 +141,11 @@ footer .brand { margin-right: auto }
   .intro { width: 100%; text-align: center }
   .intro p, .lead p { margin-inline: auto; max-width: 30em }
   h1 { font-size: min(12vw, 69px); margin-block: .4em }
-  :lang(ja) h1 { font-size: min(9vw, 53px) }
   .intro .eyebrow, .actions { justify-content: center }
   .actions { margin-top: 24px; gap: 26px }
   .night { position: relative; width: 126%; left: -13%; transform: none; top: auto; margin-block: -2% -4% }
   .routing .wrap, .install { grid-template-columns: 100%; row-gap: 36px; padding-block: 60px }
   h2 { font-size: min(9.5vw, 48px) }
-  :lang(ja) h2 { font-size: min(8.3vw, 46px) }
   .lead p { max-width: none }
   .diagram { height: 255px }
   .result { font-size: 16px }
@@ -162,7 +155,6 @@ footer .brand { margin-right: auto }
 @media (max-width: 480px) {
   header, footer { gap: 14px; font-size: 13px }
   .brand img { width: 94px }
-  .lang { gap: 4px }
   .git { padding: 8px 12px; gap: 4px }
   .hero .wrap { padding-top: 28px }
   .eyebrow { font-size: 11px; gap: 8px }
@@ -223,6 +215,5 @@ figcaption { font: 14px/1.6 var(--mono) }
   border: 1px solid #635b63;
   cursor: pointer;
 }
-:lang(ja) .install pre::before { content: "全文を選択" }
 .install pre:hover::before { background: var(--paper); color: var(--ink) }
 .install small { display: block; margin-top: 18px; max-width: 25em; color: var(--muted) }

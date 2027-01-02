@@ -23,7 +23,7 @@ Linux AMD64 向けの個人用 LLM ゲートウェイ。Blood の機能と性能
 
 ## 公開と配布
 
-- `make website` で `build/website/` のみを公開する。英日両方を PC とモバイルで確認し、スクリーンショットには使い捨てのダミーデータだけを使う。
+- `make website` で `build/website/` のみを公開する。公開サイトは英語のみとし、 PC とモバイルで確認し、スクリーンショットには使い捨てのダミーデータだけを使う。
 - Actions 更新時は `gh actions-lock` でロックを更新し、`gh actions-lock --verify` と `actionlint` を通す。
 - リリースは tagpr の PR を使う。マージ前に対象コミットの検証結果を確認し、公開後にタグ、Linux AMD64 アーカイブ、SHA-256、packslip 署名を確認する。既存タグは移動しない。
 

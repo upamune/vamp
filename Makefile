@@ -52,7 +52,8 @@ clean:
 website:
 	mkdir -p build/website/ja build/website/assets
 	cp website/index.html website/site.css website/night.svg website/social.png website/dashboard.png build/website/
-	cp website/ja/index.html website/ja/social.png build/website/ja/
+	rm -f build/website/ja/social.png
+	cp website/redirect.html build/website/ja/index.html
 	cp docs/brand/identity/mark.svg docs/brand/identity/vamp-dark.svg build/website/assets/
 	cp docs/brand/mascot/poses/021.png build/website/assets/courier.png
 	cp docs/brand/pixel/loops/idle.gif docs/brand/pixel/loops/flight.gif docs/brand/pixel/loops/nap.gif docs/brand/identity/pixel.svg build/website/assets/
