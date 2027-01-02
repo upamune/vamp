@@ -102,11 +102,11 @@ priv fn key_view(mut v: web.View<Msg>, s: State, data: std.json.Value) {
         let scope = s.key_scope
         let complete = full || scope_complete(models, scope)
         v.form("create_key", "/admin/api/ui/create_key", { move fields => .Submit("create_key", move fields) }) { mut v =>
-            if full { line(mut v, "p", "Includes all connections and paid routes, with no per-key limits.", "danger") }
             hidden(mut v, "scope", if full { "all" } else { "restricted" })
             input(mut v, "id", "Key ID", "", "text", true, "my-editor")
             expiry_choice(mut v, s.key_scope.expiry)
-            if !full {
+            v.el("fieldset", .{ key: "limits", class: "key-limits", disabled: full }) { mut v =>
+                if full { v.attr("hidden", "") }
                 if s.pending == "get_routing_graph" { line(mut v, "p", "Loading models…", "quiet") }
                 else {
                     scope_picker(mut v, "Models", model_names(models), scope.models, false, scope.filter)
@@ -118,6 +118,7 @@ priv fn key_view(mut v: web.View<Msg>, s: State, data: std.json.Value) {
                 input(mut v, "monthly_cents", "Monthly budget in cents", "0", "number")
                 choose(mut v, "allow_paid_fallback", "Paid fallback", ["false", "true"], "false")
             }
+            if full { line(mut v, "p", "Includes all connections and paid routes, with no per-key limits.", "danger") }
             if !complete && !scope.connections.is_empty() {
                 line(mut v, "small", if scope.models.len() > 128 || scope.connections.len() > 64 { "Choose up to 128 models and 64 connections." } else { "Choose a connection for each model." }, "quiet")
             }

@@ -195,6 +195,8 @@ select.select { appearance: auto; text-overflow: ellipsis; cursor: pointer }
 .picker-heading h2 { margin: 0; font-size: 16px; line-height: 24px; letter-spacing: -.02em }
 .picker-filter .input { flex: 1 1 160px }
 .picker-filter small { font-variant-numeric: tabular-nums }
+.key-limits { display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; gap: var(--gap); min-width: 0; padding: 0; margin: 0; border: 0 }
+.key-limits[hidden] { display: none }
 .scope-field { grid-column: 1 / -1; display: grid; gap: var(--s2); min-width: 0; font-size: 14px; font-weight: 500 }
 .scope-picker, .effort-field { min-width: 0 }
 .scope-picker > summary, .scope-empty {
