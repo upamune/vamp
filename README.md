@@ -28,7 +28,7 @@ vamp login codex --device
 vamp serve
 ```
 
-In another terminal, run `vamp passkey add`. Open [the dashboard](http://localhost:8787/admin/), register your passkey and create an inference key under **API Keys**. Give your agent that key and the base URL `http://127.0.0.1:8787/v1`.
+In another terminal, run `vamp passkey add`. Open [the dashboard](http://localhost:8787/admin/), register your passkey and create an inference key under **API keys**. Give your agent that key and the base URL `http://127.0.0.1:8787/v1`.
 
 > **Experimental.** The TLS and encryption implementations are unaudited. Keep listeners on loopback and back up `~/.config/vamp/master.key` securely.
 

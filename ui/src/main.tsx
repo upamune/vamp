@@ -1,5 +1,5 @@
 import { createRoot } from "react-dom/client";
-import { createContext, useContext } from "react";
+import { createContext, useContext, useState } from "react";
 import {
   createHashHistory,
   createRootRoute,
@@ -15,12 +15,10 @@ import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-quer
 import { useDisclosure } from "@mantine/hooks";
 import {
   LayoutDashboard,
-  Boxes,
   Route as RouteIcon,
   Plug,
   KeyRound,
   BarChart3,
-  CreditCard,
   Smartphone,
   Menu,
   X,
@@ -35,12 +33,10 @@ import OverviewPage from "./pages/Overview";
 import { Button } from "@/components/ui/button";
 import "./production.css";
 
-const Models = lazyRouteComponent(() => import("./pages/Models"));
-const Routing = lazyRouteComponent(() => import("./pages/Routing"));
+const Aliases = lazyRouteComponent(() => import("./pages/Aliases"));
 const Connections = lazyRouteComponent(() => import("./pages/Connections"));
 const Keys = lazyRouteComponent(() => import("./pages/Keys"));
 const Usage = lazyRouteComponent(() => import("./pages/Usage"));
-const Subscriptions = lazyRouteComponent(() => import("./pages/Subscriptions"));
 const Devices = lazyRouteComponent(() => import("./pages/Devices"));
 
 type IconType = typeof LayoutDashboard;
@@ -65,8 +61,7 @@ const groups: { label: string; items: RouteDef[] }[] = [
   {
     label: "Configure",
     items: [
-      { path: "/models", label: "Model selector", Icon: Boxes, Component: Models },
-      { path: "/routing", label: "Routing", Icon: RouteIcon, Component: Routing },
+      { path: "/aliases", label: "Aliases", Icon: RouteIcon, Component: Aliases },
       { path: "/connections", label: "Connections", Icon: Plug, Component: Connections },
     ],
   },
@@ -74,12 +69,6 @@ const groups: { label: string; items: RouteDef[] }[] = [
     label: "Access",
     items: [
       { path: "/keys", label: "API keys", Icon: KeyRound, Component: Keys },
-      {
-        path: "/subscriptions",
-        label: "Subscriptions",
-        Icon: CreditCard,
-        Component: Subscriptions,
-      },
       { path: "/devices", label: "Devices", Icon: Smartphone, Component: Devices },
     ],
   },
@@ -101,7 +90,7 @@ function Brand() {
   return (
     <picture>
       <source srcSet="/admin/assets/vamp-dark.svg" media="(prefers-color-scheme: dark)" />
-      <img src="/admin/assets/vamp-light.svg" width={90} height={21} alt="Vamp" />
+      <img src="/admin/assets/vamp-light.svg" width={90} height={21} alt="vamp" />
     </picture>
   );
 }
@@ -111,7 +100,7 @@ function NavGroups({ onNavigate }: { onNavigate?: () => void }) {
     <>
       {groups.map((g) => (
         <div key={g.label} className="mb-6">
-          <div className="mb-2 px-3 text-[10px] font-medium uppercase tracking-[0.12em] text-muted-foreground">
+          <div className="mb-2 px-3 text-xs font-medium tracking-wide text-muted-foreground">
             {g.label}
           </div>
           <ul className="space-y-0.5">
@@ -141,6 +130,24 @@ function NavGroups({ onNavigate }: { onNavigate?: () => void }) {
 }
 
 function NavFooter({ onNavigate }: { onNavigate?: () => void }) {
+  const [logout, setLogout] = useState<"ready" | "pending" | "failed">("ready");
+  async function signOut() {
+    setLogout("pending");
+    try {
+      // A form navigation under no-referrer sends a null Origin. A same-origin
+      // fetch keeps the server's Origin check without sending the pairing URL.
+      const response = await fetch("/admin/logout", {
+        method: "POST",
+        mode: "same-origin",
+        redirect: "manual",
+        headers: { "X-Vamp-UI": "1" },
+      });
+      if (response.type !== "opaqueredirect") throw new Error();
+      location.replace("/admin/");
+    } catch {
+      setLogout("failed");
+    }
+  }
   return (
     <div className="border-t border-border pt-3">
       <a
@@ -151,15 +158,20 @@ function NavFooter({ onNavigate }: { onNavigate?: () => void }) {
         <Fingerprint size={16} aria-hidden="true" />
         <span>Passkeys</span>
       </a>
-      <form method="post" action="/admin/logout">
-        <button
-          type="submit"
-          className="flex w-full items-center gap-2.5 rounded-md px-3 py-1.5 text-sm text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-        >
-          <LogOut size={16} aria-hidden="true" />
-          <span>Sign out</span>
-        </button>
-      </form>
+      <button
+        type="button"
+        disabled={logout === "pending"}
+        onClick={signOut}
+        className="flex w-full items-center gap-2.5 rounded-md px-3 py-1.5 text-sm text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      >
+        <LogOut size={16} aria-hidden="true" />
+        <span>Sign out</span>
+      </button>
+      {logout === "failed" && (
+        <p role="alert" className="px-3 text-xs text-destructive">
+          Sign out failed. Try again.
+        </p>
+      )}
     </div>
   );
 }
@@ -195,7 +207,7 @@ function Shell() {
   });
 
   useEffect(() => {
-    document.title = (routes.find((r) => r.path === pathname)?.label ?? "Admin") + " · Vamp";
+    document.title = (routes.find((r) => r.path === pathname)?.label ?? "Admin") + " · vamp";
     window.scrollTo(0, 0);
     closeMobile();
   }, [pathname, closeMobile]);
@@ -332,12 +344,8 @@ const routeTree = routes.map((r) =>
 
 const routeChildren = rootRoute.addChildren(routeTree);
 
-if (
-  typeof window !== "undefined" &&
-  window.location.pathname.startsWith("/admin/device") &&
-  !window.location.hash
-) {
-  window.location.hash = "/devices";
+if (window.location.pathname === "/admin/device") {
+  history.replaceState(history.state, "", "/admin/device" + location.search + "#/devices");
 }
 
 const router = createRouter({

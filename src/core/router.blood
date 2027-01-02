@@ -139,7 +139,7 @@ pub struct RouteSession {
     priv phase: RoutePhase = .Selecting
     /// この接続だけを使う。管理者が接続を指定した疎通確認のため。
     priv only: Option<u16> = .None
-    priv fixed: bool = false
+    priv order: Vec<u16> = []
 }
 
 @derive(Copy, Eq, Show)
@@ -234,6 +234,7 @@ pub fn RoutingTable.resolve_model(t: RoutingTable, name: str) -> str fails { Mod
     if name.len() > MAX_MODEL_ID_LEN { fail .Invalid }
     if t.aliases.get_view(name) is .Some(target) { return target.to_owned() }
     if !is_model_id(name) { fail .Invalid }
+    if !t.paths.is_empty() && t.paths.contains(name) { return name.clone() }
     if move catalog_canonical(name) is .Some(id) { return move id }
     if !name.contains("/") { fail .Unknown }
     name.clone()
@@ -346,8 +347,11 @@ pub fn RouteSession.record_failure(mut s: RouteSession, auth: AuthKind, mut cool
 priv struct Pick { priv connection: u16, priv sticky: bool, priv load: Load }
 
 priv fn RoutingTable.select(t: RoutingTable, runtime: [AccountRuntime], s: RouteSession, selection: Selection, now_ms: u64) -> Option<Pick> {
-    if s.fixed && s.primary is .Some(i) && t.assess(runtime, s, i, now_ms) is .Eligible(load) {
-        return .Some(Pick { connection: i, sticky: false, load })
+    if !s.order.is_empty() {
+        for i in s.order {
+            if t.assess(runtime, s, i, now_ms) is .Eligible(load) { return .Some(Pick { connection: i, sticky: false, load }) }
+        }
+        return .None
     }
     if selection.sticky is .Some(i) && t.assess(runtime, s, i, now_ms) is .Eligible(load) {
         return .Some(Pick { connection: i, sticky: true, load })

@@ -18,7 +18,7 @@ export const Foundations: Story = {
   render: () => (
     <div className="space-y-6 max-w-3xl">
       <div>
-        <p className="text-xs font-medium text-muted-foreground uppercase tracking-wide mb-2">
+        <p className="text-xs font-medium text-muted-foreground tracking-wide mb-2">
           Semantic colors
         </p>
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
@@ -43,7 +43,7 @@ export const Foundations: Story = {
         </div>
       </div>
       <div>
-        <p className="text-xs font-medium text-muted-foreground uppercase tracking-wide mb-2">
+        <p className="text-xs font-medium text-muted-foreground tracking-wide mb-2">
           Type hierarchy
         </p>
         <div className="space-y-1">
@@ -54,16 +54,14 @@ export const Foundations: Story = {
         </div>
       </div>
       <div>
-        <p className="text-xs font-medium text-muted-foreground uppercase tracking-wide mb-2">
+        <p className="text-xs font-medium text-muted-foreground tracking-wide mb-2">
           Tabular numbers
         </p>
         <p className="font-mono tabular-nums text-sm">1,024.50 · 3.14159 · 99,999</p>
       </div>
       <div className="flex flex-wrap gap-6">
         <div className="space-y-2">
-          <p className="text-xs font-medium text-muted-foreground uppercase tracking-wide">
-            Radius
-          </p>
+          <p className="text-xs font-medium text-muted-foreground tracking-wide">Radius</p>
           <div className="flex gap-2">
             <div className="size-10 rounded-sm bg-muted" />
             <div className="size-10 rounded-md bg-muted" />
@@ -72,9 +70,7 @@ export const Foundations: Story = {
           </div>
         </div>
         <div className="space-y-2">
-          <p className="text-xs font-medium text-muted-foreground uppercase tracking-wide">
-            Spacing
-          </p>
+          <p className="text-xs font-medium text-muted-foreground tracking-wide">Spacing</p>
           <div className="flex items-end gap-2">
             <div className="h-2 w-2 bg-primary rounded-sm" />
             <div className="h-2 w-4 bg-primary rounded-sm" />

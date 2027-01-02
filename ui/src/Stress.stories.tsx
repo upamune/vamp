@@ -18,13 +18,11 @@ import type { Overview as Summary, Graph } from "./api";
 import { healthy, empty } from "./fixtures";
 import { worst, one, huge, graphFor } from "./stress";
 import OverviewPage from "./pages/Overview";
-import ModelsPage from "./pages/Models";
-import RoutingPage from "./pages/Routing";
+import AliasesPage from "./pages/Aliases";
 import UsagePage from "./pages/Usage";
 import DevicesPage from "./pages/Devices";
 import KeysPage from "./pages/Keys";
 import ConnectionsPage from "./pages/Connections";
-import SubscriptionsPage from "./pages/Subscriptions";
 
 type DatasetKey = "demo" | "worst" | "empty" | "one" | "huge";
 
@@ -170,25 +168,15 @@ function PageSwitch() {
 }
 
 interface HarnessProps {
-  page:
-    | "Overview"
-    | "Models"
-    | "Routing"
-    | "Usage"
-    | "Devices"
-    | "Keys"
-    | "Connections"
-    | "Subscriptions";
+  page: "Overview" | "Aliases" | "Usage" | "Devices" | "Keys" | "Connections";
 }
 
 function renderPage(page: HarnessProps["page"], data: Summary): ReactNode {
   switch (page) {
     case "Overview":
       return <OverviewPage data={data} />;
-    case "Models":
-      return <ModelsPage data={data} />;
-    case "Routing":
-      return <RoutingPage data={data} />;
+    case "Aliases":
+      return <AliasesPage data={data} />;
     case "Usage":
       return <UsagePage />;
     case "Devices":
@@ -197,8 +185,6 @@ function renderPage(page: HarnessProps["page"], data: Summary): ReactNode {
       return <KeysPage data={data} />;
     case "Connections":
       return <ConnectionsPage data={data} />;
-    case "Subscriptions":
-      return <SubscriptionsPage />;
     default:
       return <OverviewPage data={data} />;
   }
@@ -263,12 +249,8 @@ export const Overview: Story = {
   args: { page: "Overview" },
 };
 
-export const Models: Story = {
-  args: { page: "Models" },
-};
-
-export const Routing: Story = {
-  args: { page: "Routing" },
+export const Aliases: Story = {
+  args: { page: "Aliases" },
 };
 
 export const Usage: Story = {
@@ -285,8 +267,4 @@ export const Keys: Story = {
 
 export const Connections: Story = {
   args: { page: "Connections" },
-};
-
-export const Subscriptions: Story = {
-  args: { page: "Subscriptions" },
 };

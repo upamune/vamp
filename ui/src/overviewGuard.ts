@@ -73,7 +73,13 @@ export function isOverview(input: unknown): input is Overview {
     all(input.aliases, (x) => isRecord(x) && hasString(x, "alias")) &&
     all(input.pins, (x) => isRecord(x) && hasString(x, "model")) &&
     all(input.features, (x) => isRecord(x) && hasString(x, "alias")) &&
-    all(input.paths, (x) => isRecord(x) && hasString(x, "model")) &&
+    all(
+      input.paths,
+      (x) =>
+        isRecord(x) &&
+        hasString(x, "model") &&
+        all(x.targets, (t) => isRecord(t) && hasString(t, "connection") && hasString(t, "model")),
+    ) &&
     all(input.credentials, (x) => isRecord(x) && hasString(x, "provider"))
   );
 }

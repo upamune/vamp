@@ -166,6 +166,14 @@ export const worst: Overview = {
   devices: worstDevices,
   device_page: true,
   keys: worstKeys,
+  paths: [
+    {
+      model: MAX_ID,
+      targets: [worstConn, ...healthy.connections]
+        .slice(0, 4)
+        .map((c) => ({ connection: c.id, model: "demo/" + MAX_ID.repeat(3) })),
+    },
+  ],
   today: { ...worstConn.month },
   month: { ...worstConn.month },
 };
@@ -178,6 +186,9 @@ export const one: Overview = {
   today: { ...healthy.today, requests: 1, errors: 1 },
   month: { ...healthy.month, requests: 1, errors: 1 },
   devices: [terminal("d-only", "solo-device")],
+  paths: [
+    { model: "fast", targets: [{ connection: healthy.connections[0]!.id, model: "demo/fast" }] },
+  ],
   keys: [keyView("k-only", { requests: 1 })],
   aliases: [aliasFor("gpt-4o", "gpt-4o")],
 };
@@ -224,10 +235,15 @@ export const huge: Overview = {
   credentials: [],
   devices: [],
   keys: [],
+  paths: HUGE_MODELS.map((model) => ({
+    model,
+    targets: [{ connection: hugeConnections[0]!.id, model: "demo/" + model }],
+  })),
 };
 
 export function graphFor(data: Overview): Graph {
   const targets = new Set([
+    ...data.paths.flatMap((p) => p.targets.map((t) => t.model)),
     ...data.aliases.map((a) => a.target_model),
     ...data.requests.map((r) => r.model),
   ]);

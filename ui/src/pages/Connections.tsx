@@ -1,10 +1,11 @@
 import { ConnectionList } from "@/components/connection-list";
 import { Pagination } from "@/components/pagination";
+import SubscriptionPanel from "./SubscriptionPanel";
 import Advanced from "./Advanced";
 import Custom from "./Custom";
 import { useMemo, useState, useRef, useLayoutEffect, type FormEvent, type ReactNode } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { Plus, Search, KeyRound } from "lucide-react";
+import { Plus, Search, KeyRound, X, LogIn } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { post, type Connection, type Overview } from "../api";
@@ -37,13 +38,11 @@ function ErrAlert({ msg }: { msg: string }) {
 }
 
 function Section({ name }: { name: string }) {
-  return (
-    <h2 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">{name}</h2>
-  );
+  return <h2 className="text-xs font-semibold tracking-wide text-muted-foreground">{name}</h2>;
 }
 
 type Panel = { kind: "limits" | "probe"; conn: Connection };
-type Editor = { open: boolean; advanced?: boolean; conn?: Connection };
+type Editor = { open: boolean; advanced?: boolean; subscription?: boolean; conn?: Connection };
 type Attempt = {
   upstream_model: string;
   connection_id: string;
@@ -184,10 +183,10 @@ export default function Connections({ data }: Props) {
     setEditor({ open: true, conn, advanced: conn ? !conn.custom_models.length : false });
   };
 
-  const openAdvanced = () => {
+  const openAdvanced = (subscription = false) => {
     setProbe(null);
     setPanel(null);
-    setEditor({ open: true, advanced: true });
+    setEditor({ open: true, advanced: !subscription, subscription });
   };
 
   const closeEditor = () => setEditor({ open: false });
@@ -225,7 +224,20 @@ export default function Connections({ data }: Props) {
           />
         </div>
         <div className="flex flex-wrap gap-2">
-          <Button type="button" variant="outline" disabled={editor.open} onClick={openAdvanced}>
+          <Button
+            type="button"
+            variant="outline"
+            disabled={editor.open}
+            onClick={() => openAdvanced(true)}
+          >
+            <LogIn aria-hidden /> Subscription
+          </Button>
+          <Button
+            type="button"
+            variant="outline"
+            disabled={editor.open}
+            onClick={() => openAdvanced()}
+          >
             <KeyRound aria-hidden /> Use credential
           </Button>
           <Button
@@ -246,7 +258,23 @@ export default function Connections({ data }: Props) {
               <Advanced data={data} connection={editor.conn} onClose={closeEditor} />
             </div>
           )}
-          {editor.open && !editor.advanced && (
+          {editor.open && editor.subscription && (
+            <section className="panel grid gap-4">
+              <div className="flex items-center justify-between">
+                <h2 className="font-semibold">Add subscription</h2>
+                <Button
+                  aria-label="Close subscription"
+                  size="icon"
+                  variant="ghost"
+                  onClick={closeEditor}
+                >
+                  <X aria-hidden />
+                </Button>
+              </div>
+              <SubscriptionPanel credentials={data.credentials.map((c) => c.ref_id)} />
+            </section>
+          )}
+          {editor.open && !editor.advanced && !editor.subscription && (
             <div key={editor.conn?.id ?? "new-custom"}>
               <Custom data={data} connection={editor.conn} onClose={closeEditor} />
             </div>

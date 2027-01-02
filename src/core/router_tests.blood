@@ -825,7 +825,7 @@ test "aliases shadow built-ins exactly, do not chain and list only reachable nam
 }
 
 priv fn custom_path() -> ModelPath {
-    ModelPath { model: MODEL.clone(), first: "c1", first_model: "p/first", second: "c0", second_model: "p/next" }
+    ModelPath { model: MODEL.clone(), targets: [PathTarget { connection: "c1", model: "p/first" }, PathTarget { connection: "c0", model: "p/next" }] }
 }
 
 test "custom order is per model and still evaluates CEL and the paid guard" {
@@ -878,4 +878,30 @@ test "restricted keys bind each selected model and connection to its own upstrea
     assert !bound.permits(MODEL, "c0", MODEL, .Included)
     assert !bound.permits(MODEL, "c0", "up/opus", .PaidFallback)
     assert KeyPolicy { models: [MODEL], connections: ["not-selected"] }.bind_routes(t).is_none()
+}
+
+test "named alias follows target order across rate limits and preserves the paid guard" {
+    let t = table_of([conn(0, .Free), conn(1, .Subscription), conn(2, .Free), conn(3, .Paid)])?
+    let path = ModelPath { model: "fast", targets: [
+        PathTarget { connection: "c2", model: "one/start" }
+        PathTarget { connection: "c1", model: "two/next" }
+        PathTarget { connection: "c0", model: "three/end" }
+        PathTarget { connection: "c3", model: "four/paid" }
+    ] }
+    assert t.add_path(path.clone())
+    assert t.resolve_model("fast")? == "fast" && t.catalog_models().contains("fast")
+    let rt = healthy(4)
+    let s = t.begin(RouteRequest { model: "fast" })
+    let selection = Selection { mode: .Smart, sticky: .Some(0) }
+    let targets = ["start", "next", "end"]
+    for n in 0..3 {
+        let d = t.next_dispatch(rt, mut s, selection, NOW)?
+        assert d.connection.to_u64() == 2 - n && d.fallback_count.to_u64() == n
+        let .Some(target) = s.target(d.connection) else { assert false; return }
+        assert target.upstream_model == targets[n]
+        assert s.record_failure(.ApiKey, mut rt[d.connection.to_u64()].cooldown, CooldownPolicy {}, .RateLimited(.None), NOW) == .TryNext
+    }
+    assert (try t.next_dispatch(rt, mut s, selection, NOW)) is .Err(.NoneEligible)
+    path.targets[1].connection = "c2"
+    assert !path.valid()
 }

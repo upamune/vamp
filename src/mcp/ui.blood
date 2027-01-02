@@ -51,7 +51,7 @@ priv fn ui_reply(mut socket: http.Socket, status: u16, mime: str, bytes: [u8], c
     let _ = w.header(mut tx, "cache-control", if immutable { "private, max-age=31536000, immutable" } else { "no-store" })
     let _ = w.header(mut tx, "connection", "close")
     let _ = w.header(mut tx, "x-content-type-options", "nosniff")
-    let _ = w.header(mut tx, "referrer-policy", "same-origin")
+    let _ = w.header(mut tx, "referrer-policy", "no-referrer")
     let _ = w.header(mut tx, "cross-origin-resource-policy", "same-origin")
     let _ = w.header(mut tx, "content-security-policy", "default-src 'self'; script-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'self'")
     if !cookie.is_empty() {

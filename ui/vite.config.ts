@@ -129,7 +129,8 @@ export default defineConfig(({ command }) => ({
       input: fileURLToPath(new URL("./index.html", import.meta.url)),
       output: {
         entryFileNames: "[name]-[hash].js",
-        chunkFileNames: "[name]-[hash].js",
+        // Blood only serves hashed stems without dots (dependencies can use names like sortable.esm).
+        chunkFileNames: "chunk-[hash].js",
         assetFileNames: "[name]-[hash][extname]",
       },
     },

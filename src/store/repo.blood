@@ -227,7 +227,7 @@ pub fn update_connection(spec: ConnectionSpec, by: Stamp) needs { sql.Db } fails
 /// 上限と稼働状態も消し、残りの優先度を詰める。使用量と監査の記録は残す。
 pub fn remove_connection(id: str, by: Stamp) needs { sql.Db } fails { sql.Error, RepoError } {
     sql.tx_write { mut tx =>
-        if tx.scalar<u64>(sql"SELECT count(*) FROM model_paths WHERE first_id = $id OR second_id = $id")? > 0 {
+        if tx.scalar<u64>(sql"SELECT count(*) FROM model_paths WHERE connection_id = $id")? > 0 {
             fail RepoError.OutOfRange("route_in_use")
         }
         check_key_references(tx, id, by.now_ms)?
@@ -523,6 +523,7 @@ pub fn set_model_alias(alias: str, target_model: str, by: Stamp, effort: str = "
     if !vamp.core.valid_effort(effort) { fail .OutOfRange("effort") }
     if !vamp.core.is_alias_target(target_model) { fail .OutOfRange("target_model") }
     sql.tx_write { mut tx =>
+        if tx.scalar<u64>(sql"SELECT count(*) FROM model_paths WHERE model = $alias")? > 0 { fail RepoError.AlreadyExists }
         // 同じ名前の更新は上限に達した後でも可。件数の確認と書き込みを直列化する。
         if tx.scalar<u64>(sql"SELECT count(*) FROM model_aliases WHERE alias <> $alias")? >= vamp.core.MAX_MODEL_ALIASES {
             fail RepoError.OutOfRange("model_aliases")
@@ -730,8 +731,8 @@ pub fn load_snapshot_data(now_ms: u64, key: std.crypto.SipKey) -> SnapshotData n
     for p in pins {
         if !table.add_pin(vamp.core.Pin { model: p.model.clone(), effort: p.effort.clone() }) { fail .Corrupt { table: "top_models", id: "" } }
     }
-    for p in paths {
-        if !table.add_path(p.path()) { fail .Corrupt { table: "model_paths", id: "" } }
+    for p in group_paths(paths) {
+        if !table.add_path(p.clone()) { fail .Corrupt { table: "model_paths", id: "" } }
     }
     for a in aliases {
         if !table.add_alias(a.alias, a.target_model) { fail .Corrupt { table: "model_aliases", id: "" } }

@@ -2,15 +2,15 @@
 namespace vamp.core
 
 @derive(std.Json, Eq, Show)
+pub struct PathTarget { pub connection: str, pub model: str }
+
+@derive(std.Json, Eq, Show)
 pub struct Pin { pub model: str, pub effort: str }
 
 @derive(std.Json, Eq, Show)
 pub struct ModelPath {
     pub model: str
-    pub first: str
-    pub first_model: str
-    pub second: str
-    pub second_model: str
+    pub targets: Vec<PathTarget>
 }
 
 pub fn valid_effort(e: str) -> bool { e == "auto" || parse_effort(e).is_some() }
@@ -27,8 +27,14 @@ pub fn RoutingTable.effort(t: RoutingTable, model: str) -> Option<view str> from
 }
 
 pub fn ModelPath.valid(p: ModelPath) -> bool {
-    is_alias_target(p.model) && !p.first.is_empty() && is_alias_target(p.first_model)
-        && (if p.second.is_empty() { p.second_model.is_empty() } else { p.first != p.second && is_alias_target(p.second_model) })
+    if !is_model_id(p.model) || p.targets.is_empty() || p.targets.len() > MAX_ATTEMPTS { return false }
+    let seen: Vec<str> = []
+    for target in p.targets {
+        if target.connection.is_empty() || !is_alias_target(target.model) { return false }
+        if seen.contains(target.connection) { return false }
+        seen.push(target.connection.clone())
+    }
+    true
 }
 
 pub fn RoutingTable.add_path(mut t: RoutingTable, move path: ModelPath) -> bool {
@@ -53,23 +59,28 @@ priv fn RoutingTable.path_target(t: RoutingTable, index: u16, model: str, req: R
 pub fn RoutingTable.prepare_path(t: RoutingTable, req: RouteRequest, p: ModelPath) -> RouteSession {
     let s = RouteSession {
         targets: Vec.filled<Option<RouteTarget>>(t.len(), .None), primary: .None, flat_primary: false
-        policy: .Denied, fixed: true, input_tokens: req.input_tokens, max_output_tokens: req.max_output_tokens
+        policy: .Denied, input_tokens: req.input_tokens, max_output_tokens: req.max_output_tokens
     }
-    let first = t.index_of(p.first) ?? return s
+    for target in p.targets {
+        let index = t.index_of(target.connection) ?? return s
+        s.order.push(index)
+        s.targets[index.to_u64()] = t.path_target(index, target.model, req)
+    }
+    if s.order.is_empty() { return s }
+    let first = s.order[0]
     let i = first.to_u64()
-    s.targets[i] = t.path_target(first, p.first_model, req)
     if s.targets[i].is_none() { return s }
     s.primary = .Some(first)
     let c = t.connections[i]
     s.flat_primary = !(c.billing is .Paid)
-    if !p.second.is_empty() && t.index_of(p.second) is .Some(second) {
-        s.targets[second.to_u64()] = t.path_target(second, p.second_model, req)
-    }
-    if c.billing is .Paid && s.targets[i] is .Some(target) {
-        s.policy = .Allowed(.Some(PaidBaseline { connection: first, pricing: target.pricing, max_multiplier_permille: c.max_cost_multiplier_permille }))
-    } else if c.allow_paid_fallback {
-        let (_, _, policy) = paid_policy(t, s.targets)
-        s.policy = policy
+    if blocks_paid(c) { return s }
+    s.policy = .Allowed(.None)
+    for index in s.order {
+        let candidate = t.connections[index.to_u64()]
+        if candidate.billing is .Paid && s.targets[index.to_u64()] is .Some(target) {
+            s.policy = .Allowed(.Some(PaidBaseline { connection: index, pricing: target.pricing, max_multiplier_permille: candidate.max_cost_multiplier_permille }))
+            break
+        }
     }
     s
 }

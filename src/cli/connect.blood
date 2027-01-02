@@ -92,8 +92,8 @@ priv fn connect_terminal(a: ConnectArgs)
         fail problem("Invalid pairing response.")
     }
     let pending = TerminalConfig { origin: origin.clone(), token: prompt.ticket.clone() }
-    let link = "$origin/admin/device"
-    say("Open $link and enter this code within five minutes:\n\n    ${prompt.code}\n")
+    let link = "$origin/admin/device?user_code=${prompt.code}"
+    say("Open $link\nCheck the terminal name and confirm this code within five minutes:\n\n    ${prompt.code}\n")
     let deadline = std.sys.Clock.now() + 300_000_000_000
     if !a.device { open_browser(link) }
     while std.sys.Clock.now() < deadline {

@@ -10,16 +10,7 @@ const base = "http://127.0.0.1:4173/admin/";
 const probe = await fetch(base + "api/ui/overview", { redirect: "error" });
 if ((await probe.json()).at_ms !== Date.UTC(2025, 0, 15, 12))
   throw Error("Run mise run preview with the sample fixtures");
-const routes = [
-  "overview",
-  "usage",
-  "models",
-  "routing",
-  "connections",
-  "keys",
-  "subscriptions",
-  "devices",
-];
+const routes = ["overview", "usage", "aliases", "connections", "keys", "devices"];
 const browser = await chromium.launch({ channel: "chrome" });
 const jobs = routes.flatMap((route) => [390, 1440].map((width) => ({ route, width })));
 const reports = [];
@@ -114,15 +105,10 @@ async function flow(p, route) {
       await p.getByLabel("Group by").click();
       await p.getByRole("option", { name: "Model", exact: true }).click();
       break;
-    case "models":
-      await click("Add model");
-      await p.getByLabel("Model", { exact: true }).click();
-      await p.getByPlaceholder("Search models").fill("missing");
-      await p.keyboard.press("Escape");
+    case "aliases":
+      await click("New alias");
+      await p.getByPlaceholder("e.g. fast").fill("fast");
       await click("Cancel");
-      break;
-    case "routing":
-      await p.getByPlaceholder("Search models").fill("missing");
       break;
     case "connections":
       await click("Custom URL");
@@ -135,11 +121,8 @@ async function flow(p, route) {
       break;
     case "keys":
       await click("New key");
-      await p.getByLabel("All models").check();
-      await p.getByLabel("Restricted").check();
-      break;
-    case "subscriptions":
-      await click("Scan");
+      await p.getByLabel("Name", { exact: true }).fill("laptop");
+      await click("Cancel");
       break;
     case "devices":
       await p.getByPlaceholder("XXXX-XXXX").fill("invalid");

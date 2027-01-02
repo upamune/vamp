@@ -136,7 +136,7 @@ test "selector ordering and model routes apply to inference and reset to automat
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         with_site([vamp.proxy.reply(200, PONG) for _ in 0..3]) { s =>
             let pin = "{\"action\":\"pin\",\"model\":\"test/m1\"}"
-            let path = "{\"model\":\"test/m1\",\"first\":\"b\",\"first_model\":\"test/m1\",\"second\":\"a\",\"second_model\":\"test/m1\"}"
+            let path = "{\"model\":\"test/m1\",\"targets\":[{\"connection\":\"b\",\"model\":\"test/m1\"},{\"connection\":\"a\",\"model\":\"test/m1\"}]}"
             assert status(ui_call(s, "POST", "/admin/api/ui/save_path", LOCAL_UI, path)) == "403"
             assert status(ui_call(s, "POST", "/admin/api/ui/save_path", "$LOCAL_UI$JSON_UI", path.replace("test/m1", "bad/model"))) == "400"
             let _ = ui_action(s, "change_top", pin)
@@ -149,7 +149,7 @@ test "selector ordering and model routes apply to inference and reset to automat
             assert who_answers(s) == "b"
             let data = ui_call(s, "GET", "/admin/api/ui/overview", LOCAL_UI)
             assert field(data, ["features", "0", "effort"]) == "high"
-            assert field(data, ["pins", "0", "effort"]) == "low" && field(data, ["paths", "0", "first"]) == "b"
+            assert field(data, ["pins", "0", "effort"]) == "low" && field(data, ["paths", "0", "targets", "0", "connection"]) == "b"
             let catalog = ui_call(s, "GET", "/v1/models", "host: 127.0.0.1\r\nauthorization: Bearer $CLIENT\r\n")
             assert field(catalog, ["data", "0", "id"]) == "test/m1"
             let why = ui_action(s, "explain_route", "{\"model\":\"default\"}")

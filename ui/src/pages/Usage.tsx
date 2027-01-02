@@ -53,9 +53,7 @@ function Stat({
 }) {
   return (
     <div className="flex flex-col gap-1 rounded-lg border border-border bg-card p-3">
-      <span className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
-        {label}
-      </span>
+      <span className="text-xs font-medium tracking-wide text-muted-foreground">{label}</span>
       <span
         className={cn(
           "font-mono tabular-nums break-words",
@@ -181,9 +179,7 @@ export default function Usage() {
       <div className="flex flex-col gap-4 rounded-lg border border-border bg-card p-3 sm:p-4">
         <div className="flex flex-col gap-3 lg:flex-row lg:items-end lg:justify-between">
           <div className="flex flex-col gap-2">
-            <span className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
-              Period
-            </span>
+            <span className="text-xs font-medium tracking-wide text-muted-foreground">Period</span>
             <div
               className="flex w-full flex-wrap gap-1.5"
               role="group"
@@ -207,7 +203,7 @@ export default function Usage() {
           <div className="flex flex-col gap-1.5">
             <label
               htmlFor="usage-group-by"
-              className="text-xs font-medium uppercase tracking-wide text-muted-foreground"
+              className="text-xs font-medium tracking-wide text-muted-foreground"
             >
               Group by
             </label>

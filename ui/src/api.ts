@@ -152,13 +152,8 @@ export type FeatureEffort = {
   effort: string;
 };
 
-export type ModelPath = {
-  model: string;
-  first: string;
-  first_model: string;
-  second: string;
-  second_model: string;
-};
+export type PathTarget = { connection: string; model: string };
+export type ModelPath = { model: string; targets: PathTarget[] };
 
 export type KeyMapping = Record<string, unknown>;
 

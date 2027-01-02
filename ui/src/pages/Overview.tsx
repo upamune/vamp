@@ -31,7 +31,7 @@ function Metric({
 }) {
   return (
     <div className="min-w-0 px-3 sm:px-5 py-4">
-      <div className="flex items-center gap-1.5 text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
+      <div className="flex items-center gap-1.5 text-[11px] font-medium tracking-wide text-muted-foreground">
         {icon}
         <span>{label}</span>
       </div>
@@ -140,14 +140,14 @@ function LatencyChart({ rows }: { rows: RequestRow[] }) {
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div className="flex gap-6">
           <div>
-            <div className="text-[11px] uppercase tracking-wide text-muted-foreground">p50</div>
+            <div className="text-[11px] tracking-wide text-muted-foreground">p50</div>
             <div className="text-lg font-semibold tabular-nums">
               {fmt(p50)}
               <span className="ml-0.5 text-xs font-normal text-muted-foreground">ms</span>
             </div>
           </div>
           <div>
-            <div className="text-[11px] uppercase tracking-wide text-muted-foreground">p95</div>
+            <div className="text-[11px] tracking-wide text-muted-foreground">p95</div>
             <div className="text-lg font-semibold tabular-nums">
               {fmt(p95)}
               <span className="ml-0.5 text-xs font-normal text-muted-foreground">ms</span>
@@ -294,7 +294,7 @@ function ReqRow({ r }: { r: RequestRow }) {
               <Field label="Fallbacks" value={String(r.fallback_count)} />
               {r.error ? (
                 <div className="sm:col-span-2 md:col-span-3">
-                  <div className="mb-0.5 text-[11px] uppercase tracking-wide text-muted-foreground">
+                  <div className="mb-0.5 text-[11px] tracking-wide text-muted-foreground">
                     Error
                   </div>
                   <div role="alert" className="font-mono text-xs text-destructive">
@@ -312,7 +312,7 @@ function ReqRow({ r }: { r: RequestRow }) {
 function Field({ label, value, mono }: { label: string; value: string; mono?: boolean }) {
   return (
     <div>
-      <div className="text-[11px] uppercase tracking-wide text-muted-foreground">{label}</div>
+      <div className="text-[11px] tracking-wide text-muted-foreground">{label}</div>
       <div className={`wrap-anywhere text-foreground ${mono ? "font-mono" : "tabular-nums"}`}>
         {value}
       </div>
@@ -335,9 +335,7 @@ export default function OverviewPage({ data }: { data: Overview }) {
         className="overflow-hidden rounded-lg border border-border bg-card"
       >
         <div className="flex items-center justify-between border-b border-border px-5 py-2.5">
-          <h2 className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
-            Today · UTC
-          </h2>
+          <h2 className="text-xs font-medium tracking-wide text-muted-foreground">Today · UTC</h2>
           <span className="text-[11px] tabular-nums text-muted-foreground">
             {stamp(data.at_ms)}
           </span>
@@ -470,7 +468,7 @@ export default function OverviewPage({ data }: { data: Overview }) {
         <div className="max-w-full overflow-x-auto">
           <table className="w-full min-w-[560px] border-collapse text-sm">
             <thead>
-              <tr className="border-b border-border text-left text-[11px] uppercase tracking-wide text-muted-foreground">
+              <tr className="border-b border-border text-left text-[11px] tracking-wide text-muted-foreground">
                 <th className="px-3 py-2 font-medium">Time</th>
                 <th className="px-3 py-2 font-medium">Model</th>
                 <th className="hidden px-3 py-2 font-medium sm:table-cell">Connection</th>

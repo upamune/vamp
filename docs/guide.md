@@ -92,21 +92,19 @@ Run `vamp passkey add` on the gateway host. Open [http://localhost:8787/admin/](
 - Each credential is bound to its origin. Sessions expire after 12 hours or on restart. The browser has no password or master-key login. The proxy master key authorizes local management API requests and MCP. Keep the separate encryption file `master.key` private.
 - **Upgrading from 0.1.2** requires replacing the old token pair in the service environment with `VAMP_PROXY_MASTER_KEY`, issuing keys to clients, and registering a passkey. Back up the database and encryption key before starting the new version.
 
-Overview refreshes every 15 seconds. The dashboard shows timestamps in your browser’s time zone. Billing periods still use UTC. Manage priority and budgets, test a route without sending a request, review usage and metadata, or import a local CLI login. **Check access** sends a real request and can incur charges.
+Overview refreshes every 15 seconds. The dashboard shows timestamps in your browser’s time zone. Billing periods still use UTC. Manage priority and budgets, review usage and metadata, or import a local CLI login. **Check access** sends a real request and can incur charges.
 
 - **Connections** lists upstreams in priority order. Drag the handle to reorder a row, or focus it and use Space, the arrow keys and Space again. Escape cancels. Use the row menu to move to a specific position across pages, edit limits, test access or change state. Select a connection name to see usage and credential details.
-- **Model Selector** pins up to 32 models at the front of `/v1/models`. Open the row menu and choose **Move up** or **Move down** to reorder it. Reasoning effort options follow the primary upstream model, including xhigh and max where supported. An explicit client setting wins, followed by the feature setting and then the pinned model setting. Auto inherits the next setting or the provider default. Support depends on the upstream model. Unpinning removes the default.
-- Assign `default`, `coding`, `review` or `quick` to a model and optionally set a different reasoning effort for each use. Send that name in the client’s `model` field. Clients control their own picker and new threads. Set the client's starting model to `default` to follow the dashboard. Custom aliases appear under Feature Models too.
-- **Subscriptions** scans the gateway host for CLI accounts. Use **Import** to create a connection or **Refresh** to update the imported credentials. For a separate account, choose **Sign in** next to Codex or Gemini and give it a new credential ID.
-- **Model Routing** lists all models and their primary connections. Type to filter the list or switch to **By task**. Select a row to preview the primary and fallback using healthy accounts and default inputs. Use **Test route** to inspect exclusions or **Edit route** to change destinations. A saved route applies to the canonical model and all its aliases. It overrides global selection and stickiness with one primary and an optional fallback. Each destination still has to pass its own CEL rule, limits and billing checks. A disabled or unmatched primary closes the route. Use **Restore automatic routing** to return to the global policy before deleting a referenced connection.
+- In **Connections**, choose **Subscription**. **Scan gateway** looks for CLI logins on the gateway host. Confirm an import for Codex, Gemini CLI or Claude Code to create or update its connection. **Sign in** supports Codex and Gemini CLI.
+- In **Aliases**, choose **New alias** and enter the name clients will use as their model. Pick a connection and a model for each target. Drag the handles to set their order. You can use up to four distinct connections. Their order takes precedence over global priority and sticky sessions. A rate limit advances to the next eligible target. The primary sets the billing rules before filtering. A disabled or unmatched primary closes the route. Remove references before deleting a connection.
 
 Disable MCP with `vamp serve --no-mcp` if unused. Keep `assets/` next to the executable when installing. Blood serves the compiled React dashboard and local assets. The browser adapter in `ui/runtime/passkey.js` calls WebAuthn. Blood validates challenges, origins, authenticator data and signatures. Node.js and Bun are only needed at build time.
 
-Use a trusted, single-user machine. Keep the listener on loopback. See the [deployment checklist](../deploy/README.md) before considering remote access. The server validates Host and Origin and requires JSON, `X-Vamp-UI: 1` and a local fetch context for browser writes. Use **Add connection** to enter a new provider key, or register it with `vamp login`. The dashboard only returns masked previews of saved keys.
+Use a trusted, single-user machine. Keep the listener on loopback. See the [deployment checklist](../deploy/README.md) before considering remote access. The server validates Host and Origin and requires JSON, `X-Vamp-UI: 1` and a local fetch context for browser writes. Use **Custom URL** to enter a new provider key, or register it with `vamp login`. The dashboard only returns masked previews of saved keys.
 
 ### Service API keys
 
-**API Keys** lets you create, rotate and revoke keys. Select one or more models, then choose the connections that can serve them. Every selected model needs at least one selected connection. Choose **Never** for no expiry, or pass `--days 0` to either CLI command. The default is 30 days. Secrets appear only on creation or rotation. `vamp key all --id coding-agent` grants all models, aliases and connections without per-key limits. It cannot administer vamp. Gateway routing and billing rules still apply.
+Open **API keys** and choose **New key**. Enter a name and choose an expiration. The default is **Never**. Dashboard keys can use all models, aliases and connections without per-key limits. They cannot administer vamp. Gateway routing and billing rules still apply. Copy the secret when it appears. Use the key’s menu to rotate or revoke it. **Show revoked** includes revoked keys in the list. The CLI defaults to 30 days and accepts `--days 0` for no expiry.
 
 For restricted access, give each client its own key with an expiry, allowed models and connections, rate limits and a monthly budget. Paid routes are disabled by default. For an existing `lab` connection, run
 
@@ -129,7 +127,7 @@ vamp auth status
 vamp auth list
 ```
 
-Enter the terminal's code at `/admin/device` within five minutes. Sign in with your passkey, review the terminal name and approve only a request you started. Add `--device` on a headless machine to open the link yourself on another device. For a local gateway use `http://localhost:8787`.
+Open the link within five minutes. The `user_code` query parameter fills in the code on `/admin/device`. Compare it with the code in your terminal. Sign in with your passkey, review the terminal name and approve only a request you started. Add `--device` on a headless machine to open the link yourself on another device. For a local gateway use `http://localhost:8787`.
 
 A paired terminal can list connections and add provider accounts for 30 days. Run `vamp auth codex`, `vamp auth gemini`, `vamp auth claude`, `vamp auth fireworks-nexus` or `vamp auth routerplus-pass` and follow the prompt. These accounts become available for routing. A terminal token cannot run inference, issue keys or sign in to the dashboard.
 
@@ -169,7 +167,7 @@ vamp graph --model routerplus/deepseek-v4.1-flash-1214 --explain
 
 ##### Flex on Fireworks Nexus
 
-Select a Flex ID explicitly in Model Selector or Model Routing. Regular models keep their original speed tier. The Nexus preset supports these [Fireworks Flex models](https://docs.fireworks.ai/serverless/serverless-modes#flex).
+Select a Flex ID explicitly in Aliases. Regular models keep their original speed tier. The Nexus preset supports these [Fireworks Flex models](https://docs.fireworks.ai/serverless/serverless-modes#flex).
 
 - `fireworks/deepseek-v4p1-flash-1214-flex` and `fireworks/deepseek-v4p1-flash-1017-flex`
 - `fireworks/glm-5p3-flex` and `fireworks/glm-5p3-flash-flex`
@@ -204,7 +202,7 @@ vamp login custom-url --id local --base-url http://127.0.0.1:11434/v1 \
   --no-auth --billing free --model llama3:8b
 ```
 
-Choose **Custom URL** in **Connections**, **Model selector** or **Routing**. To configure a connection with an existing credential and a routing rule, choose **Use credential** in **Connections**.
+Choose **Custom URL** in **Connections**. To configure a connection with an existing credential and a routing rule, choose **Use credential** in **Connections**.
 
 1. Set a connection ID, billing type, API protocol and base URL such as `https://api.example.com/v1`. Paste a provider API key or select a saved key for the same origin. Only loopback servers can omit the key.
 2. Choose **Fetch models**. The gateway sends a GET to the provider's model list, such as `/v1/models`. This contacts the provider without creating a connection or running inference.
@@ -268,7 +266,7 @@ See [Paseo and DeepSeek Harness](../plugins/README.md) for agent setup.
 
 ### Model Aliases
 
-Use **Model Routing → Routing settings → Model Aliases** in the local dashboard or run the following commands.
+Use **Aliases** in the dashboard to name an ordered group of connections and models. The CLI also supports simple one-to-one mappings. Use a different name for each mapping. The following commands manage these single-model mappings.
 
 ```sh
 vamp alias set "DeepSeek V4.1 Flash Latest" deepseek/deepseek-v4.1-flash
@@ -290,18 +288,17 @@ Use one client model name for two subscriptions. Check [provider billing setting
 vamp init
 vamp login routerplus-pass
 vamp login fireworks-nexus
-vamp alias set deepseek routerplus/deepseek-v4.1-flash-1214
 vamp serve
 ```
 
-In the [dashboard](#web-ui), open **Model Routing**, select `routerplus/deepseek-v4.1-flash-1214` and choose **Edit route**. Save these destinations.
+In the [dashboard](#web-ui), open **Aliases**, choose **New alias**, enter `deepseek` and save these targets in order.
 
 | Order | Connection | Model |
 | --- | --- | --- |
 | Primary | `routerplus-pass` | `routerplus/deepseek-v4.1-flash-1214` |
 | Fallback | `fireworks-nexus` | `fireworks/deepseek-v4p1-flash-1214` |
 
-Run `vamp graph --model deepseek --explain` in another terminal to check the order locally. For a trusted personal app, choose **Use all models instead** under **API Keys** or run `vamp key all --id coding-agent`. This grants access to every model and connection, including paid routes. Set the app’s model to `deepseek`. If both subscriptions are unavailable, the request stops. Once streaming starts, vamp never retries.
+Run `vamp graph --model deepseek --explain` in another terminal to check the order locally. For a trusted personal app, choose **New key** under **API keys** or run `vamp key all --id coding-agent`. This grants access to every model and connection, including paid routes. Set the app’s model to `deepseek`. If both subscriptions are unavailable, the request stops. Once streaming starts, vamp never retries.
 
 For a [restricted key](#service-api-keys), use the canonical ID `routerplus/deepseek-v4.1-flash-1214` in the app. Restricted keys reject aliases. Select both connections. vamp binds the appropriate upstream name to each route when issuing the key.
 

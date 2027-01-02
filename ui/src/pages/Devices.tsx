@@ -1,6 +1,6 @@
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { ShieldCheck, Monitor, X, Check, Trash2 } from "lucide-react";
 import { type Overview, type Terminal, post, stamp } from "../api";
@@ -30,7 +30,18 @@ function Row({
 }
 export default function Devices({ data }: { data: Overview }) {
   const qc = useQueryClient();
-  const [code, setCode] = useState("");
+  const [code, setCode] = useState(() => {
+    const codes = new URLSearchParams(location.search).getAll("user_code");
+    return location.pathname === "/admin/device" &&
+      codes.length === 1 &&
+      /^[2-9A-HJ-NP-Z]{4}-[2-9A-HJ-NP-Z]{4}$/.test(codes[0])
+      ? codes[0]
+      : "";
+  });
+  useEffect(() => {
+    if (location.pathname === "/admin/device")
+      history.replaceState(history.state, "", "/admin/#/devices");
+  }, []);
   const [pending, setPending] = useState<Pending | null>(null);
   const [err, setErr] = useState<Err | null>(null);
   const [busy, setBusy] = useState(false);
@@ -95,8 +106,8 @@ export default function Devices({ data }: { data: Overview }) {
           <span className="meta-label">30-day access</span>
         </div>
         <p className="muted">
-          Run <span className="mono">vamp connect</span> on the target machine and enter the code it
-          prints.
+          Run <span className="mono">vamp connect</span> on your terminal. Check that the code
+          matches before reviewing the device.
         </p>
         <form className="row items-end!" onSubmit={review}>
           <label className="flex-1 basis-48">

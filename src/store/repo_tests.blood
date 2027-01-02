@@ -468,3 +468,26 @@ test "v7 upgrades preserve pinned and feature defaults before saving max and xhi
         assert after.table.default_effort("local/a", "local/a") == .Some(.Max)
     }
 }
+
+test "ordered targets preserve old routes and replace all positions atomically" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.Random.Live } {
+        let versions = migrations()
+        assert sql.migrate(versions[0..8])? == 8
+        let _ = sql"INSERT INTO model_paths VALUES('demo/test','b','demo/first','a','demo/second')".exec()?
+        assert migrate()? == 1
+        let paths = model_paths()?
+        assert paths.len() == 1 && paths[0].targets.len() == 2
+        assert paths[0].targets[0].connection == "b" && paths[0].targets[1].model == "demo/second"
+        add_locals(["a", "b", "c"])?
+        let path = paths[0].clone()
+        path.targets.push(vamp.core.PathTarget { connection: "c", model: "demo/third" })
+        save_path(path, stamp(1))?
+        assert model_paths()?[0] == path
+        path.targets[2].connection = "missing"
+        let rejected = try { save_path(path, stamp(2))?; false } catch { RepoError.NotFound => true, _ => ? }
+        assert rejected
+        assert model_paths()?[0].targets[2].connection == "c"
+        save_path(paths[0], stamp(3))?
+        assert model_paths()? == paths
+    }
+}

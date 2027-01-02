@@ -94,7 +94,7 @@ pub fn run_tool(state: ToolState, hub: vamp.store.Hub, auth: vamp.auth.AuthManag
             }
             "save_path" if via_ui => {
                 let p = std.json.decode<vamp.core.ModelPath>(args)?
-                if !p.valid() { fail refuse("Choose a primary route and a different connection for fallback.") }
+                if !p.valid() { fail refuse("Choose a valid alias and up to four distinct connections.") }
                 let snap = hub.snapshot()
                 let allowed = snap.with { s => path_matches(s.table, p) }
                 std.sync.Shared.release(move snap)
@@ -444,7 +444,7 @@ priv fn import_problem(e: vamp.auth.ImportError) -> str {
 
 pub fn login_problem(e: vamp.auth.OAuthError) -> str {
     match e {
-        .NotConfigured => "This login method is not available for this vendor. For Claude, use `vamp login claude`. For Gemini, set `VAMP_GEMINI_CLIENT_ID` and `VAMP_GEMINI_CLIENT_SECRET`."
+        .NotConfigured => "This login method is not available for this vendor. For Claude Code, use `vamp login claude`. For Gemini, set `VAMP_GEMINI_CLIENT_ID` and `VAMP_GEMINI_CLIENT_SECRET`."
         .InvalidRequest => "The credential ID, the redirect address or the value has an invalid form."
         .UnknownSession => "This login session does not exist or has expired. Start again."
         .TooManySessions => "Too many logins are in progress."
@@ -580,8 +580,11 @@ priv fn path_matches(t: vamp.core.RoutingTable, p: vamp.core.ModelPath) -> bool 
     let start = t.prepare_path(vamp.core.RouteRequest { model: p.model.clone() }, p)
     let healthy = Vec.filled<vamp.core.AccountRuntime>(t.len(), vamp.core.AccountRuntime {})
     let e = t.explain_session(healthy, start, p.model, .{}, 0)
-    if e.routes.is_empty() || e.routes[0].connection != p.first { return false }
-    p.second.is_empty() || (e.routes.len() == 2 && e.routes[1].connection == p.second)
+    if e.routes.len() != p.targets.len() { return false }
+    for i in 0..p.targets.len() {
+        if e.routes[i].connection != p.targets[i].connection { return false }
+    }
+    true
 }
 
 @derive(std.Json)
