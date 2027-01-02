@@ -448,3 +448,42 @@ test "service key reservations survive rotation and reject stale admissions" {
         assert authenticate_key(renewed_secret, NOW + later + 1)?.is_none()
     }
 }
+
+test "key TPM can be removed and restored without resetting scope, secret, usage or spend" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.MemoryWith(memory_options()), std.sys.Random.Live } {
+        add_paid(["a"], .None)?
+        let policy = vamp.core.KeyPolicy {
+            models: [MODEL], connections: ["a"], monthly_micros: 40, tpm: 20, rpm: 1, concurrent: 1
+        }
+        let secret = issue_key("scoped", policy, 0, stamp(0))?
+        let hub = Hub.open(NOW)?
+        defer hub.release()
+        let route = start(hub, "", NOW)?
+        defer route.release()
+        let t = hub.dispatch(mut route, NOW)?
+        defer hub.cancel(move t, NOW)
+        let k = authenticate_key(secret, NOW)? ?? fail RepoError.NotFound
+        assert k.admit(NOW)?
+        let first = k.reserve(t, MODEL, 10, 10, NOW)?
+        k.settle(first, .Some(10))
+        assert try { let _ = k.reserve(t, MODEL, 10, 10, NOW)?; false } catch { RepoError.OutOfRange("quota") => true, _ => ? }
+        set_key_tpm("scoped", 0, stamp(1))?
+        let unlimited = authenticate_key(secret, NOW + 1)? ?? fail RepoError.NotFound
+        let expected = k.policy.clone()
+        expected.tpm = 0
+        assert unlimited.policy == expected
+        assert !unlimited.admit(NOW + 1)?
+        let second = unlimited.reserve(t, MODEL, 10, 15, NOW + 1)?
+        unlimited.settle(second, .Some(10))
+        assert try { let _ = unlimited.reserve(t, MODEL, 10, 15, NOW + 1)?; false } catch { RepoError.OutOfRange("quota") => true, _ => ? }
+        assert try { let _ = unlimited.reserve(t, "another/model", 1, 1, NOW + 1)?; false } catch { RepoError.OutOfRange("scope") => true, _ => ? }
+        set_key_tpm("scoped", 30, stamp(2))?
+        let restored = authenticate_key(secret, NOW + 2)? ?? fail RepoError.NotFound
+        assert try { let _ = restored.reserve(t, MODEL, 1, 1, NOW + 2)?; false } catch { RepoError.OutOfRange("quota") => true, _ => ? }
+        assert try { set_key_tpm("scoped", 1_000_000_001, stamp(3))?; false } catch { RepoError.OutOfRange("tpm") => true, _ => ? }
+        let view = list_keys(NOW + 3)?
+        assert view[0].policy.tpm == 30 && view[0].expires_ms == 0 && view[0].micros == 20 && view[0].requests == 1
+        revoke_key("scoped", stamp(4))?
+        assert try { set_key_tpm("scoped", 0, stamp(5))?; false } catch { RepoError.NotFound => true, _ => ? }
+    }
+}

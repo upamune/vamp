@@ -12,6 +12,7 @@ pub enum AuditAction {
     KeyIssued
     KeyRotated
     KeyRevoked
+    KeyTpmChanged
     CredentialRegistered
     CredentialRotated
     CredentialDeleted
@@ -159,6 +160,7 @@ pub fn action_name(a: AuditAction) -> str {
         .KeyIssued => "key.issue"
         .KeyRotated => "key.rotate"
         .KeyRevoked => "key.revoke"
+        .KeyTpmChanged => "key.tpm"
         .CredentialRegistered => "credential.register"
         .CredentialRotated => "credential.rotate"
         .CredentialDeleted => "credential.delete"

@@ -11,6 +11,7 @@ pub struct Stamp { pub actor: Actor, pub now_ms: u64 }
 @derive(Copy, Eq, Show)
 pub enum AuditDetail {
     Empty
+    KeyTpm { tpm: u64 }
     Priority { position: u32 }
     State { state: vamp.core.ConnectionState, until_ms: Option<u64> }
     Mode { mode: vamp.core.SelectionMode }
@@ -32,6 +33,7 @@ priv fn write_audit(tx: sql.Tx, by: Stamp, action: AuditAction, target_id: str, 
 priv fn detail_json(d: AuditDetail) -> str {
     match d {
         .Empty => "{}"
+        .KeyTpm(tpm) => "{\"tpm\":$tpm}"
         .Priority(position) => "{\"priority\":$position}"
         .State { state, until_ms: .Some(at) } => "{\"state\":\"${state_name(state)}\",\"until_ms\":$at}"
         .State { state, until_ms: .None } => "{\"state\":\"${state_name(state)}\"}"

@@ -66,6 +66,21 @@ pub fn rotate_key(id: str, by: Stamp) -> str needs { sql.Db, std.sys.Random } fa
     token
 }
 
+/// 既存キーの TPM だけを変更する。ダイジェスト、スコープ、消費済みの枠は維持する。
+pub fn set_key_tpm(id: str, tpm: u64, by: Stamp) needs { sql.Db } fails { sql.Error, RepoError } {
+    let now = by.now_ms
+    sql.tx_write { mut tx =>
+        let row = tx.query_opt<KeyMatch>(sql"SELECT id,policy FROM client_keys
+            WHERE id=$id AND all_models=0 AND revoked=0 AND created_ms<=$now AND (expires_ms=0 OR expires_ms>$now)")? ?? fail RepoError.NotFound
+        let policy = std.json.decode<vamp.core.KeyPolicy>(row.policy) ?? fail RepoError.Corrupt { table: "client_keys", id: id.clone() }
+        policy.tpm = tpm
+        if !policy.valid() { fail RepoError.OutOfRange("tpm") }
+        let encoded = std.json.encode(policy)
+        let _ = tx.exec(sql"UPDATE client_keys SET policy=$encoded WHERE id=$id")?
+        write_audit(tx, by, .KeyTpmChanged, id, .KeyTpm { tpm })?
+    }?
+}
+
 pub fn revoke_key(id: str, by: Stamp) needs { sql.Db } fails { sql.Error, RepoError } {
     sql.tx_write { mut tx =>
         if tx.exec(sql"UPDATE client_keys SET revoked=1 WHERE id=$id AND revoked=0")? != 1 { fail RepoError.NotFound }
@@ -155,16 +170,17 @@ pub fn KeyAccess.reserve(k: KeyAccess, ticket: Ticket, model: str, input: u64, o
         cost = price.max_cost_micros(input, output) ?? fail RepoError.OutOfRange("price")
     }
     let tokens = input.saturating_add(output)
-    if !vamp.core.key_fits(0, tokens, k.policy.tpm) || !vamp.core.key_fits(0, cost, k.policy.monthly_micros) { fail RepoError.OutOfRange("quota") }
+    let unlimited = k.policy.tpm == 0
+    if (!unlimited && tokens > k.policy.tpm) || !vamp.core.key_fits(0, cost, k.policy.monthly_micros) { fail RepoError.OutOfRange("quota") }
     let month = vamp.core.month_index(now)
     let m = now / 60_000
     let room = k.policy.monthly_micros - cost
-    let left = k.policy.tpm - tokens
+    let left = k.policy.tpm.saturating_sub(tokens)
     let changed = sql"UPDATE client_keys SET micros=CASE WHEN month<$month THEN $cost ELSE micros+$cost END, month=$month,
         tokens=CASE WHEN minute<$m THEN $tokens ELSE tokens+$tokens END,
         hits=CASE WHEN minute<$m THEN 0 ELSE hits END, minute=$m
         WHERE digest=${k.digest} AND revoked=0 AND (expires_ms=0 OR expires_ms>$now) AND minute<=$m AND month<=$month
-        AND (minute<$m OR tokens<=$left) AND (month<$month OR micros<=$room)".exec()?
+        AND ($unlimited OR minute<$m OR tokens<=$left) AND (month<$month OR micros<=$room)".exec()?
     if changed != 1 { fail RepoError.OutOfRange("quota") }
     KeyHold { month, micros: cost }
 }

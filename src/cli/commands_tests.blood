@@ -369,6 +369,8 @@ test "service keys isolate the inference listener from local administration" {
             assert token.len() == 51
             let listed = vamp_with(["key", "list"], "")?
             assert listed.code == 0 && listed.out.contains("amp") && !listed.out.contains(token) && !listed.out.contains("digest")
+            assert vamp_with("key limit --id amp --tpm 0".split(" "), "")?.code == 0
+            assert vamp_with(["key", "list"], "")?.out.contains("\"tpm\":0")
             let live_issued = vamp_with("key create --id live --model lab/org/fast --connection lab".split(" "), "")?
             let live_token = live_issued.out.trim()
             assert live_issued.code == 0 && live_token.len() == 51

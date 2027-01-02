@@ -5,6 +5,7 @@ priv fn manage_key(command: KeyCommand)
     let db = match command {
         .Create(a) => a.db.clone()
         .All(a) => a.db.clone()
+        .Limit(a) => a.db.clone()
         .Rotate(a) | .Revoke(a) => a.db.clone()
         .List(a) => a.db.clone()
     }
@@ -24,6 +25,10 @@ priv fn manage_key(command: KeyCommand)
                     say(vamp.store.issue_key(a.id, policy, a.days, by)?)
                 }
                 .All(a) => say(vamp.store.issue_full_key(a.id, a.days, by)?)
+                .Limit(a) => {
+                    vamp.store.set_key_tpm(a.id, a.tpm, by)?
+                    say(if a.tpm == 0 { "Token rate limit removed." } else { "Token rate limit updated." })
+                }
                 .Rotate(a) => say(vamp.store.rotate_key(a.id, by)?)
                 .Revoke(a) => { vamp.store.revoke_key(a.id, by)?; say("Key revoked.") }
                 .List(_) => say(std.json.encode(vamp.store.list_keys(by.now_ms)?))
@@ -33,6 +38,7 @@ priv fn manage_key(command: KeyCommand)
         vamp.store.RepoError.AlreadyExists => fail problem("Choose a new key ID. Revoked IDs cannot be reused.")
         vamp.store.RepoError.InvalidId => fail problem("Choose a valid key ID.")
         vamp.store.RepoError.NotFound => fail problem("No matching connection or active key.")
+        vamp.store.RepoError.OutOfRange("tpm") => fail problem("Use 0 for unlimited or up to 1000000000 tokens per minute.")
         vamp.store.RepoError.OutOfRange(_) => fail problem("Specify --model provider/model and --connection ID. Check expiry, rate and budget limits.")
         _ => fail problem("Could not complete the key operation.")
     }

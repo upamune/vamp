@@ -113,7 +113,7 @@ priv fn key_view(mut v: web.View<Msg>, s: State, data: std.json.Value) {
                     scope_picker(mut v, "Connections", scope_connections(models, scope.models), scope.connections, true, "")
                 }
                 input(mut v, "rpm", "Requests per minute", "30", "number")
-                input(mut v, "tpm", "Tokens per minute", "100000", "number")
+                input(mut v, "tpm", "Tokens per minute (0 for unlimited)", "100000", "number")
                 input(mut v, "concurrent", "Concurrent requests", "2", "number")
                 input(mut v, "monthly_cents", "Monthly budget in cents", "0", "number")
                 choose(mut v, "allow_paid_fallback", "Paid fallback", ["false", "true"], "false")
@@ -168,8 +168,10 @@ priv fn key_view(mut v: web.View<Msg>, s: State, data: std.json.Value) {
                     v.div(.{ class: "key-value" }) { mut v =>
                         line(mut v, "span", "$models via $connections", "mono")
                     }
+                    let tpm = count(p, "tpm")
+                    let token_limit = if tpm == 0 { "Unlimited TPM" } else { "$tpm TPM" }
                     line(mut v, "span", "Caps", "key-label")
-                    line(mut v, "span", "${count(p, "rpm")} RPM · ${count(p, "tpm")} TPM · ${count(p, "concurrent")} concurrent", "mono key-value")
+                    line(mut v, "span", "${count(p, "rpm")} RPM · $token_limit · ${count(p, "concurrent")} concurrent", "mono key-value")
                     line(mut v, "span", "Fallback policy", "key-label")
                     line(mut v, "span", "Paid fallback $fallback", "key-value")
                     line(mut v, "span", "Usage", "key-label")

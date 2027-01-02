@@ -382,6 +382,8 @@ pub enum KeyCommand {
     Create { args: CreateKeyArgs }
     /// Issue an unrestricted inference key for all models, aliases and connections
     All { args: AccessKeyArgs }
+    /// Change only the token limit of an active restricted key
+    Limit { args: KeyLimitArgs }
     /// Rotate the secret without changing expiry, scopes or counters
     Rotate { args: NamedKeyArgs }
     /// Permanently disable a key
@@ -395,6 +397,14 @@ pub struct KeyListArgs { pub db: Option<str> }
 
 @derive(cli.Command)
 pub struct NamedKeyArgs { pub id: str, pub db: Option<str> }
+
+@derive(cli.Command)
+pub struct KeyLimitArgs {
+    pub id: str
+    /// Tokens per minute, 0 for unlimited
+    pub tpm: u64
+    pub db: Option<str>
+}
 
 @derive(cli.Command)
 pub struct AccessKeyArgs {
@@ -419,7 +429,7 @@ pub struct CreateKeyArgs {
     /// Requests per UTC minute, including model listing
     @cli.Command(default: "30")
     pub rpm: u64
-    /// Reserved input and output tokens per UTC minute
+    /// Reserved input and output tokens per UTC minute, 0 for unlimited
     @cli.Command(default: "100000")
     pub tpm: u64
     /// Maximum concurrent requests

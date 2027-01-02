@@ -113,6 +113,8 @@ vamp key create --id amp --model lab/org/fast --connection lab --days 30
 vamp serve --inference-only --port 8788
 ```
 
+The default limit is 100,000 tokens per minute. Each attempt reserves estimated input and maximum output for the rest of the UTC minute. Set **Tokens per minute** to `0` for unlimited tokens. On the gateway, `vamp key limit --id amp --tpm 0` removes the token limit from an existing restricted key. Set a positive value to restore a cap. The secret, allowed routes, request rate, concurrency and budget stay unchanged.
+
 Save the secret when it appears. Both listeners accept issued keys. The dedicated listener requires `Host: vamp-inference.invalid`. Use `vamp key list`, `vamp key rotate --id amp` or `vamp key revoke --id amp`. To run the local dashboard alongside this listener in a single process, use `vamp serve --with-inference`. See the [local smoke test and Cloudflare Tunnel template](../deploy/README.md) for client setup, billing limits and required edge protections.
 
 ### Connect a terminal with a passkey
