@@ -1,0 +1,165 @@
+import { ConnectionStatus, ProviderIcon } from "@/components/connection";
+import { Input } from "@/components/ui/input";
+import { Textarea } from "@/components/ui/textarea";
+import { Badge } from "@/components/ui/badge";
+import type { Meta, StoryObj } from "@storybook/react-vite";
+import { Button } from "@/components/ui/button";
+
+const meta: Meta = {
+  title: "Design System/Gallery",
+  parameters: { layout: "padded" },
+};
+
+export default meta;
+type Story = StoryObj;
+
+export const Foundations: Story = {
+  render: () => (
+    <div className="space-y-6 max-w-3xl">
+      <div>
+        <p className="text-xs font-medium text-muted-foreground uppercase tracking-wide mb-2">
+          Semantic colors
+        </p>
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+          <div className="h-14 rounded-md bg-background border text-xs flex items-end p-1">
+            background
+          </div>
+          <div className="h-14 rounded-md bg-card border text-xs flex items-end p-1">card</div>
+          <div className="h-14 rounded-md bg-muted text-xs flex items-end p-1">muted</div>
+          <div className="h-14 rounded-md bg-primary text-primary-foreground text-xs flex items-end p-1">
+            primary
+          </div>
+          <div className="h-14 rounded-md bg-secondary text-secondary-foreground text-xs flex items-end p-1">
+            secondary
+          </div>
+          <div className="h-14 rounded-md bg-accent text-accent-foreground text-xs flex items-end p-1">
+            accent
+          </div>
+          <div className="h-14 rounded-md bg-destructive text-white dark:text-black text-xs flex items-end p-1">
+            destructive
+          </div>
+          <div className="h-14 rounded-md bg-border text-xs flex items-end p-1">border</div>
+        </div>
+      </div>
+      <div>
+        <p className="text-xs font-medium text-muted-foreground uppercase tracking-wide mb-2">
+          Type hierarchy
+        </p>
+        <div className="space-y-1">
+          <p className="text-2xl font-semibold tracking-tight">Display 2xl</p>
+          <p className="text-lg font-medium">Heading lg</p>
+          <p className="text-sm">Body sm — the quick brown fox jumps over the lazy dog.</p>
+          <p className="text-xs text-muted-foreground">Caption xs — muted secondary copy.</p>
+        </div>
+      </div>
+      <div>
+        <p className="text-xs font-medium text-muted-foreground uppercase tracking-wide mb-2">
+          Tabular numbers
+        </p>
+        <p className="font-mono tabular-nums text-sm">1,024.50 · 3.14159 · 99,999</p>
+      </div>
+      <div className="flex flex-wrap gap-6">
+        <div className="space-y-2">
+          <p className="text-xs font-medium text-muted-foreground uppercase tracking-wide">
+            Radius
+          </p>
+          <div className="flex gap-2">
+            <div className="size-10 rounded-sm bg-muted" />
+            <div className="size-10 rounded-md bg-muted" />
+            <div className="size-10 rounded-lg bg-muted" />
+            <div className="size-10 rounded-full bg-muted" />
+          </div>
+        </div>
+        <div className="space-y-2">
+          <p className="text-xs font-medium text-muted-foreground uppercase tracking-wide">
+            Spacing
+          </p>
+          <div className="flex items-end gap-2">
+            <div className="h-2 w-2 bg-primary rounded-sm" />
+            <div className="h-2 w-4 bg-primary rounded-sm" />
+            <div className="h-2 w-6 bg-primary rounded-sm" />
+            <div className="h-2 w-8 bg-primary rounded-sm" />
+          </div>
+        </div>
+      </div>
+    </div>
+  ),
+};
+
+export const Actions: Story = {
+  render: () => (
+    <div className="flex flex-wrap items-center gap-2">
+      <Button>Default</Button>
+      <Button variant="outline">Outline</Button>
+      <Button variant="secondary">Secondary</Button>
+      <Button variant="ghost">Ghost</Button>
+      <Button variant="destructive">Destructive</Button>
+      <Button disabled>Disabled</Button>
+    </div>
+  ),
+};
+
+export const Fields: Story = {
+  render: () => (
+    <div className="space-y-4 max-w-sm">
+      <div className="space-y-1.5">
+        <label htmlFor="name" className="text-sm font-medium">
+          Name
+        </label>
+        <Input id="name" placeholder="Enter your name" />
+      </div>
+      <div className="space-y-1.5">
+        <label htmlFor="email" className="text-sm font-medium">
+          Email
+        </label>
+        <Input id="email" defaultValue="invalid@" aria-invalid="true" />
+        <p className="text-xs text-destructive">Enter a valid email address.</p>
+      </div>
+      <div className="space-y-1.5">
+        <label htmlFor="notes" className="text-sm font-medium">
+          Notes
+        </label>
+        <Textarea id="notes" rows={3} placeholder="Write something…" />
+      </div>
+    </div>
+  ),
+};
+
+export const Status: Story = {
+  render: () => (
+    <div className="flex flex-wrap items-center gap-2">
+      {["active", "paused", "disabled", "auth_error"].map((state) => (
+        <ConnectionStatus key={state} state={state} />
+      ))}
+      <Badge variant="secondary">Secondary</Badge>
+      <Badge variant="destructive">Destructive</Badge>
+    </div>
+  ),
+};
+
+export const Providers: Story = {
+  render: () => (
+    <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
+      {[
+        "anthropic",
+        "claude",
+        "codex",
+        "deepseek",
+        "fireworks",
+        "gemini",
+        "kimi",
+        "ollama",
+        "openai",
+        "qwen",
+        "routerplus",
+        "zai",
+        "custom",
+      ].map((provider) => (
+        <span className="flex gap-2 items-center" key={provider}>
+          <ProviderIcon provider={provider} />
+          {provider}
+        </span>
+      ))}
+    </div>
+  ),
+};

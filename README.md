@@ -32,4 +32,13 @@ In another terminal, run `vamp passkey add`. Open [the dashboard](http://localho
 
 > **Experimental.** The TLS and encryption implementations are unaudited. Keep listeners on loopback and back up `~/.config/vamp/master.key` securely.
 
+## Dashboard development
+
+The React dashboard uses TanStack Router, TanStack Query, Tailwind CSS and shadcn/ui with UI SDK Nova. From the repository root, run `mise install` and `mise run ci` to install locked dependencies, run checks and build both the dashboard and Storybook.
+
+- `mise run storybook` opens a local design system at [localhost:6006](http://127.0.0.1:6006/). Use **Pages / Stress** to switch between demo, worst case, empty, one and 1,000 rows. The standalone canvas keeps the selection in its URL.
+- `mise run dev` serves a [read-only demo](http://127.0.0.1:5173/admin/) with synthetic data. `mise run preview` serves the production build on port 4173 with the same mock API.
+- `mise run build` writes production files to `build/assets/`. Only the gateway serves the authenticated dashboard. Storybook stays in `build/storybook/`.
+- To compare layout shifts, run `mise run preview` and `mise run layout-shift before` in separate terminals. Rebuild after changes and run `mise run layout-shift after`. The harness uses Chrome, Playwright FFmpeg, a cold cache and Slow 4G. Reports and recordings are in `out/layout-shift/`.
+
 [Guide](docs/guide.md) · [Paseo and DeepSeek Harness](plugins/README.md) · [Deployment](deploy/README.md) · [Security](SECURITY.md) · [License and artwork](docs/guide.md#security-and-license)

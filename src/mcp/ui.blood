@@ -44,16 +44,16 @@ priv fn overview(state: ToolState, hub: vamp.store.Hub, origin: str = "", device
     })
 }
 
-priv fn ui_reply(mut socket: http.Socket, status: u16, mime: str, bytes: [u8], cookie: str = "") needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+priv fn ui_reply(mut socket: http.Socket, status: u16, mime: str, bytes: [u8], cookie: str = "", immutable: bool = false) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let tx = std.bytes.Bytes.with_capacity(bytes.len() + 512)
     let w = http.begin_response(mut tx, status, vamp.proxy.http_date())
     let _ = w.header(mut tx, "content-type", mime)
-    let _ = w.header(mut tx, "cache-control", "no-store")
+    let _ = w.header(mut tx, "cache-control", if immutable { "private, max-age=31536000, immutable" } else { "no-store" })
     let _ = w.header(mut tx, "connection", "close")
     let _ = w.header(mut tx, "x-content-type-options", "nosniff")
     let _ = w.header(mut tx, "referrer-policy", "same-origin")
     let _ = w.header(mut tx, "cross-origin-resource-policy", "same-origin")
-    let _ = w.header(mut tx, "content-security-policy", "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'self'")
+    let _ = w.header(mut tx, "content-security-policy", "default-src 'self'; script-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'self'")
     if !cookie.is_empty() {
         let _ = w.header(mut tx, "set-cookie", cookie)
         if status == 303 { let _ = w.header(mut tx, "location", "/admin/") }
@@ -71,40 +71,61 @@ priv fn ui_error(mut socket: http.Socket, status: u16, message: str) needs { std
     ui_reply(mut socket, status, "application/json", w.finish())
 }
 
-/// WASM と同じリビジョンの本番用ランタイムだけを埋め込む。他のファイルは実行ファイルの隣から読む。
-priv fn asset(path: str, mut socket: http.Socket) needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+priv fn is_hashed_asset(name: str) -> bool {
+    if name.len() < 14u64 { return false }
+    if name.len() > 512u64 { return false }
+    let has_js = name.ends_with(".js")
+    let has_css = name.ends_with(".css")
+    if !has_js && !has_css { return false }
+    let ext_len = if has_css { 4u64 } else { 3u64 }
+    let prefix_len = name.len() - ext_len
+    for i in 0..prefix_len {
+      let c = name.byte(i)
+      let ok =
+        (c >= 'A' && c <= 'Z') ||
+        (c >= 'a' && c <= 'z') ||
+        (c >= '0' && c <= '9') ||
+        c == '_' ||
+        c == '-'
+      if !ok { return false }
+    }
+    let hyphen_pos = prefix_len - 9u64
+    if name.byte(hyphen_pos) != '-' { return false }
+    true
+
+}
+
+priv fn asset_mime(path: str, shell: bool) -> str {
     let name = path["/assets/".len()..]
-    if name == web.runtime.BOOT_PROD_HASHED_NAME {
-        return ui_reply(mut socket, 200, "text/javascript", web.runtime.BOOT_PROD_HASHED_JS)
+    if is_hashed_asset(name) {
+        return if name.ends_with(".js") { "text/javascript" } else { "text/css" }
     }
-    if name == web.runtime.HOST_HASHED_NAME {
-        return ui_reply(mut socket, 200, "text/javascript", web.runtime.HOST_JS)
-    }
-    if name == web.runtime.NET_HASHED_NAME {
-        return ui_reply(mut socket, 200, "text/javascript", web.runtime.NET_JS)
-    }
-    let mime = match path {
+    match path {
         "/assets/passkey.js" => "text/javascript"
-        "/assets/vamp_ui.wasm" => "application/wasm"
-        "/assets/vamp-light.svg" | "/assets/vamp-dark.svg" | "/assets/route.svg" | "/assets/route-fallback.svg" => "image/svg+xml"
-        "/assets/idle.gif" => "image/gif"
-        "/assets/basecoat.min.css" | "/assets/vamp.css" => "text/css"
+        "/assets/login.css" => "text/css"
+        "/assets/vamp-light.svg" | "/assets/vamp-dark.svg" => "image/svg+xml"
         "/assets/pixel.svg" | "/assets/mark.svg" | "/assets/anthropic.svg" | "/assets/claude.svg" => "image/svg+xml"
         "/assets/codex.svg" | "/assets/deepseek.svg" | "/assets/fireworks.svg" => "image/svg+xml"
-        "/assets/gemini.svg" | "/assets/kimi.svg" | "/assets/nav-bar.svg" => "image/svg+xml"
-        "/assets/nav-base.svg" | "/assets/nav-bolt.svg" | "/assets/nav-code.svg" => "image/svg+xml"
-        "/assets/nav-cube.svg" | "/assets/nav-grid.svg" | "/assets/nav-key.svg" => "image/svg+xml"
-        "/assets/nav-layers.svg" | "/assets/nav-menu.svg" | "/assets/nav-power.svg" => "image/svg+xml"
-        "/assets/nav-left.svg" | "/assets/nav-more.svg" | "/assets/nav-plus.svg" => "image/svg+xml"
-        "/assets/nav-passkey.svg" | "/assets/nav-refresh.svg" | "/assets/nav-right.svg" => "image/svg+xml"
-        "/assets/nav-review.svg" | "/assets/nav-route.svg" | "/assets/ollama.svg" => "image/svg+xml"
+        "/assets/gemini.svg" | "/assets/kimi.svg" => "image/svg+xml"
         "/assets/openai.svg" | "/assets/qwen.svg" | "/assets/routerplus.svg" => "image/svg+xml"
-        "/assets/zai.svg" => "image/svg+xml"
-        _ => return ui_error(mut socket, 404, "Unknown asset.")
+        "/assets/ollama.svg" | "/assets/zai.svg" => "image/svg+xml"
+        "/assets/index.html" => if shell { "text/html; charset=utf-8" } else { "" }
+        _ => ""
     }
+}
+
+priv fn asset(path: str, shell: bool, mut socket: http.Socket) needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    if !path.starts_with("/assets/") { return ui_error(mut socket, 404, "Unknown asset.") }
+    let name = path["/assets/".len()..]
+    let mime = asset_mime(path, shell)
+    if mime.len() == 0 { return ui_error(mut socket, 404, "Unknown asset.") }
     let exe = std.sys.Process.self_path() ?? ""
     let root = std.path.parent(exe) ?? return ui_error(mut socket, 500, "Cannot locate assets.")
-    let raw = std.sys.Fs.read_regular_bounded_nofollow("$root$path", 4_194_304) ?? return ui_error(mut socket, 404, "Run make build to install assets.")
+    let max_bytes = if mime.starts_with("text/html") { 1_048_576 } else { 4_194_304 }
+    let raw = std.sys.Fs.read_regular_bounded_nofollow("$root$path", max_bytes) ?? return ui_error(mut socket, 404, "Run make build to install assets.")
+    if is_hashed_asset(name) {
+        return ui_reply(mut socket, 200, mime, raw.view_of(), "", true)
+    }
     ui_reply(mut socket, 200, mime, raw.view_of())
 }
 
@@ -137,7 +158,7 @@ pub fn serve_ui(state: ToolState, hub: vamp.store.Hub, auth: vamp.auth.AuthManag
     let target = std.text.from_utf8_slice(req.path()) ?? ""
     if target != "/admin" && !target.starts_with("/admin/") { return ui_error(mut socket, 404, "Unknown view.") }
     let path = if target == "/admin" { "/" } else { target["/admin".len()..] }
-    if req.method() is .Get && path.starts_with("/assets/") { return asset(path, mut socket) }
+    if req.method() is .Get && path.starts_with("/assets/") { return asset(path, false, mut socket) }
     let logged = signed_in(state, req, origin, vamp.store.now_ms())
     if path == "/passkeys" {
         if req.method() is .Get { return login_page(mut socket, logged) }
@@ -155,8 +176,8 @@ pub fn serve_ui(state: ToolState, hub: vamp.store.Hub, auth: vamp.auth.AuthManag
     }
     if req.method() is .Get {
         if path != "/" && path != "/device" && path != "/api/ui/overview" { return ui_error(mut socket, 404, "Unknown view.") }
-        let data = overview(state, hub, origin, path == "/device") ?? return ui_error(mut socket, 500, "Could not load gateway data.")
-        if path == "/" || path == "/device" { return ui_reply(mut socket, 200, "text/html; charset=utf-8", dashboard.page(data, web.runtime.boot_url("/admin/assets"))) }
+        if path == "/" || path == "/device" { return asset("/assets/index.html", true, mut socket) }
+        let data = overview(state, hub, origin) ?? return ui_error(mut socket, 500, "Could not load gateway data.")
         return ui_reply(mut socket, 200, "application/json", data)
     }
     let site = find_header(lines, "sec-fetch-site")

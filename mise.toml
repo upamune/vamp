@@ -1,3 +1,52 @@
+[tools]
+bun = "1.4.5"
+node = "24.24.0"
+
+[tasks.dev]
+run = "cd ui && bun run dev"
+
+[tasks.preview]
+run = "cd ui && bun run preview"
+
+[tasks.format]
+run = "cd ui && bun run format"
+
+[tasks.lint]
+run = "cd ui && bun run lint"
+
+[tasks.typecheck]
+run = "cd ui && bun run typecheck"
+
+[tasks.test]
+run = "cd ui && bun run test"
+
+[tasks.build]
+run = "make ui"
+
+[tasks.storybook]
+run = "cd ui && bun run storybook"
+
+[tasks.build-storybook]
+run = "cd ui && bun run build-storybook"
+
+[tasks.layout-shift]
+usage = 'arg "<label>"'
+run = 'cd ui && bunx playwright-core install ffmpeg && node scripts/layout-shift.mjs "$usage_label"'
+
+[tasks.ci]
+run = '''
+set -eu
+cd ui
+bun install --frozen-lockfile
+bunx oxfmt --check src .storybook *.ts
+bun run lint
+bun run typecheck
+bun run test
+bun run build-storybook
+cd ..
+make ui
+'''
+
 [tasks.publish]
 description = "Publish the Linux AMD64 archive in dist for an existing tag"
 usage = 'arg "<tag>"'

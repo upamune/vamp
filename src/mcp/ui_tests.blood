@@ -37,7 +37,7 @@ test "local management guards the dashboard and reloads inference" {
             let page = ui_call(s, "GET", "/admin/", LOCAL_UI)
             assert status(page) == "200" && vamp.proxy.header_of(page, "content-type").starts_with("text/html")
             assert page.contains("Sign in with a passkey") && !page.contains("Overview") && !page.contains("smart")
-            assert page.contains("/admin/assets/basecoat.min.css") && page.contains("/admin/assets/vamp.css")
+            assert page.contains("/admin/assets/login.css")
             assert page.contains("/admin/assets/pixel.svg") && page.contains("id='cancel'")
             let data = ui_call(s, "GET", "/admin/api/ui/overview", "host: [::1]\r\n")
             assert status(data) == "200" && field(data, ["policy", "mode"]) == "smart"
@@ -50,18 +50,22 @@ test "local management guards the dashboard and reloads inference" {
 test "UI rejects non-local and ambiguous sources, simple writes and secret fields" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         with_site([]) { s =>
-            for path in ["/", "/api/ui/overview", "/assets/vamp.css", "/passkeys", "/logout", "/adminx"] {
+            for path in ["/", "/api/ui/overview", "/assets/login.css", "/passkeys", "/logout", "/adminx"] {
                 for method in ["GET", "POST"] {
                     let reply = ui_call(s, method, path, "$LOCAL_UI$JSON_UI")
                     assert status(reply) == "404" && vamp.proxy.header_of(reply, "location").is_empty()
                 }
             }
             assert status(ui_call(s, "GET", "/admin", LOCAL_UI)) == "200"
-            let boot = ui_call(s, "GET", web.runtime.boot_url("/admin/assets"), LOCAL_UI)
-            assert status(boot) == "200" && boot.contains(web.runtime.NET_HASHED_NAME)
-            assert status(ui_call(s, "GET", web.runtime.net_url("/admin/assets"), LOCAL_UI)) == "200"
-            assert status(ui_call(s, "GET", web.runtime.boot_url("/admin/assets", false), LOCAL_UI)) == "404"
-            for path in ["/admin", "/admin/", "/admin/api/ui/overview", "/admin/assets/vamp.css", "/admin/assets/basecoat.min.css", "/admin/assets/deepseek.svg"] {
+            assert is_hashed_asset("index-12ab_CD3.js")
+            assert is_hashed_asset("index-ABCDEF12.js")
+            assert is_hashed_asset("index-abc_def0.css")
+            assert !is_hashed_asset("index.html")
+            assert !is_hashed_asset("../index-12ab_CD3.js")
+            assert !is_hashed_asset("/admin/assets/index-12ab_CD3.js")
+            assert !is_hashed_asset("a/b/index-12ab_CD3.js")
+            assert status(ui_call(s, "GET", "/admin/assets/index.html", LOCAL_UI)) == "404"
+            for path in ["/admin", "/admin/", "/admin/api/ui/overview", "/admin/assets/login.css", "/admin/assets/deepseek.svg"] {
                 for headers in ["host: evil.test\r\n", "host: localhost\r\norigin: http://evil.test\r\n", "host: localhost\r\norigin: null\r\n", "${LOCAL_UI}origin: http://localhost\r\n"] {
                     assert status(ui_call(s, "GET", path, headers)) == "403"
                 }

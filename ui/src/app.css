@@ -1,0 +1,324 @@
+@import "./theme.css";
+@source "./";
+
+@layer base {
+  :root {
+    --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+    --radius-panel: 12px;
+  }
+
+  html {
+    scrollbar-gutter: stable;
+    -webkit-text-size-adjust: 100%;
+    text-rendering: optimizeLegibility;
+  }
+
+  body {
+    font-family:
+      ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    background: var(--background);
+    color: var(--foreground);
+    font-feature-settings:
+      "tnum" 1,
+      "cv02" 1,
+      "cv03" 1,
+      "cv04" 1;
+    letter-spacing: -0.01em;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .mono {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    font-feature-settings: "tnum" 1;
+  }
+
+  ::selection {
+    background: var(--accent);
+    color: var(--foreground);
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--primary);
+    outline-offset: 2px;
+  }
+}
+
+@layer components {
+  main {
+    overflow-wrap: anywhere;
+    font-size: 0.875rem;
+  }
+  main :where(div, section, form, fieldset, label, article) {
+    min-width: 0;
+  }
+  main :where(h2) {
+    font-size: 1rem;
+    font-weight: 600;
+    letter-spacing: -0.02em;
+  }
+  main :where(h3) {
+    font-size: 0.875rem;
+    font-weight: 600;
+  }
+  input[type="checkbox"],
+  input[type="radio"] {
+    accent-color: var(--primary);
+  }
+  @media (pointer: coarse) {
+    :is(main, header, nav) :is(button, a, select, input:not([type="checkbox"], [type="radio"])) {
+      min-height: 44px;
+    }
+    main :is(input, select, textarea) {
+      font-size: 16px;
+    }
+  }
+  .stack {
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }
+
+  .row {
+    display: flex;
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .spread {
+    display: flex;
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  .grid2 {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 16px;
+  }
+
+  @media (max-width: 640px) {
+    .grid2 {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+
+  .panel {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-panel);
+    padding: 14px;
+  }
+
+  @media (min-width: 641px) {
+    .panel {
+      padding: 20px;
+    }
+  }
+
+  .muted {
+    color: var(--muted-foreground);
+    font-size: 0.8125rem;
+  }
+
+  .meta-label {
+    font-size: 0.75rem;
+    color: var(--muted-foreground);
+    font-variant-numeric: tabular-nums;
+    font-weight: 500;
+  }
+  .scroll table {
+    overflow-wrap: normal;
+  }
+  .scroll td {
+    min-width: 7rem;
+    overflow-wrap: anywhere;
+  }
+  .scroll td.mono {
+    min-width: 11rem;
+  }
+  .scroll td.muted {
+    white-space: nowrap;
+  }
+  .danger {
+    color: var(--destructive);
+  }
+
+  .scroll {
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .status,
+  .error {
+    border-radius: 12px;
+    padding: 10px 12px;
+    font-size: 0.875rem;
+    border: 1px solid var(--border);
+    background: var(--muted);
+    color: var(--muted-foreground);
+  }
+
+  .error {
+    color: var(--destructive);
+    border-color: color-mix(in srgb, var(--destructive) 35%, var(--border));
+    background: color-mix(in srgb, var(--destructive) 8%, var(--card));
+  }
+
+  .progress {
+    height: 6px;
+    width: 100%;
+    border-radius: 999px;
+    background: var(--muted);
+    overflow: hidden;
+  }
+
+  .progress > * {
+    height: 100%;
+    background: var(--primary);
+    border-radius: inherit;
+  }
+
+  label {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    font-size: 0.8125rem;
+    font-weight: 500;
+    color: var(--foreground);
+  }
+
+  label:has(> input[type="checkbox"], > input[type="radio"]) {
+    flex-direction: row;
+    align-items: center;
+    gap: 8px;
+    font-weight: 400;
+  }
+
+  input:not([type="checkbox"], [type="radio"]),
+  select,
+  textarea {
+    width: 100%;
+    box-sizing: border-box;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: var(--card);
+    color: var(--foreground);
+    padding: 8px 10px;
+    font: inherit;
+    font-size: 0.875rem;
+    transition:
+      border-color 160ms var(--ease-out),
+      box-shadow 160ms var(--ease-out);
+  }
+
+  input:not([type="checkbox"], [type="radio"]):hover,
+  select:hover,
+  textarea:hover {
+    border-color: color-mix(in srgb, var(--border) 60%, var(--foreground));
+  }
+
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible {
+    outline: none;
+    border-color: var(--primary);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--primary) 20%, transparent);
+  }
+
+  fieldset {
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 12px 14px;
+    margin: 0;
+  }
+
+  legend {
+    padding: 0 6px;
+    font-size: 0.75rem;
+    font-weight: 600;
+    color: var(--muted-foreground);
+    letter-spacing: 0.02em;
+  }
+
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.8125rem;
+  }
+
+  th {
+    text-align: left;
+    font-weight: 600;
+    color: var(--muted-foreground);
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--border);
+    white-space: nowrap;
+  }
+
+  td {
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--border);
+    vertical-align: top;
+  }
+
+  tbody tr:last-child td {
+    border-bottom: 0;
+  }
+
+  details {
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 10px 12px;
+  }
+
+  summary {
+    cursor: pointer;
+    font-size: 0.875rem;
+    font-weight: 500;
+    list-style: none;
+  }
+
+  summary::-webkit-details-marker {
+    display: none;
+  }
+
+  .wrap {
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+
+  button:not(:disabled):active:not(:focus-visible) {
+    transform: scale(0.97);
+  }
+
+  button {
+    transition-property: color, background-color, border-color, transform;
+    transition-duration: 160ms;
+    transition-timing-function: var(--ease-out);
+  }
+
+  @media (hover: hover) and (pointer: fine) {
+    button:hover:not(:disabled) {
+      filter: brightness(0.97);
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      transition-duration: 0.01ms !important;
+      animation: none !important;
+    }
+
+    button:active:not(:focus-visible):not(:disabled) {
+      transform: none;
+    }
+  }
+}

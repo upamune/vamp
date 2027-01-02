@@ -1,5 +1,5 @@
 name: Set up Blood
-description: Install the pinned Linux AMD64 compiler and WASM linker
+description: Install the pinned Linux AMD64 compiler
 runs:
   using: composite
   steps:

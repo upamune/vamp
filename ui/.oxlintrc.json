@@ -1,0 +1,20 @@
+{
+  "plugins": ["react", "typescript", "import", "unicorn"],
+  "env": {
+    "browser": true,
+    "es2022": true
+  },
+  "categories": {
+    "correctness": "error",
+    "suspicious": "warn"
+  },
+  "rules": {
+    "no-unused-vars": "off",
+    "typescript/no-unused-vars": "error",
+    "react/react-in-jsx-scope": "off",
+    "react/jsx-key": "error",
+    "import/no-cycle": "error",
+    "import/no-unassigned-import": ["error",{"allow":["**/*.css"]}]
+  },
+  "ignorePatterns": ["dist", "node_modules"]
+}

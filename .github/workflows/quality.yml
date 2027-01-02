@@ -20,11 +20,14 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
+      - uses: jdx/mise-action@v5.8.0
       - uses: ./.github/actions/blood
       - name: Fetch dependencies without lockfile drift
         run: |
           blood pkg fetch
           git diff --exit-code -- package.lock
+      - name: Check the Web UI
+        run: mise run ci
       - run: make check lint
       - name: Run tests including exhaustive models and guard mutations
         run: make test
@@ -35,7 +38,12 @@ jobs:
       - name: Build gateway and Web UI
         run: |
           make build
-          test -s build/assets/vamp_ui.wasm
+          test -s build/assets/index.html
+          shopt -s nullglob
+          js=(build/assets/index-*.js)
+          css=(build/assets/index-*.css)
+          test "${#js[@]}" -gt 0
+          test "${#css[@]}" -gt 0
           test "$(build/vamp --version)" = "$(awk -F'"' '/^    version:/ {print $2}' package.blood)"
       - name: Build the public website
         run: make website

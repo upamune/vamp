@@ -24,14 +24,14 @@ test-release:
 fuzz:
 	$(BLOOD) test --fuzz $(FUZZ)
 
-UI_ICONS := anthropic claude codex deepseek fireworks gemini kimi ollama openai qwen routerplus zai \
-            nav-bar nav-base nav-bolt nav-code nav-cube nav-grid nav-key nav-layers nav-left nav-menu nav-passkey nav-more nav-plus nav-power nav-refresh nav-right nav-review nav-route
-
-ui: $(addprefix ui/icons/,$(addsuffix .svg,$(UI_ICONS)))
+ui:
+	cd ui && bun install --frozen-lockfile && bun run build
 	mkdir -p build/assets
-	cp ui/vendor/basecoat.min.css ui/vendor/LICENSE-* $(filter ui/icons/%.svg,$^) docs/brand/identity/mark.svg docs/brand/identity/pixel.svg build/assets/
-	cp ui/runtime/passkey.js ui/vamp.css ui/route*.svg docs/brand/identity/vamp-light.svg docs/brand/identity/vamp-dark.svg docs/brand/pixel/loops/idle.gif build/assets/
-	$(BLOOD) build vamp_ui.bw_call -o build/assets/vamp_ui.wasm --emit cdylib --target wasm32-unknown-unknown --opt z --lto full
+	cp ui/icons/*.svg build/assets/
+	cp ui/runtime/passkey.js build/assets/
+	cp ui/runtime/login.css build/assets/
+	cp ui/vendor/LICENSE-Lobe-Icons.txt build/assets/
+	cp docs/brand/identity/mark.svg docs/brand/identity/pixel.svg docs/brand/identity/vamp-dark.svg docs/brand/identity/vamp-light.svg build/assets/
 
 build: ui
 	$(BLOOD) build vamp.main -o build/vamp

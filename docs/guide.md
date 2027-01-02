@@ -15,13 +15,14 @@ vamp --version
 <details>
 <summary>Build from source instead</summary>
 
-Install [Blood v0.0.30](https://github.com/anomalyco/blood/tree/v0.0.30) and `wasm-ld` (LLVM lld).
+Install [Blood v0.0.30](https://github.com/anomalyco/blood/tree/v0.0.30) and [mise](https://mise.jdx.dev/) for the pinned Bun and Node.js versions.
 
 ```sh
 git clone https://github.com/upamune/vamp.git
 cd vamp
+mise install
 blood pkg fetch
-make build
+mise exec -- make build
 install -Dm755 build/vamp ~/.local/bin/vamp
 install -Dm644 -t ~/.local/bin/assets build/assets/*
 export PATH="$HOME/.local/bin:$PATH"
@@ -98,7 +99,7 @@ Overview refreshes every 15 seconds. The dashboard shows timestamps in your brow
 - **Subscriptions** scans the gateway host for CLI accounts. Use **Import** to create a connection or **Refresh** to update the imported credentials. For a separate account, choose **Sign in** next to Codex or Gemini and give it a new credential ID.
 - **Model Routing** lists all models and their primary connections. Type to filter the list or switch to **By task**. Select a row to preview the primary and fallback using healthy accounts and default inputs. Use **Test route** to inspect exclusions or **Edit route** to change destinations. A saved route applies to the canonical model and all its aliases. It overrides global selection and stickiness with one primary and an optional fallback. Each destination still has to pass its own CEL rule, limits and billing checks. A disabled or unmatched primary closes the route. Use **Restore automatic routing** to return to the global policy before deleting a referenced connection.
 
-Disable MCP with `vamp serve --no-mcp` if unused. Keep `assets/` next to the executable when installing. The build compiles the shared Blood views to native HTML and a WebAssembly island and embeds the production [blood-web runtime](https://github.com/anomalyco/blood-web/tree/0b4820770c07a131d49128dc3cd8c3894ae253cb/pkg/web/runtime). The small browser adapter in `ui/runtime/passkey.js` calls WebAuthn. Blood validates challenges, origins, authenticator data and signatures. The shared components in `ui/components.blood` use [Basecoat](https://basecoatui.com/) CSS and local SVGs. No Node.js or external asset server is needed.
+Disable MCP with `vamp serve --no-mcp` if unused. Keep `assets/` next to the executable when installing. Blood serves the compiled React dashboard and local assets. The browser adapter in `ui/runtime/passkey.js` calls WebAuthn. Blood validates challenges, origins, authenticator data and signatures. Node.js and Bun are only needed at build time.
 
 Use a trusted, single-user machine. Keep the listener on loopback. See the [deployment checklist](../deploy/README.md) before considering remote access. The server validates Host and Origin and requires JSON, `X-Vamp-UI: 1` and a local fetch context for browser writes. Use **Add connection** to enter a new provider key, or register it with `vamp login`. The dashboard only returns masked previews of saved keys.
 
@@ -526,5 +527,5 @@ Read the [security policy](../SECURITY.md) and [review of the local trust bounda
 
 vamp's original code and documentation are [MIT licensed](../LICENSE). The logo,
 mascot and brand artwork, including their rendered and pixel versions, are
-excluded from this grant. The [Blood web runtime](../ui/runtime/LICENSE) and
-third-party tools and skills retain their own licenses.
+excluded from this grant. Bundled dependencies (see `assets/THIRD-PARTY.md` and
+`assets/LICENSE-Lobe-Icons.txt`), tools and skills retain their own licenses.

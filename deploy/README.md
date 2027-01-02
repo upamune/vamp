@@ -130,7 +130,7 @@ Keep the admin rule out of your tunnel unless you need the dashboard remotely. F
 
 For a shared hostname, use the same hostname in all enabled rules. Start one gateway with `vamp serve --with-inference` to share the database safely between the dashboard on 8787 and the inference listener on 8788. Keep Access on `/admin` and its descendants only. Set the origin to the scheme and hostname without a path. The inference routes require a scoped vamp key.
 
-Verify that `/admin`, `/admin/`, `/admin/device`, `/admin/assets/vamp.css` and `/admin/api/ui/overview` select the Access-protected rule. Test rejection without Access and without a vamp session separately. The root, old dashboard paths, `/mcp` and `/healthz` must hit the final 404. Check that the inference hostname returns 401 for requests without a key, including `POST /v1/responses`.
+Verify that `/admin`, `/admin/`, `/admin/device`, `/admin/assets/login.css` and `/admin/api/ui/overview` select the Access-protected rule. Test rejection without Access and without a vamp session separately. The root, old dashboard paths, `/mcp` and `/healthz` must hit the final 404. Check that the inference hostname returns 401 for requests without a key, including `POST /v1/responses`.
 
 ## Optional terminal pairing
 

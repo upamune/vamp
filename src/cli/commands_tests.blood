@@ -383,7 +383,7 @@ test "service keys isolate the inference listener from local administration" {
                     let port = (std.num.parse_u64(url[(url.rfind(":") ?? 0) + 1..]) ?? 0).to_u16()
                     let host = "host: vamp-inference.invalid\r\n"
                     let auth = "authorization: Bearer $token\r\n"
-                    for path in ["/", "/admin", "/admin/", "/admin/passkeys", "/mcp", "/healthz", "/admin/api/ui/overview", "/admin/assets/vamp.css"] {
+                    for path in ["/", "/admin", "/admin/", "/admin/passkeys", "/mcp", "/healthz", "/admin/api/ui/overview", "/admin/assets/login.css"] {
                         assert vamp.proxy.status_of(vamp.proxy.call(port, "GET $path HTTP/1.1\r\n$host$auth\r\n")) == "404"
                     }
                     for headers in ["host: 127.0.0.1:$port\r\n$auth", "$host$auth$auth", "$host${auth}origin: https://example.com\r\n",

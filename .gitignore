@@ -25,3 +25,9 @@ proxy.env
 
 # Local OpenCode provider configuration (may contain credentials)
 /opencode.json
+
+# Admin frontend
+/ui/node_modules/
+/ui/*.tsbuildinfo
+
+/out/layout-shift/

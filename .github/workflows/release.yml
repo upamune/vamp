@@ -58,6 +58,8 @@ jobs:
           echo "$EXPECTED  dist/$archive" | sha256sum -c -
       - uses: ./.github/actions/blood
         if: inputs.archive_sha256 == ''
+      - uses: jdx/mise-action@v5.8.0
+        if: inputs.archive_sha256 == ''
       - name: Test and package Linux AMD64
         if: inputs.archive_sha256 == ''
         run: |
@@ -66,14 +68,18 @@ jobs:
           git diff --exit-code -- package.lock
           make build
           test "v$(build/vamp --version)" = "$TAG"
-          test -s build/assets/vamp_ui.wasm
+          test -s build/assets/index.html
+          shopt -s nullglob
+          js=(build/assets/index-*.js)
+          css=(build/assets/index-*.css)
+          test "${#js[@]}" -gt 0
+          test "${#css[@]}" -gt 0
           make test test-release
           name="vamp-$TAG-linux-amd64"
           mkdir -p "dist/$name"
           cp -R build/vamp build/assets deploy/vamp.service README.md LICENSE SECURITY.md "dist/$name/"
           mkdir "dist/$name/deploy"
           cp deploy/README.md deploy/cloudflared.yml deploy/vamp-inference.service deploy/vamp-credentials.conf "dist/$name/deploy/"
-          cp ui/runtime/LICENSE "dist/$name/assets/LICENSE"
           cd dist
           tar -czf "$name.tar.gz" "$name"
           sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
