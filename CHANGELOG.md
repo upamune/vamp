@@ -1,5 +1,7 @@
 # Changelog
 
+## [v0.1.3](https://github.com/upamune/vamp/compare/v0.1.2...v0.1.3) - 2027-01-02
+
 ## [v0.1.2](https://github.com/upamune/vamp/compare/v0.1.1...v0.1.2) - 2027-01-02
 
 ### Gateway and dashboard
