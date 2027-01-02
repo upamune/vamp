@@ -1,5 +1,7 @@
 # Changelog
 
+## [v0.1.4](https://github.com/upamune/vamp/compare/v0.1.3...v0.1.4) - 2027-01-02
+
 ## [v0.1.3](https://github.com/upamune/vamp/compare/v0.1.2...v0.1.3) - 2027-01-02
 
 ### Breaking authentication changes
