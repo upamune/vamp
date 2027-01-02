@@ -26,7 +26,9 @@ priv fn fresh_key() -> str needs { std.sys.Random } fails { std.os.Errno } {
 pub fn issue_key(id: str, policy: vamp.core.KeyPolicy, days: u64, by: Stamp) -> str
     needs { sql.Db, std.sys.Random } fails { sql.Error, RepoError, std.os.Errno } {
     if !policy.valid() { fail RepoError.OutOfRange("policy") }
-    insert_key(id, policy, false, days, by)?
+    let snap = load_snapshot_data(by.now_ms, std.crypto.SipKey.random()?)?
+    let scoped = policy.bind_routes(snap.table) ?? fail RepoError.OutOfRange("model or connection")
+    insert_key(id, scoped, false, days, by)?
 }
 
 pub fn issue_full_key(id: str, days: u64, by: Stamp) -> str
@@ -37,8 +39,8 @@ pub fn issue_full_key(id: str, days: u64, by: Stamp) -> str
 priv fn insert_key(id: str, policy: vamp.core.KeyPolicy, all_models: bool, days: u64, by: Stamp) -> str
     needs { sql.Db, std.sys.Random } fails { sql.Error, RepoError, std.os.Errno } {
     if !is_ref_id(id) { fail RepoError.InvalidId }
-    if days < 1 || days > 365 { fail RepoError.OutOfRange("days") }
-    let expires = by.now_ms.saturating_add(days * 86_400_000)
+    if days > 365 { fail RepoError.OutOfRange("days") }
+    let expires = if days == 0 { 0 } else { by.now_ms.saturating_add(days * 86_400_000) }
     let token = fresh_key()?
     let hash = key_digest(token)
     let encoded = std.json.encode(policy)
@@ -58,7 +60,7 @@ pub fn rotate_key(id: str, by: Stamp) -> str needs { sql.Db, std.sys.Random } fa
     let token = fresh_key()?
     let hash = key_digest(token)
     sql.tx_write { mut tx =>
-        if tx.exec(sql"UPDATE client_keys SET digest=$hash WHERE id=$id AND revoked=0 AND expires_ms>${by.now_ms}")? != 1 { fail RepoError.NotFound }
+        if tx.exec(sql"UPDATE client_keys SET digest=$hash WHERE id=$id AND revoked=0 AND (expires_ms=0 OR expires_ms>${by.now_ms})")? != 1 { fail RepoError.NotFound }
         write_audit(tx, by, .KeyRotated, id, .Empty)?
     }?
     token
@@ -92,13 +94,13 @@ pub fn admit_full_key(token: str, now: u64) -> bool needs { sql.Db } fails { sql
     if token.len() != 51 || !token.starts_with("vamp_sk_") || !is_token(token) { return false }
     let digest = key_digest(token)
     sql"UPDATE client_keys SET last_ms=$now,requests=requests+1
-        WHERE digest=$digest AND all_models=1 AND created_ms<=$now AND revoked=0 AND expires_ms>$now".exec()? == 1
+        WHERE digest=$digest AND all_models=1 AND created_ms<=$now AND revoked=0 AND (expires_ms=0 OR expires_ms>$now)".exec()? == 1
 }
 
 pub fn authenticate_key(token: str, now: u64) -> Option<KeyAccess> needs { sql.Db } fails { sql.Error } {
     if token.len() != 51 || !token.starts_with("vamp_sk_") || !is_token(token) { return .None }
     let digest = key_digest(token)
-    let .Some(k) = sql"SELECT id,policy FROM client_keys WHERE digest=$digest AND all_models=0 AND revoked=0 AND created_ms<=$now AND expires_ms>$now".query_opt<KeyMatch>()? else { return .None }
+    let .Some(k) = sql"SELECT id,policy FROM client_keys WHERE digest=$digest AND all_models=0 AND revoked=0 AND created_ms<=$now AND (expires_ms=0 OR expires_ms>$now)".query_opt<KeyMatch>()? else { return .None }
     let policy = std.json.decode<vamp.core.KeyPolicy>(k.policy) ?? return .None
     if !policy.valid() { return .None }
     .Some(KeyAccess { id: k.id.clone(), digest, policy })
@@ -109,7 +111,7 @@ pub fn KeyAccess.admit(k: KeyAccess, now: u64) -> bool needs { sql.Db } fails { 
     let m = now / 60_000
     sql"UPDATE client_keys SET hits=CASE WHEN minute<$m THEN 1 ELSE hits+1 END,
         tokens=CASE WHEN minute<$m THEN 0 ELSE tokens END,minute=$m,last_ms=$now,requests=requests+1
-        WHERE digest=${k.digest} AND revoked=0 AND expires_ms>$now AND minute<=$m AND (minute<$m OR hits<${k.policy.rpm})".exec()? == 1
+        WHERE digest=${k.digest} AND revoked=0 AND (expires_ms=0 OR expires_ms>$now) AND minute<=$m AND (minute<$m OR hits<${k.policy.rpm})".exec()? == 1
 }
 
 pub fn KeyAccess.denied(k: KeyAccess) needs { sql.Db } {
@@ -161,7 +163,7 @@ pub fn KeyAccess.reserve(k: KeyAccess, ticket: Ticket, model: str, input: u64, o
     let changed = sql"UPDATE client_keys SET micros=CASE WHEN month<$month THEN $cost ELSE micros+$cost END, month=$month,
         tokens=CASE WHEN minute<$m THEN $tokens ELSE tokens+$tokens END,
         hits=CASE WHEN minute<$m THEN 0 ELSE hits END, minute=$m
-        WHERE digest=${k.digest} AND revoked=0 AND expires_ms>$now AND minute<=$m AND month<=$month
+        WHERE digest=${k.digest} AND revoked=0 AND (expires_ms=0 OR expires_ms>$now) AND minute<=$m AND month<=$month
         AND (minute<$m OR tokens<=$left) AND (month<$month OR micros<=$room)".exec()?
     if changed != 1 { fail RepoError.OutOfRange("quota") }
     KeyHold { month, micros: cost }
@@ -177,7 +179,7 @@ pub fn KeyAccess.settle(k: KeyAccess, held: KeyHold, actual: Option<u64>) needs 
 
 /// 同じ接続 ID を再利用したとき、発行済みキーが別の上流に権限を持たないようにする。
 priv fn check_key_references(tx: sql.Tx, id: str, now: u64) needs { sql.Db } fails { sql.Error, RepoError } {
-    for row in tx.query_as<KeyMatch>(sql"SELECT id,policy FROM client_keys WHERE revoked=0 AND expires_ms>$now")? {
+    for row in tx.query_as<KeyMatch>(sql"SELECT id,policy FROM client_keys WHERE revoked=0 AND (expires_ms=0 OR expires_ms>$now)")? {
         let policy = std.json.decode<vamp.core.KeyPolicy>(row.policy) ?? fail RepoError.Corrupt { table: "client_keys", id: row.id.clone() }
         if policy.connections.contains(id) { fail RepoError.OutOfRange("key_in_use") }
     }

@@ -288,7 +288,8 @@ priv fn route_view(e: vamp.core.RouteExplanation, client: Option<vamp.core.WireP
             translated: if client is .Some(p) { .Some(p != r.protocol) } else { .None }
         })
     }
-    RouteOut { model: e.model.clone(), primary: e.primary.clone(), paid_allowed: e.policy is .Allowed(_), routes, excluded: excluded_view(e.excluded) }
+    let efforts: Vec<str> = if e.routes.is_empty() { ["auto"] } else { vamp.core.effort_levels(e.routes[0].upstream_model, e.routes[0].protocol) }
+    RouteOut { efforts, model: e.model.clone(), primary: e.primary.clone(), paid_allowed: e.policy is .Allowed(_), routes, excluded: excluded_view(e.excluded) }
 }
 
 priv fn excluded_view(all: [vamp.core.ExcludedRoute]) -> Vec<ExcludedOut> {

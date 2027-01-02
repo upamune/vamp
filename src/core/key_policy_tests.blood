@@ -1,6 +1,6 @@
 namespace vamp.core
 
-/// 7 つの二値条件を組み合わせ、許可・拒否の両方を仕様と比較する。
+/// 8 つの二値条件を組み合わせ、許可・拒否の両方を仕様と比較する。
 @derive(Copy, Eq, Hash, Show)
 priv struct KeyWorld { mask: u16, broken: bool }
 
@@ -13,21 +13,23 @@ priv struct KeyModel { skip_fallback: bool }
 impl verify.Named<KeyStep> for KeyModel { fn action_name(_m: Self, a: KeyStep) -> str { "test ${a.mask}" } }
 
 impl verify.Model<KeyWorld, KeyStep> for KeyModel {
-    fn init(_m: Self, mut out: Vec<KeyWorld>) { out.push(KeyWorld { mask: 128, broken: false }) }
+    fn init(_m: Self, mut out: Vec<KeyWorld>) { out.push(KeyWorld { mask: 256, broken: false }) }
     fn actions(_m: Self, w: KeyWorld, mut out: Vec<KeyStep>) {
-        if w.mask == 128 { for i in 0u16..128 { out.push(KeyStep { mask: i }) } }
+        if w.mask == 256 { for i in 0u16..256 { out.push(KeyStep { mask: i }) } }
     }
     fn step(m: Self, _w: KeyWorld, a: KeyStep) -> Option<KeyWorld> {
         let x = a.mask
         let model = if x & 1 == 0 { "lab/ok" } else { "lab/other" }
         let id = if x & 2 == 0 { "a" } else { "b" }
-        let upstream = if x & 4 == 0 { "ok" } else { "secret" }
+        let mapped = x & 128 != 0
+        let upstream = if x & 4 == 0 { if mapped { "remapped" } else { "ok" } } else { if mapped { "ok" } else { "secret" } }
         let paid = x & 8 != 0
         let fallback = x & 16 != 0
         let policy = KeyPolicy {
             models: ["lab/ok"], connections: ["a"], monthly_micros: if x & 32 == 0 { 0 } else { 100 }
             allow_paid_fallback: x & 64 != 0
         }
+        if mapped { policy.mappings.push(KeyMapping { model: "lab/ok", connection: "a", upstream: "remapped" }) }
         let charge: KeyCharge = if !paid { .Included } else if fallback && !m.skip_fallback { .PaidFallback } else { .PaidPrimary }
         let actual = policy.permits(model, id, upstream, charge)
         let expected = x & 7 == 0 && (!paid || x & 32 != 0 && (!fallback || x & 64 != 0))
@@ -45,7 +47,7 @@ priv fn key_proof(skip: bool) -> verify.Proof<KeyStep> {
 test "service key scope and paid fallback are Proved, removing the fallback guard is caught" {
     let result = key_proof(false)
     result.assert_proved()
-    assert result is .Proved { stats: .Graph { states, edges, .. } } && states == 129 && edges == 128
+    assert result is .Proved { stats: .Graph { states, edges, .. } } && states == 257 && edges == 256
     verify.breaks("ignore_fallback", key_proof(true), op: .Some("key"), kind: .Some(.Custom("scope"))).assert_caught()
 }
 

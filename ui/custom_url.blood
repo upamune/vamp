@@ -11,9 +11,9 @@ priv fn can_save_models(p: ModelPicker) -> bool {
     !p.selected.is_empty() && p.selected.len() <= 128 && std.text.join(p.selected, "\n").len() <= 4096
 }
 
-priv fn connection_modes(mut v: web.View<Msg>, s: State) {
-    v.div(.{ class: "scope connection-modes", role: "group", label: "Connection type" }) { mut v =>
-        for (mode, title) in [("custom", "Custom API"), ("add", "Advanced")] {
+priv fn editor_modes(mut v: web.View<Msg>, s: State, label: str, choices: [(str, str)]) {
+    v.div(.{ class: "scope connection-modes", role: "group", label }) { mut v =>
+        for (mode, title) in choices {
             v.el("button", .{ key: mode, class: "btn" }) { mut v =>
                 v.attr("type", "button")
                 v.attr("data-variant", "ghost")

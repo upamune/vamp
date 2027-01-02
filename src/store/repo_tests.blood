@@ -447,3 +447,24 @@ test "custom URL rules round trip only exact model lists (fuzz)" (seed: u64, mut
     spec.routing_rule.push(" || true")
     assert spec.custom_models().is_empty()
 }
+
+test "v7 upgrades preserve pinned and feature defaults before saving max and xhigh" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.Random.Live } {
+        let versions = migrations()
+        assert sql.migrate(versions[..7])? == 7
+        let _ = sql"INSERT INTO model_aliases VALUES('coding','local/a',1)".exec()?
+        let _ = sql"INSERT INTO feature_efforts VALUES('coding','medium')".exec()?
+        let _ = sql"INSERT INTO top_models VALUES('local/a',0,'high')".exec()?
+        assert migrate()? == versions.len() - 7 && migrate()? == 0
+        add_locals(["alpha"])?
+        let key = std.crypto.SipKey.from_bytes([1u8; 16])
+        let before = load_snapshot_data(NOW, key)?
+        assert before.table.default_effort("coding", "local/a") == .Some(.Medium)
+        assert before.table.default_effort("local/a", "local/a") == .Some(.High)
+        change_top("local/a", "effort", "max", stamp(1))?
+        set_model_alias("coding", "local/a", stamp(2), "xhigh")?
+        let after = load_snapshot_data(NOW, key)?
+        assert after.table.default_effort("coding", "local/a") == .Some(.ExtraHigh)
+        assert after.table.default_effort("local/a", "local/a") == .Some(.Max)
+    }
+}

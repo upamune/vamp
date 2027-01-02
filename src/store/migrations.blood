@@ -15,6 +15,7 @@ pub fn migrations() -> Vec<sql.Migration> {
         sql.Migration { version: 5, name: "key_scope", up: "ALTER TABLE client_keys ADD COLUMN all_models INTEGER NOT NULL DEFAULT 0 CHECK(all_models IN (0,1));" }
         sql.Migration { version: 6, name: "admin_passkeys", up: PASSKEYS }
         sql.Migration { version: 7, name: "terminals", up: TERMINALS }
+        sql.Migration { version: 8, name: "reasoning_efforts", up: REASONING_EFFORTS }
     ]
 }
 
@@ -229,4 +230,22 @@ CREATE TABLE terminals(
     expires_ms INTEGER NOT NULL,
     login_id TEXT NOT NULL DEFAULT ''
 ) STRICT;
+"
+
+priv const REASONING_EFFORTS: str = r"
+ALTER TABLE feature_efforts RENAME TO feature_efforts_old;
+CREATE TABLE feature_efforts(
+    alias TEXT PRIMARY KEY NOT NULL REFERENCES model_aliases(alias) ON DELETE CASCADE,
+    effort TEXT NOT NULL CHECK(effort IN ('none','minimal','low','medium','high','xhigh','max'))
+) STRICT;
+ALTER TABLE top_models RENAME TO top_models_old;
+CREATE TABLE top_models(
+    model TEXT PRIMARY KEY NOT NULL,
+    position INTEGER NOT NULL CHECK(position BETWEEN 0 AND 31),
+    effort TEXT NOT NULL CHECK(effort IN ('auto','none','minimal','low','medium','high','xhigh','max'))
+) STRICT;
+INSERT INTO feature_efforts SELECT * FROM feature_efforts_old;
+DROP TABLE feature_efforts_old;
+INSERT INTO top_models SELECT * FROM top_models_old;
+DROP TABLE top_models_old;
 "

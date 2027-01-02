@@ -348,3 +348,26 @@ test "effort defaults preserve client overrides and native request fields" {
         assert json_at(std.json.Value.parse_bytes(explicit.view_of())?, key) == "\"high\""
     }
 }
+
+test "effort choices and outbound defaults follow the primary upstream model" {
+    assert effort_levels("claude-opus-5-6", .AnthropicMessages).contains("max")
+    assert !effort_levels("claude-opus-4-6", .AnthropicMessages).contains("xhigh")
+    assert !effort_levels("gpt-5.5", .OpenAiResponses).contains("max")
+    assert effort_levels("gpt-5.5", .OpenAiResponses).contains("xhigh")
+    assert !effort_levels("gemini-4-carbon", .GoogleGenAi).contains("xhigh")
+    for (protocol, model, key, level) in [
+        (WireProtocol.OpenAiChat, "deepseek/deepseek-v4.1-flash-1214", "reasoning_effort", "max"),
+        (.OpenAiChat, "accounts/fireworks/routers/deepseek-v4p1-flash-1214-flex", "reasoning_effort", "max"),
+        (.OpenAiResponses, "gpt-6.3-astra", "reasoning.effort", "max"),
+        (.AnthropicMessages, "claude-opus-5-6", "output_config.effort", "max"),
+        (.AnthropicMessages, "deepseek-v4.1-flash", "output_config.effort", "max"),
+        (.GoogleGenAi, "gemini-4-neon", "generationConfig.thinkingConfig.thinkingLevel", "xhigh"),
+    ] {
+        assert effort_levels(model, protocol).contains(level)
+        let body = r#"{"model":"m","messages":[{"role":"user","content":"hello"}]}"#
+        let info = inspect_text(.OpenAiChat, body)?
+        info.default_effort = parse_effort(level)
+        let out = upstream_body(.OpenAiChat, protocol, body, info, model)?
+        assert json_at(std.json.Value.parse_bytes(out.view_of())?, key) == "\"$level\""
+    }
+}

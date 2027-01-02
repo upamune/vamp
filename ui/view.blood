@@ -120,7 +120,9 @@ priv fn draw(s: State, mut v: web.View<Msg>) {
             v.div(.{ class: "page" }) { mut v =>
                 if !s.pending.is_empty() { v.attr("aria-busy", "true") }
                 v.div(.{ class: "heading" }) { mut v =>
-                    if s.editor == "custom" || s.editor == "add" {
+                    if s.editor == "new-key" || s.editor == "all-key" {
+                        line(mut v, "h1", "Create API key", "endpoint")
+                    } else if s.editor == "custom" || s.editor == "add" {
                         line(mut v, "h1", if s.id.is_empty() { "Add connection" } else { "Edit ${s.id}" }, "endpoint")
                     } else {
                         line(mut v, "h1", tab_title(s.tab))
@@ -147,7 +149,7 @@ priv fn draw(s: State, mut v: web.View<Msg>) {
                 }
                 v.div(.{ key: s.tab }) { mut v =>
                     if s.tab == "Connections" && (s.editor == "add" || s.editor == "custom" && s.id.is_empty()) {
-                        connection_modes(mut v, s)
+                        editor_modes(mut v, s, "Connection type", [("custom", "Custom API"), ("add", "Advanced")])
                     }
                     if s.editor == "custom" { custom_editor(mut v, s, data); return }
                     match s.tab {

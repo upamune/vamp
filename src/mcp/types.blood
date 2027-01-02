@@ -429,6 +429,7 @@ pub struct ExcludedOut {
 
 @derive(std.Json, std.JsonSchema)
 pub struct RouteOut {
+    pub efforts: Vec<str>
     /// Canonical `provider/model`.
     pub model: str
     /// Highest-priority configured connection. It decides whether paid fallback is allowed.

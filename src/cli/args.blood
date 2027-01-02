@@ -399,6 +399,7 @@ pub struct NamedKeyArgs { pub id: str, pub db: Option<str> }
 @derive(cli.Command)
 pub struct AccessKeyArgs {
     pub id: str
+    /// Expiry in days, 1–365 or 0 for no expiry
     @cli.Command(default: "30")
     pub days: u64
     pub db: Option<str>
@@ -412,9 +413,7 @@ pub struct CreateKeyArgs {
     pub model: Vec<str>
     /// Allowed connection ID. Repeat to add more
     pub connection: Vec<str>
-    /// Additional upstream ID for explicit model remaps
-    pub upstream: Vec<str>
-    /// Expiry in days, 1–365
+    /// Expiry in days, 1–365 or 0 for no expiry
     @cli.Command(default: "30")
     pub days: u64
     /// Requests per UTC minute, including model listing

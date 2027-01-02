@@ -17,7 +17,7 @@ priv fn manage_key(command: KeyCommand)
             match command {
                 .Create(a) => {
                     let policy = vamp.core.KeyPolicy {
-                        models: a.model.clone(), connections: a.connection.clone(), upstream: a.upstream.clone()
+                        models: a.model.clone(), connections: a.connection.clone()
                         rpm: a.rpm, tpm: a.tpm, concurrent: a.concurrent, monthly_micros: a.monthly_cents.saturating_mul(10_000)
                         allow_paid_fallback: a.allow_paid_fallback
                     }

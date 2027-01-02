@@ -393,7 +393,7 @@ test "service key reservations survive rotation and reject stale admissions" {
         let token = issue_key("demo", policy, 1, stamp(0))?
         let restricted = issue_key("tiny", vamp.core.KeyPolicy {
             models: [MODEL], connections: ["a"], monthly_micros: 1000, tpm: 20
-        }, 1, stamp(0))?
+        }, 0, stamp(0))?
         assert try { update_connection(local_spec("a"), stamp(0))?; false } catch { RepoError.OutOfRange("key_in_use") => true, _ => ? }
         assert try { remove_connection("a", stamp(0))?; false } catch { RepoError.OutOfRange("key_in_use") => true, _ => ? }
         let k = authenticate_key(token, NOW)? ?? fail RepoError.NotFound
@@ -435,5 +435,16 @@ test "service key reservations survive rotation and reject stale admissions" {
         assert authenticate_key(next, NOW + MINUTE)?.is_none()
         assert !second.admit(NOW + 2 * MINUTE)?
         assert list_keys(NOW)?[0].revoked
+        let later = 400u64 * 86_400_000
+        let forever = authenticate_key(restricted, NOW + later)? ?? fail RepoError.NotFound
+        assert forever.admit(NOW + later)?
+        let hold = forever.reserve(t, MODEL, 10, 10, NOW + later)?
+        forever.settle(hold, .Some(0))
+        assert try { remove_connection("a", stamp(later))?; false } catch { RepoError.OutOfRange("key_in_use") => true, _ => ? }
+        let renewed_secret = rotate_key("tiny", stamp(later))?
+        assert authenticate_key(restricted, NOW + later)?.is_none()
+        assert authenticate_key(renewed_secret, NOW + later)?.is_some()
+        revoke_key("tiny", stamp(later + 1))?
+        assert authenticate_key(renewed_secret, NOW + later + 1)?.is_none()
     }
 }

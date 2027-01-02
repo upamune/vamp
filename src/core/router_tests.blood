@@ -861,3 +861,21 @@ test "custom routes cannot promote a paid backup or retry after streaming" (seed
     }
     assert (try table.next_dispatch(rt, mut session, request, NOW)) is .Err(_)
 }
+
+test "restricted keys bind each selected model and connection to its own upstream" {
+    let t = table_of([
+        mapped(conn(0, .Subscription), "model == '$MODEL' ? 'up/opus' : 'up/other'")?,
+        mapped(conn(1, .Subscription), "'backup'")?,
+    ])?
+    let other = "anthropic/claude-opus-4-6"
+    let p = KeyPolicy { models: [MODEL, other.clone()], connections: ["c0", "c1"] }
+    let .Some(bound) = p.bind_routes(t) else { assert false; return }
+    assert bound.permits(MODEL, "c0", "up/opus", .Included)
+    assert bound.permits(other, "c0", "up/other", .Included)
+    assert bound.permits(other, "c1", "backup", .Included)
+    assert !bound.permits(other, "c0", "up/opus", .Included)
+    assert !bound.permits(MODEL, "c1", "up/opus", .Included)
+    assert !bound.permits(MODEL, "c0", MODEL, .Included)
+    assert !bound.permits(MODEL, "c0", "up/opus", .PaidFallback)
+    assert KeyPolicy { models: [MODEL], connections: ["not-selected"] }.bind_routes(t).is_none()
+}

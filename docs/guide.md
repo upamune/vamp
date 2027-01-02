@@ -93,7 +93,7 @@ Run `vamp passkey add` on the gateway host. Open [http://localhost:8787/admin/](
 
 Overview refreshes every 15 seconds. The dashboard shows timestamps in your browser’s time zone. Billing periods still use UTC. Manage priority and budgets, test a route without sending a request, review usage and metadata, or import a local CLI login. **Check access** sends a real request and can incur charges.
 
-- **Model Selector** pins up to 32 models at the front of `/v1/models`. Open **More actions** on a row and choose **Move up** or **Move down** to reorder it. Each pinned model has a reasoning default (Auto, Low, Medium, High). An explicit client setting wins, followed by the feature setting and then the pinned model setting. Auto inherits the next setting or the provider default. Support depends on the upstream model. Unpinning removes the default.
+- **Model Selector** pins up to 32 models at the front of `/v1/models`. Open **More actions** on a row and choose **Move up** or **Move down** to reorder it. Reasoning effort options follow the primary upstream model, including xhigh and max where supported. An explicit client setting wins, followed by the feature setting and then the pinned model setting. Auto inherits the next setting or the provider default. Support depends on the upstream model. Unpinning removes the default.
 - Assign `default`, `coding`, `review` or `quick` to a model and optionally set a different reasoning effort for each use. Send that name in the client’s `model` field. Clients control their own picker and new threads. Set the client's starting model to `default` to follow the dashboard. Custom aliases appear under Feature Models too.
 - **Subscriptions** scans the gateway host for CLI accounts. Use **Import** to create a connection or **Refresh** to update the imported credentials. For a separate account, choose **Sign in** next to Codex or Gemini and give it a new credential ID.
 - **Model Routing** lists all models and their primary connections. Type to filter the list or switch to **By task**. Select a row to preview the primary and fallback using healthy accounts and default inputs. Use **Test route** to inspect exclusions or **Edit route** to change destinations. A saved route applies to the canonical model and all its aliases. It overrides global selection and stickiness with one primary and an optional fallback. Each destination still has to pass its own CEL rule, limits and billing checks. A disabled or unmatched primary closes the route. Use **Restore automatic routing** to return to the global policy before deleting a referenced connection.
@@ -104,7 +104,7 @@ Use a trusted, single-user machine. Keep the listener on loopback. See the [depl
 
 ### Service API keys
 
-**API Keys** lets you create, rotate and revoke keys. Secrets appear only on creation or rotation. `vamp key all --id coding-agent` grants all models, aliases and connections without per-key limits. It cannot administer vamp. Gateway routing and billing rules still apply.
+**API Keys** lets you create, rotate and revoke keys. Select one or more models, then choose the connections that can serve them. Every selected model needs at least one selected connection. Choose **Never** for no expiry, or pass `--days 0` to either CLI command. The default is 30 days. Secrets appear only on creation or rotation. `vamp key all --id coding-agent` grants all models, aliases and connections without per-key limits. It cannot administer vamp. Gateway routing and billing rules still apply.
 
 For restricted access, give each client its own key with an expiry, allowed models and connections, rate limits and a monthly budget. Paid routes are disabled by default. For an existing `lab` connection, run
 
@@ -171,7 +171,7 @@ Select a Flex ID explicitly in Model Selector or Model Routing. Regular models k
 - `fireworks/glm-5p3-flex` and `fireworks/glm-5p3-flash-flex`
 - `fireworks/kimi-k3p1-pro-flex` and `fireworks/kimi-k3p2-flash-flex`
 
-Check availability and billing for your Nexus account before use. For a restricted key, allow the public model ID and connection, then add the full router ID under **Extra upstream model IDs**. For example, use `accounts/fireworks/routers/deepseek-v4p1-flash-1214-flex` for the first model above.
+Check availability and billing for your Nexus account before use. Select the public model and its connection. vamp records the matching router ID automatically.
 
 Existing connections retain their saved rules. To add the 1214 Flex model to an older stock Nexus allowlist, open **Connections**, choose **Edit**, and replace the rule with the expression below, substituting the original `model in [...]` expression for `OLD_ALLOWLIST`.
 
@@ -299,7 +299,7 @@ In the [dashboard](#web-ui), open **Model Routing**, select `routerplus/deepseek
 
 Run `vamp graph --model deepseek --explain` in another terminal to check the order locally. For a trusted personal app, choose **Use all models instead** under **API Keys** or run `vamp key all --id coding-agent`. This grants access to every model and connection, including paid routes. Set the app’s model to `deepseek`. If both subscriptions are unavailable, the request stops. Once streaming starts, vamp never retries.
 
-For a [restricted key](#service-api-keys), use the canonical ID `routerplus/deepseek-v4.1-flash-1214` in the app. Restricted keys reject aliases. Allow both connection IDs and both upstream names (`deepseek/deepseek-v4.1-flash-1214` and `deepseek-v4p1-flash-1214`).
+For a [restricted key](#service-api-keys), use the canonical ID `routerplus/deepseek-v4.1-flash-1214` in the app. Restricted keys reject aliases. Select both connections. vamp binds the appropriate upstream name to each route when issuing the key.
 
 ### Claude Code
 

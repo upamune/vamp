@@ -19,6 +19,8 @@ pub struct State {
     pub result: str = ""
     pub period: str = "today"
     pub group: str = "connection"
+    pub key_scope: KeyScope = KeyScope {}
+    pub effort_target: str = ""
     pub picker: ModelPicker = ModelPicker {}
     pub saved_key: bool = false
     pub discovery: str = ""
@@ -38,6 +40,10 @@ pub enum Msg {
     SavedKey(bool)
     ModelSourceChanged
     FilterModels(str)
+    ScopePick(bool, str, bool)
+    ScopeFilter(str)
+    Expiry(str)
+    EffortTarget(str)
     PickModel(str, bool)
     Page(u64)
     AliasPage(u64)
@@ -87,6 +93,7 @@ priv fn usage(mut s: State, mut c: web.Cmds<Msg>) {
 
 priv fn enter_tab(mut s: State, tab: str) {
     s.tab = tab.clone()
+    s.key_scope = KeyScope {}
     s.picker = ModelPicker {}
     s.saved_key = false
     s.alias_query = ""
@@ -152,7 +159,25 @@ priv fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
                 s.picker.selected.push(move model)
             }
         }
+        .ScopePick(connection, id, checked) => {
+            s.error = ""
+            if connection { toggle_id(mut s.key_scope.connections, id, checked) }
+            else {
+                toggle_id(mut s.key_scope.models, id, checked)
+                let options = scope_connections(rows(json(s.graph), "models"), s.key_scope.models)
+                s.key_scope.connections = [x.clone() for x in s.key_scope.connections if options.contains(x)]
+            }
+        }
+        .ScopeFilter(value) => { s.key_scope.filter = move value }
+        .Expiry(value) => { s.key_scope.expiry = move value }
+        .EffortTarget(value) => { s.effort_target = move value }
         .Edit(editor, id) => {
+            s.effort_target = ""
+            if editor == "new-key" && s.editor != "all-key" {
+                s.key_scope = KeyScope {}
+                s.graph = ""
+                request(mut s, mut c, "get_routing_graph", "{}")
+            }
             s.saved_key = false
             s.picker = ModelPicker {}
             if editor == "custom" && !id.is_empty() {
@@ -173,6 +198,20 @@ priv fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
         .Run(name, args) => { s.notice = ""; request(mut s, mut c, name, args) }
         .Submit(name, form) => {
             s.notice = ""
+            if name == "create_key" {
+                if s.key_scope.expiry != "custom" { form.set("days", s.key_scope.expiry.clone()) }
+                else {
+                    let days = (form.get("days") ?? "").parse_u64() ?? 0
+                    if days == 0 || days > 365 { s.error = "Enter 1 to 365 days."; return }
+                }
+                if s.editor == "new-key" {
+                    if !scope_complete(rows(json(s.graph), "models"), s.key_scope) { s.error = "Choose a connection for each model."; return }
+                    form.set("models", std.text.join(s.key_scope.models, "
+"))
+                    form.set("connections", std.text.join(s.key_scope.connections, "
+"))
+                }
+            }
             if name == "alias_filter" {
                 s.alias_query = (form.get("query") ?? "").trim()
                 s.alias_offset = 0
@@ -319,7 +358,7 @@ priv fn encode_form(form: web.Form) -> Option<str> {
     let w = std.json.Writer.new()
     let valid = true
     w.object { mut w =>
-        for name in ["code", "scope", "connections", "upstream", "models", "effort", "id", "connection_id", "provider", "protocol", "billing", "auth", "base_url", "credential_ref", "routing_rule", "alias", "target_model", "model", "thread_id", "action", "mode", "vendor", "method", "session_id", "callback_url"] {
+        for name in ["code", "scope", "connections", "models", "effort", "id", "connection_id", "provider", "protocol", "billing", "auth", "base_url", "credential_ref", "routing_rule", "alias", "target_model", "model", "thread_id", "action", "mode", "vendor", "method", "session_id", "callback_url"] {
             if form.get(name) is .Some(value) && !value.is_empty() { w.field_str(name, value) }
         }
         for name in ["allow_paid_fallback", "sticky_enabled", "stream"] {

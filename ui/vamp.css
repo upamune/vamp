@@ -195,6 +195,20 @@ select.select { appearance: auto; text-overflow: ellipsis; cursor: pointer }
 .picker-heading h2 { margin: 0; font-size: 16px; line-height: 24px; letter-spacing: -.02em }
 .picker-filter .input { flex: 1 1 160px }
 .picker-filter small { font-variant-numeric: tabular-nums }
+.scope-field { grid-column: 1 / -1; display: grid; gap: var(--s2); min-width: 0; font-size: 14px; font-weight: 500 }
+.scope-picker, .effort-field { min-width: 0 }
+.scope-picker > summary, .scope-empty {
+  display: flex; align-items: center; justify-content: space-between; gap: var(--s3);
+  padding: var(--s2) var(--s3); min-height: var(--control); font-size: 15px; line-height: 22px;
+  border: 1px solid var(--stroke); border-radius: var(--corner); background: var(--panel); font-weight: 400; overflow-wrap: anywhere;
+}
+.scope-empty { background: var(--rail); color: var(--muted-ink); border-color: var(--soft) }
+.scope-picker > summary::after {
+  content: ""; width: 8px; height: 8px; border: solid var(--muted-ink); border-width: 0 1.5px 1.5px 0;
+  transform: translateY(-2px) rotate(45deg); flex: none; margin-inline: var(--s1);
+}
+.scope-picker[open] > summary::after { transform: translateY(2px) rotate(225deg) }
+.scope-picker > :not(summary) { margin-top: var(--s2) }
 .picker-list { background: var(--panel); border: 1px solid var(--soft); border-radius: var(--corner); max-height: min(320px,40vh); overflow: auto; overscroll-behavior: contain }
 .picker-list label { flex-direction: row; align-items: center; gap: var(--s3); padding: var(--s3) var(--s4); min-height: 44px; font-weight: 400; cursor: pointer }
 .picker-list label + label { border-top: 1px solid var(--rule) }
@@ -206,7 +220,7 @@ select.select { appearance: auto; text-overflow: ellipsis; cursor: pointer }
 .picker-list p { margin: var(--s4) }
 @media (hover: hover) and (pointer: fine) { .picker-list label:hover { background: var(--hover) } }
 @container (width < 560px) { .connection-fields { grid-template-columns: minmax(0,1fr) } }
-.custom-url form > .action-bar { grid-column: 1 / -1; padding-top: var(--s4); border-top: 1px solid var(--rule) }
+.custom-url form > .action-bar, form:has([name=scope]) > .action-bar { grid-column: 1 / -1; padding-top: var(--s4); border-top: 1px solid var(--rule) }
 .key-field small { display: block; margin-top: var(--s2) }
 .key-field { grid-column: 1 / -1; min-width: 0; position: relative }
 .key-toggle { position: absolute; right: 0; top: 0; color: var(--muted-ink); font-size: 13px; line-height: 20px; text-decoration: underline; text-underline-offset: 3px; cursor: pointer }

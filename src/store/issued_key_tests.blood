@@ -26,3 +26,23 @@ test "all-model keys expire, rotate and revoke without becoming scoped credentia
         assert keys[0].requests == 2 && keys[0].all_models && keys[0].revoked
     }
 }
+
+test "zero-day keys never expire beyond a year across rotate, revoke and pre-creation" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.Random.Live } {
+        let _ = migrate()?
+        let by = Stamp { actor: .Cli, now_ms: 1000 }
+        let key = issue_full_key("test", 0, by)?
+        assert !admit_full_key(key, 999)?
+        assert admit_full_key(key, 1000)?
+        assert admit_full_key(key, 4102444800000)?
+        let later = Stamp { actor: .Cli, now_ms: 4102444800000 }
+        let next = rotate_key("test", later)?
+        assert !admit_full_key(key, 4102444800000)?
+        assert !admit_full_key(next, 999)?
+        assert admit_full_key(next, 4102444800000)?
+        revoke_key("test", later)?
+        assert !admit_full_key(next, 4102444800000)?
+        let keys = list_keys(4102444800000)?
+        assert keys[0].expires_ms == 0 && keys[0].all_models && keys[0].revoked
+    }
+}

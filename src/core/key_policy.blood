@@ -3,10 +3,18 @@ namespace vamp.core
 
 @derive(std.Json, Eq, Show)
 @std.Json(deny_unknown_fields: true)
+pub struct KeyMapping {
+    pub model: str, pub connection: str, pub upstream: str
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(deny_unknown_fields: true)
 pub struct KeyPolicy {
     pub models: Vec<str>
     pub connections: Vec<str>
+    // 旧キーだけが個別に指定した上流 ID を持つ。
     pub upstream: Vec<str> = []
+    pub mappings: Vec<KeyMapping> = []
     pub rpm: u64 = 30
     pub tpm: u64 = 100_000
     pub concurrent: u64 = 2
@@ -23,12 +31,39 @@ pub fn KeyPolicy.valid(p: KeyPolicy) -> bool {
         && p.monthly_micros <= 1_000_000_000_000 && (!p.allow_paid_fallback || p.monthly_micros > 0)
 }
 
+/// 発行時の経路だけに固定する。別モデルの上流 ID や後から変更した転送先には権限を与えない。
+pub fn KeyPolicy.bind_routes(p: KeyPolicy, table: RoutingTable) -> Option<KeyPolicy> {
+    let scoped = p.clone()
+    scoped.upstream = []
+    scoped.mappings = []
+    let used: Vec<str> = []
+    for model in p.models {
+        let graph = table.build_routing_graph(.Some(model.clone()))
+        if graph.is_empty() || graph[0].model != model { return .None }
+        let before = scoped.mappings.len()
+        for r in graph[0].routes {
+            if !p.connections.contains(r.connection) { continue }
+            if !used.contains(r.connection) { used.push(r.connection.clone()) }
+            scoped.mappings.push(KeyMapping { model: model.clone(), connection: r.connection.clone(), upstream: r.upstream_model.clone() })
+        }
+        if before == scoped.mappings.len() { return .None }
+    }
+    if used.len() != p.connections.len() { return .None }
+    .Some(move scoped)
+}
+
 @derive(Copy)
 pub enum KeyCharge { Included, PaidPrimary, PaidFallback }
 
 pub fn KeyPolicy.permits(p: KeyPolicy, model: str, connection: str, upstream: str, charge: KeyCharge) -> bool {
     if !p.models.contains(model) || !p.connections.contains(connection) { return false }
     if !(charge is .Included) && (p.monthly_micros == 0 || charge is .PaidFallback && !p.allow_paid_fallback) { return false }
+    if !p.mappings.is_empty() {
+        for m in p.mappings {
+            if m.model == model && m.connection == connection && m.upstream == upstream { return true }
+        }
+        return false
+    }
     upstream == model || upstream == model[name_start(model)..] || p.upstream.contains(upstream)
 }
 

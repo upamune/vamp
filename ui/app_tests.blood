@@ -299,3 +299,42 @@ test "browser timestamps preserve local date rollover and seconds" {
     assert display_stamp("2027-01-02 20:43:46") == "01/02 20:43:46"
     assert display_stamp("2027-01-03 00:00:01") == "01/03 00:00:01"
 }
+
+test "key scope dropdowns keep matching connections and never expiry without arbitrary upstream IDs" {
+    let t = web.TestApp.new(app(), "{}")?
+    t.send(.Tab("API Keys"))
+    let first = t.fetches()[0].0
+    t.reply_text(first, 200, "{}")
+    t.send(.Edit("new-key", ""))
+    let graph = t.fetches()[1].0
+    t.reply_text(graph, 200, r#"{"models":[{"model":"lab/a","routes":[{"connection_id":"one"}]},{"model":"lab/b","routes":[{"connection_id":"two"}]}]}"#)
+    let overview = t.fetches()[2].0
+    t.reply_text(overview, 200, "{}")
+    let html = t.render_html()
+    assert html.contains("Choose models") && !html.contains("textarea") && !html.contains("upstream")
+    t.send(.Expiry("0"))
+    t.send(.ScopePick(false, "lab/a", true))
+    t.send(.ScopePick(false, "lab/b", true))
+    t.send(.ScopePick(true, "one", true))
+    t.send(.Submit("create_key", web.Form.from_urlencoded("scope=restricted&id=k")))
+    assert t.fetches().len() == 3
+    t.send(.ScopePick(true, "two", true))
+    t.send(.ScopePick(false, "lab/a", false))
+    assert !t.state().key_scope.connections.contains("one")
+    t.send(.Submit("create_key", web.Form.from_urlencoded("scope=restricted&id=k")))
+    let req = t.fetches()[3].1
+    assert req.body is .Json(raw) && text_of(json(raw), "models") == "lab/b" && text_of(json(raw), "connections") == "two" && raw.contains("\"days\":0")
+}
+
+test "selector updates reasoning choices on target changes" {
+    let t = web.TestApp.new(app(), "{}")?
+    t.send(.Tab("Model Selector"))
+    let graph = t.fetches()[0].0
+    t.reply_text(graph, 200, r#"{"models":[{"model":"lab/a","efforts":["auto","high","max"]},{"model":"lab/b","efforts":["auto","high","xhigh"]}]}"#)
+    let overview = t.fetches()[1].0
+    t.reply_text(overview, 200, "{}")
+    t.send(.Edit("add-pin", ""))
+    assert t.render_html().contains("value=\"max\"") && !t.render_html().contains("value=\"xhigh\"")
+    t.send(.EffortTarget("lab/b"))
+    assert t.render_html().contains("value=\"xhigh\"") && !t.render_html().contains("value=\"max\"")
+}

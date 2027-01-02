@@ -712,7 +712,7 @@ priv fn write_chat(mut w: std.json.Writer, c: Chat, model: str, stream: bool) {
     if c.temperature is .Some(x) { w.field("temperature", x) }
     if c.top_p is .Some(x) { w.field("top_p", x) }
     write_strings(mut w, "stop", c.stop)
-    if c.effort is .Some(e) { w.field_str("reasoning_effort", openai_effort(e)) }
+    if c.effort is .Some(e) { w.field_str("reasoning_effort", openai_effort(e, model)) }
     match c.format {
         .Text => {}
         .JsonObject => {
@@ -895,14 +895,66 @@ priv fn write_strings(mut w: std.json.Writer, key: str, items: [str]) {
     w.end_array()
 }
 
-priv fn openai_effort(e: Effort) -> str {
+priv fn deepseek_effort(name: str) -> bool {
+    name.starts_with("deepseek-v4") || name.starts_with("deepseek-flash") || name.starts_with("deepseek-pro")
+}
+
+priv fn gemini_extra(name: str) -> bool {
+    name.starts_with("gemini-4-neon") || name.starts_with("gemini-4-hydrogen") || name.starts_with("gemini-helium")
+}
+
+priv fn gemini_minimal(name: str) -> bool {
+    name.starts_with("gemini-helium") || name.starts_with("gemini-3.6-flash") || name.starts_with("gemini-3.5-flash-lite")
+        || name.starts_with("gemini-3.1-flash-lite") || name.starts_with("gemini-3-flash")
+}
+
+/// 表示名や別名ではなく、実際に送信する上流モデルで判定する。
+pub fn effort_levels(model: str, protocol: WireProtocol) -> Vec<str> {
+    let name = base_name(model).to_owned().ascii_lower_str()
+    if name.starts_with("claude-") {
+        let rules = claude_rules(name)
+        if rules.extra_high { return ["auto", "low", "medium", "high", "xhigh", "max"] }
+        if rules.adaptive { return ["auto", "low", "medium", "high", "max"] }
+    }
+    if name.starts_with("gemini-") {
+        if name.starts_with("gemini-3-pro") { return ["auto", "low", "high"] }
+        let levels: Vec<str> = ["auto"]
+        if gemini_minimal(name) { levels.push("minimal") }
+        for level in ["low", "medium", "high"] { levels.push(level.clone()) }
+        if gemini_extra(name) { levels.push("xhigh") }
+        return levels
+    }
+    if deepseek_effort(name) && !(protocol is .GoogleGenAi) {
+        if protocol is .OpenAiResponses { return ["auto", "none", "low", "high", "max"] }
+        return ["auto", "low", "high", "max"]
+    }
+    if protocol is .OpenAiChat || protocol is .OpenAiResponses {
+        if name.starts_with("gpt-6") {
+            if name.starts_with("gpt-6-luna") || name.starts_with("gpt-6.1-terra") {
+                return ["auto", "none", "low", "medium", "high", "xhigh", "max"]
+            }
+            return ["auto", "low", "medium", "high", "xhigh", "max"]
+        }
+        if name.starts_with("gpt-4") { return ["auto"] }
+        if name.starts_with("gpt-5.1") { return ["auto", "none", "low", "medium", "high"] }
+        if name.starts_with("gpt-5.") {
+            if name.contains("-pro") { return ["auto", "medium", "high", "xhigh"] }
+            return ["auto", "none", "low", "medium", "high", "xhigh"]
+        }
+        if name == "gpt-5" { return ["auto", "minimal", "low", "medium", "high"] }
+    }
+    ["auto", "low", "medium", "high"]
+}
+
+priv fn openai_effort(e: Effort, model: str) -> str {
     match e {
         .Off => "none"
         .Minimal => "minimal"
         .Low => "low"
         .Medium => "medium"
         .High => "high"
-        .ExtraHigh | .Max => "xhigh"
+        .ExtraHigh => "xhigh"
+        .Max => if base_name(model).starts_with("gpt-5.") { "xhigh" } else { "max" }
     }
 }
 
@@ -941,7 +993,7 @@ priv fn write_responses(mut w: std.json.Writer, c: Chat, model: str, stream: boo
     if c.effort is .Some(e) {
         w.key("reasoning")
         w.begin_object()
-        w.field_str("effort", openai_effort(e))
+        w.field_str("effort", openai_effort(e, model))
         w.end_object()
     }
     if !(c.format is .Text) {
@@ -1035,6 +1087,7 @@ priv fn write_responses_turn(mut w: std.json.Writer, t: Turn) {
 @derive(Copy, Eq, Show)
 priv struct ClaudeRules {
     /// `effort` と適応的な推論を使う。そうでなければトークン数で指定する。
+    priv deepseek: bool
     priv adaptive: bool
     priv extra_high: bool
     /// `temperature` と `top_p` を受け付ける。
@@ -1044,7 +1097,11 @@ priv struct ClaudeRules {
 /// 4.6 で適応的な推論に変わり、4.7 でサンプリングの指定が断られるようになった。Claude でない互換モデルは古い形で送る。
 priv fn claude_rules(model: str) -> ClaudeRules {
     let version = claude_version(base_name(model).to_owned())
-    ClaudeRules { adaptive: version >= 406, extra_high: version >= 407, sampling: version < 407 }
+    ClaudeRules {
+        deepseek: deepseek_effort(base_name(model).to_owned())
+        adaptive: version >= 406 || base_name(model) == "claude-mythos-preview"
+        extra_high: version >= 407, sampling: version < 407
+    }
 }
 
 /// `claude-opus-4-6` は 406。日付は版と見なさない。Claude でなければ 0。
@@ -1123,7 +1180,16 @@ priv fn write_messages(mut w: std.json.Writer, c: Chat, model: str, stream: bool
 priv fn write_claude_effort(mut w: std.json.Writer, c: Chat, rules: ClaudeRules, max: u64) -> bool {
     let effort: Option<str> = .None
     let thinks = false
-    if c.effort is .Some(e) && rules.adaptive {
+    if c.effort is .Some(e) && rules.deepseek {
+        thinks = !(e is .Off)
+        w.key("thinking")
+        w.begin_object()
+        w.field_str("type", if thinks { "enabled" } else { "disabled" })
+        w.end_object()
+        if thinks {
+            effort = .Some(match e { .Low | .Minimal => "low", .Max => "max", _ => "high" })
+        }
+    } else if c.effort is .Some(e) && rules.adaptive {
         // 推論を止められない世代があるので、`none` は最も低い段階で代える。
         effort = .Some(match e {
             .Off | .Minimal | .Low => "low"
@@ -1318,9 +1384,11 @@ priv fn write_gemini_effort(mut w: std.json.Writer, e: Effort, name: str) {
         w.field_u64("thinkingBudget", std.num.max(budget_of_effort(e), least))
     } else {
         w.field_str("thinkingLevel", match e {
-            .Off | .Minimal | .Low => "low"
+            .Minimal => if gemini_minimal(name) { "minimal" } else { "low" }
+            .Off | .Low => "low"
             .Medium => "medium"
-            .High | .ExtraHigh | .Max => "high"
+            .High => "high"
+            .ExtraHigh | .Max => if gemini_extra(name) { "xhigh" } else { "high" }
         })
     }
     if !(e is .Off) { w.field_bool("includeThoughts", true) }
@@ -1401,7 +1469,7 @@ priv fn native_effort(protocol: WireProtocol, move body: std.bytes.Bytes, model:
         let name = f.key_str()?
         if name != group { w.field_raw(name, text_of(f.value.raw()?))? }
     }
-    if protocol is .OpenAiChat { w.field_str(group, openai_effort(effort)) }
+    if protocol is .OpenAiChat { w.field_str(group, openai_effort(effort, model)) }
     else if protocol is .AnthropicMessages {
         let _ = write_claude_effort(mut w, Chat { effort: .Some(effort) }, claude_rules(model), max)
     } else {
@@ -1412,7 +1480,7 @@ priv fn native_effort(protocol: WireProtocol, move body: std.bytes.Bytes, model:
             while children.next_field()? is .Some(f) { w.field_raw(f.key_str()?, text_of(f.value.raw()?))? }
         }
         if protocol is .GoogleGenAi { write_gemini_effort(mut w, effort, base_name(model).to_owned()) }
-        else { w.field_str("effort", openai_effort(effort)) }
+        else { w.field_str("effort", openai_effort(effort, model)) }
         w.end_object()
     }
     w.end_object()

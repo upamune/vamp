@@ -13,7 +13,7 @@ pub struct ModelPath {
     pub second_model: str
 }
 
-pub fn valid_effort(e: str) -> bool { e == "auto" || e == "low" || e == "medium" || e == "high" }
+pub fn valid_effort(e: str) -> bool { e == "auto" || parse_effort(e).is_some() }
 
 pub fn RoutingTable.add_pin(mut t: RoutingTable, move pin: Pin) -> bool {
     if !is_alias_target(pin.model) || !valid_effort(pin.effort) || t.pins.len() >= 32 || t.effort(pin.model).is_some() { return false }

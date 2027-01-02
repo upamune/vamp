@@ -1,5 +1,88 @@
 namespace dashboard
 
+pub struct KeyScope {
+    pub models: Vec<str> = []
+    pub connections: Vec<str> = []
+    pub filter: str = ""
+    pub expiry: str = "30"
+}
+
+priv fn toggle_id(mut ids: Vec<str>, id: str, checked: bool) {
+    if !checked { ids = [x.clone() for x in ids if x != id] }
+    else if !ids.contains(id) { ids.push(id.clone()) }
+}
+
+priv fn scope_connections(models: [std.json.Value], selected: Vec<str>) -> Vec<str> {
+    let ids: Vec<str> = []
+    for m in models {
+        if !selected.contains(text_of(m, "model")) { continue }
+        for r in rows(m, "routes") {
+            let id = text_of(r, "connection_id")
+            if !ids.contains(id) { ids.push(move id) }
+        }
+    }
+    ids
+}
+
+priv fn scope_complete(models: [std.json.Value], scope: KeyScope) -> bool {
+    if scope.models.is_empty() || scope.models.len() > 128 || scope.connections.is_empty() || scope.connections.len() > 64 { return false }
+    for id in scope.models {
+        let matched = for r in rows(find_row(models, "model", id), "routes") {
+            if scope.connections.contains(text_of(r, "connection_id")) { break true }
+        } else { false }
+        if !matched { return false }
+    }
+    true
+}
+
+priv fn scope_picker(mut v: web.View<Msg>, title: str, ids: [str], selected: Vec<str>, connection: bool, filter: str) {
+    v.div(.{ class: "scope-field", key: title }) { mut v =>
+        line(mut v, "span", title)
+        if ids.is_empty() {
+            line(mut v, "span", if connection { "Choose models first" } else { "No models available" }, "scope-empty")
+            return
+        }
+        v.el("details", .{ class: "scope-picker" }) { mut v =>
+            v.attr("name", "key-options")
+            v.el("summary") { mut v =>
+                v.attr("aria-label", title)
+                if selected.is_empty() { v.text(if connection { "Choose connections" } else { "Choose models" }) }
+                else if selected.len() > 3 { v.text("${selected.len()} selected") }
+                else { v.text(std.text.join(selected, ", ")) }
+            }
+            if !connection && ids.len() > 8 {
+                v.field("scope-filter", "Filter models", filter, .{ kind: .Search, class: "input", placeholder: "Filter models", autocomplete: "off" }) { move value => .ScopeFilter(move value) }
+            }
+            v.div(.{ class: "picker-list", role: "group", label: title }) { mut v =>
+                let any = false
+                for id in ids {
+                    if !matches_filter(id, filter) { continue }
+                    any = true
+                    v.el("label", .{ key: id }) { mut v =>
+                        v.checkbox("", id, selected.contains(id), { checked => .ScopePick(connection, id.clone(), checked) })
+                        line(mut v, "span", id)
+                    }
+                }
+                if !any { line(mut v, "p", "No matching models.", "quiet") }
+            }
+        }
+    }
+}
+
+priv fn expiry_choice(mut v: web.View<Msg>, current: str) {
+    select_field(mut v, "expiry", "Expires") { mut v =>
+        v.on_change({ move value => .Expiry(move value) })
+        for (value, label) in [("7", "In 7 days"), ("30", "In 30 days"), ("90", "In 90 days"), ("365", "In 1 year"), ("0", "Never"), ("custom", "Custom")] {
+            v.el("option") { mut v =>
+                v.attr("value", value)
+                if current == value { v.attr("selected", "") }
+                v.text(label)
+            }
+        }
+    }
+    if current == "custom" { input(mut v, "days", "Days until expiry", "30", "number") }
+}
+
 priv fn scope_list(policy: std.json.Value, name: str) -> str {
     std.text.join([x.as_str() ?? "" for x in rows(policy, name)], ", ")
 }
@@ -14,27 +97,37 @@ priv fn key_view(mut v: web.View<Msg>, s: State, data: std.json.Value) {
     }
     if s.editor == "new-key" || s.editor == "all-key" {
         let full = s.editor == "all-key"
-        action(mut v, "back", "API Keys", .Edit("", ""), .{ icon: "nav-left" })
-        line(mut v, "h2", if full { "All models" } else { "Restricted key" })
-        if full {
-            line(mut v, "p", "All models and connections, including paid routes. No per-key limits.", "danger")
-            action(mut v, "restrict", "Restrict access", .Edit("new-key", ""))
-        } else {
-            action(mut v, "all", "Use all models instead", .Edit("all-key", ""))
-        }
-        form(mut v, "create_key", "Create key") { mut v =>
+        editor_modes(mut v, s, "Access", [("new-key", "Restricted"), ("all-key", "All models")])
+        let models = rows(json(s.graph), "models")
+        let scope = s.key_scope
+        let complete = full || scope_complete(models, scope)
+        v.form("create_key", "/admin/api/ui/create_key", { move fields => .Submit("create_key", move fields) }) { mut v =>
+            if full { line(mut v, "p", "Includes all connections and paid routes, with no per-key limits.", "danger") }
             hidden(mut v, "scope", if full { "all" } else { "restricted" })
             input(mut v, "id", "Key ID", "", "text", true, "my-editor")
-            input(mut v, "days", "Expires in days", "30", "number")
+            expiry_choice(mut v, s.key_scope.expiry)
             if !full {
-                input(mut v, "models", "Models, one per line", "", "textarea", true, "provider/model")
-                input(mut v, "connections", "Connection IDs, one per line", "", "textarea", true, "my-connection")
-                input(mut v, "upstream", "Extra upstream model IDs (optional)", "", "textarea", false, "org/model")
+                if s.pending == "get_routing_graph" { line(mut v, "p", "Loading models…", "quiet") }
+                else {
+                    scope_picker(mut v, "Models", model_names(models), scope.models, false, scope.filter)
+                    scope_picker(mut v, "Connections", scope_connections(models, scope.models), scope.connections, true, "")
+                }
                 input(mut v, "rpm", "Requests per minute", "30", "number")
                 input(mut v, "tpm", "Tokens per minute", "100000", "number")
                 input(mut v, "concurrent", "Concurrent requests", "2", "number")
                 input(mut v, "monthly_cents", "Monthly budget in cents", "0", "number")
                 choose(mut v, "allow_paid_fallback", "Paid fallback", ["false", "true"], "false")
+            }
+            if !complete && !scope.connections.is_empty() {
+                line(mut v, "small", if scope.models.len() > 128 || scope.connections.len() > 64 { "Choose up to 128 models and 64 connections." } else { "Choose a connection for each model." }, "quiet")
+            }
+            action_bar(mut v) { mut v =>
+                action(mut v, "cancel", "Cancel", .Edit("", ""))
+                v.el("button", .{ key: "save", class: "btn", disabled: !complete || !s.pending.is_empty() }) { mut v =>
+                    v.attr("type", "submit")
+                    v.attr("data-variant", "primary")
+                    v.text("Create key")
+                }
             }
         }
         return
@@ -47,7 +140,7 @@ priv fn key_view(mut v: web.View<Msg>, s: State, data: std.json.Value) {
         let id = text_of(k, "id")
         let p = get(k, "policy")
         let expires = count(k, "expires_ms")
-        let state = if text_of(k, "revoked") == "true" { "revoked" } else if expires <= count(data, "at_ms") { "expired" } else { "active" }
+        let state = if text_of(k, "revoked") == "true" { "revoked" } else if expires > 0 && expires <= count(data, "at_ms") { "expired" } else { "active" }
         let when = count(k, "last_ms")
         let budget = count(p, "monthly_micros")
         let spent = money(amount(k, "micros") / 1_000_000.0)
@@ -70,12 +163,9 @@ priv fn key_view(mut v: web.View<Msg>, s: State, data: std.json.Value) {
                     line(mut v, "span", "Scope", "key-label")
                     line(mut v, "span", "All models and connections, including paid routes. No per-key limits.", "key-value")
                 } else {
-                    line(mut v, "span", "Models and mappings", "key-label")
+                    line(mut v, "span", "Models and connections", "key-label")
                     v.div(.{ class: "key-value" }) { mut v =>
                         line(mut v, "span", "$models via $connections", "mono")
-                        if !rows(p, "upstream").is_empty() {
-                            line(mut v, "span", "Additional upstream IDs · ${scope_list(p, "upstream")}", "mono key-extra")
-                        }
                     }
                     line(mut v, "span", "Caps", "key-label")
                     line(mut v, "span", "${count(p, "rpm")} RPM · ${count(p, "tpm")} TPM · ${count(p, "concurrent")} concurrent", "mono key-value")
@@ -87,7 +177,7 @@ priv fn key_view(mut v: web.View<Msg>, s: State, data: std.json.Value) {
                 line(mut v, "span", "Last used", "key-label")
                 line(mut v, "span", if when == 0 { "Never" } else { stamp(s, when) }, "mono key-value")
                 line(mut v, "span", "Expires", "key-label")
-                line(mut v, "span", stamp(s, expires), "mono key-value")
+                line(mut v, "span", if expires == 0 { "Never" } else { stamp(s, expires) }, "mono key-value")
             }
             if state == "active" && !((s.editor == "revoke" || s.editor == "rotate") && s.id == id) {
                 action_bar(mut v) { mut v =>

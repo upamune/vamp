@@ -192,7 +192,7 @@ pub fn serve_ui(state: ToolState, hub: vamp.store.Hub, auth: vamp.auth.AuthManag
                 } else {
                     if a.scope != "restricted" { return ui_error(mut socket, 400, "Choose an access level.") }
                     let policy = vamp.core.KeyPolicy {
-                        models: key_names(a.models), connections: key_names(a.connections), upstream: key_names(a.upstream)
+                        models: key_names(a.models), connections: key_names(a.connections)
                         rpm: a.rpm, tpm: a.tpm, concurrent: a.concurrent, monthly_micros: a.monthly_cents.saturating_mul(10_000)
                         allow_paid_fallback: a.allow_paid_fallback
                     }
@@ -232,7 +232,7 @@ priv struct RotateInput { id: str }
 @std.Json(deny_unknown_fields: true)
 priv struct IssueInput {
     id: str, days: u64, scope: str
-    models: str = "", connections: str = "", upstream: str = ""
+    models: str = "", connections: str = ""
     rpm: u64 = 30, tpm: u64 = 100_000, concurrent: u64 = 2, monthly_cents: u64 = 0
     allow_paid_fallback: bool = false
 }

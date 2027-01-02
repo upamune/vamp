@@ -72,6 +72,35 @@ priv fn model_label(mut v: web.View<Msg>, model: str, route: std.json.Value) {
     }
 }
 
+priv fn choose_effort(mut v: web.View<Msg>, models: [std.json.Value], model: str, current: str) {
+    let route = find_row(models, "model", model)
+    let levels: Vec<str> = [x.as_str() ?? "" for x in rows(route, "efforts")]
+    if levels.is_empty() { levels.push("auto") }
+    if !current.is_empty() && !levels.contains(current) { levels.push(current.clone()) }
+    v.div(.{ class: "effort-field", key: model }) { mut v =>
+        choose(mut v, "effort", "Reasoning effort", levels, current)
+    }
+}
+
+priv fn model_and_effort(mut v: web.View<Msg>, s: State, names: [str], target: str, effort: str, feature: bool) {
+    if names.is_empty() { line(mut v, "p", "No available models.", "quiet"); return }
+    let initial = names[0].clone()
+    for name in names { if name == target { initial = target.clone() } }
+    let model = if !s.effort_target.is_empty() { s.effort_target.clone() } else { initial.clone() }
+    select_field(mut v, if feature { "target_model" } else { "model" }, if feature { "Assigned model" } else { "Model" }) { mut v =>
+        v.attr("required", "")
+        v.on_change({ move value => .EffortTarget(move value) })
+        for name in names {
+            v.el("option") { mut v =>
+                v.attr("value", name)
+                if name == model { v.attr("selected", "") }
+                v.text(name)
+            }
+        }
+    }
+    choose_effort(mut v, rows(json(s.graph), "models"), model, if model == target { effort.clone() } else { "auto" })
+}
+
 priv fn selector(mut v: web.View<Msg>, s: State, data: std.json.Value) {
     let models = rows(json(s.graph), "models")
     let pins = rows(data, "pins")
@@ -88,8 +117,7 @@ priv fn selector(mut v: web.View<Msg>, s: State, data: std.json.Value) {
         v.div(.{ class: "model-line" }) { mut v =>
             form(mut v, "change_top", "Pin model") { mut v =>
                 hidden(mut v, "action", "pin")
-                choose(mut v, "model", "Model", available)
-                choose(mut v, "effort", "Reasoning effort", ["auto", "low", "medium", "high"])
+                model_and_effort(mut v, s, available, "", "auto", false)
             }
             action(mut v, "cancel-add", "Cancel", .Edit("", ""))
         }
@@ -107,7 +135,7 @@ priv fn selector(mut v: web.View<Msg>, s: State, data: std.json.Value) {
                         form(mut v, "change_top", "Save") { mut v =>
                             hidden(mut v, "model", id)
                             hidden(mut v, "action", "effort")
-                            choose(mut v, "effort", "Reasoning effort", ["auto", "low", "medium", "high"], effort)
+                            choose_effort(mut v, models, id, effort)
                         }
                         action(mut v, "cancel", "Cancel", .Edit("", ""))
                     } else {
@@ -169,8 +197,7 @@ priv fn feature_row(mut v: web.View<Msg>, s: State, id: str, label: str, aliases
         if s.editor == "feature" && s.id == id {
             form(mut v, "set_feature", "Save") { mut v =>
                 hidden(mut v, "alias", id)
-                choose(mut v, "target_model", "Assigned model", names, target)
-                choose(mut v, "effort", "Reasoning effort", ["auto", "low", "medium", "high"], effort)
+                model_and_effort(mut v, s, names, target, effort, true)
             }
             action(mut v, "cancel", "Cancel", .Edit("", ""))
             if !target.is_empty() {
