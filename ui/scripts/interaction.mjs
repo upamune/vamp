@@ -8,6 +8,24 @@ const browser = await chromium.launch({ channel: "chrome" });
 try {
   const page = await browser.newPage({ viewport: { width: 1740, height: 910 } });
   page.setDefaultTimeout(5000);
+  // Run the production bundle under the same policy as the Blood gateway.
+  await page.route(base, async (route) => {
+    const response = await route.fetch();
+    await route.fulfill({
+      response,
+      headers: {
+        ...response.headers(),
+        "Content-Security-Policy":
+          "default-src 'self'; script-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'self'",
+      },
+    });
+  });
+  await page.addInitScript(() => {
+    window.policyViolations = [];
+    document.addEventListener("securitypolicyviolation", (event) =>
+      window.policyViolations.push(event.violatedDirective),
+    );
+  });
   const errors = [];
   page.on("pageerror", (e) => errors.push(e.message));
   let overview = structuredClone(sample);
@@ -146,6 +164,7 @@ try {
   console.log("Custom URL, FormData, model search, feature and pin payloads OK");
   overview.aliases = [{ alias: "default", target_model: model }];
   await page.setViewportSize({ width: 320, height: 780 });
+  assert.deepEqual(await page.evaluate(() => window.policyViolations), []);
   await page.reload();
   await button("Edit default").click();
   await checkWidth();
@@ -159,6 +178,7 @@ try {
   await page.keyboard.press("Escape");
   await button("Cancel").click();
   assert.deepEqual(errors, []);
+  assert.deepEqual(await page.evaluate(() => window.policyViolations), []);
   console.log("Narrow layout and escape OK");
 } finally {
   await browser.close();
